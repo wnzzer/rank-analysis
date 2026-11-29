@@ -12,6 +12,10 @@
 //! **助攻不是存活信号**（2026-11-29 实测：首轮 357 例违例里 332 例是助攻，区间缩到 50% 违例率仍有 26.3‰，
 //! 塞恩 9/31；残留技能 / 召唤物 / 持续伤害都能让阵亡者在死后很久仍被记助攻），只单列一行「助攻（非存活信号）」供参考，不进门槛。
 //! 只打印聚合数字（不含玩家名 / puuid）。
+//!
+//! 读取口径：黄金目录里非 `.golden.json` 文件、`kind` 不是 `lcu` 的黄金（SGP）、`remappedTimeline` 为 null 的黄金（无时间线变体）
+//! 按设计跳过；读不了 / 解析不了的文件（黄金或 DETAILS）逐语料计数并打印，**有任何一个即退出码 1**；
+//! 某个给定语料贡献 0 条时间线同样退出码 1（防止目录给错时空跑通过）。
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -195,6 +199,92 @@ impl Stats {
     }
 }
 
+/// 一个语料目录的读取结果：读进的时间线条数、读不了 / 解析不了的文件数
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Load {
+    timelines: usize,
+    failed: usize,
+}
+
+/// 读一个 LCU v3 黄金目录：每份 `kind: "lcu"` 且有时间线的黄金把 `expected.remappedTimeline` 交给 `add`
+fn load_goldens(dir: &Path, mut add: impl FnMut(&SlimTimeline)) -> Result<Load, String> {
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("读目录失败 {}: {e}", dir.display()))?;
+    let mut load = Load::default();
+    for entry in rd {
+        let Ok(entry) = entry else {
+            load.failed += 1;
+            continue;
+        };
+        let p = entry.path();
+        if !p.to_string_lossy().ends_with(".golden.json") {
+            continue;
+        }
+        let Some(v) = std::fs::read_to_string(&p)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        else {
+            load.failed += 1;
+            continue;
+        };
+        if v["kind"] != "lcu" {
+            continue;
+        }
+        match serde_json::from_value::<Option<SlimTimeline>>(
+            v["expected"]["remappedTimeline"].clone(),
+        ) {
+            Ok(Some(tl)) => {
+                add(&tl);
+                load.timelines += 1;
+            }
+            Ok(None) => {}
+            Err(_) => load.failed += 1,
+        }
+    }
+    Ok(load)
+}
+
+/// 读一个 ablation 目录：`<目录>/games/*.DETAILS.json.gz` 逐个裁剪后交给 `add`
+fn load_ablation(dir: &Path, mut add: impl FnMut(&SlimTimeline)) -> Result<Load, String> {
+    let games = dir.join("games");
+    let rd =
+        std::fs::read_dir(&games).map_err(|e| format!("读目录失败 {}: {e}", games.display()))?;
+    let mut load = Load::default();
+    for entry in rd {
+        let Ok(entry) = entry else {
+            load.failed += 1;
+            continue;
+        };
+        let p = entry.path();
+        if !p.to_string_lossy().ends_with(".DETAILS.json.gz") {
+            continue;
+        }
+        let parsed = read_gz_json(&p)
+            .and_then(|mut v| serde_json::from_value::<RawDetailsJson>(v["json"].take()).ok());
+        match parsed {
+            Some(raw) => {
+                add(&slim_from_raw(raw, &HashMap::new()));
+                load.timelines += 1;
+            }
+            None => load.failed += 1,
+        }
+    }
+    Ok(load)
+}
+
+/// 各语料的读取结果是否可以放行：有读取失败、或某个语料 0 条时间线，返回逐条原因
+fn load_errors(loads: &[(String, Load)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, l) in loads {
+        if l.failed > 0 {
+            out.push(format!("{name}：{} 个文件读不了或解析失败", l.failed));
+        }
+        if l.timelines == 0 {
+            out.push(format!("{name}：没有贡献任何时间线"));
+        }
+    }
+    out
+}
+
 fn read_gz_json(path: &Path) -> Option<Value> {
     let file = std::fs::File::open(path).ok()?;
     let mut text = String::new();
@@ -225,54 +315,42 @@ fn main() {
         }
     }
     let mut stats = Stats::default();
-    let mut timelines = 0usize;
-    for dir in &goldens {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            eprintln!("读目录失败 {}", dir.display());
-            std::process::exit(1);
+    let mut loads: Vec<(String, Load)> = Vec::new();
+    let corpora = goldens
+        .iter()
+        .map(|d| (false, d))
+        .chain(ablation.iter().map(|d| (true, d)));
+    for (is_ablation, dir) in corpora {
+        let add = |tl: &SlimTimeline| stats.add_timeline(tl);
+        let loaded = if is_ablation {
+            load_ablation(dir, add)
+        } else {
+            load_goldens(dir, add)
         };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if !p.to_string_lossy().ends_with(".golden.json") {
-                continue;
+        match loaded {
+            Ok(l) => {
+                let name = format!(
+                    "{} {}",
+                    if is_ablation {
+                        "--ablation"
+                    } else {
+                        "--goldens"
+                    },
+                    dir.display()
+                );
+                println!(
+                    "语料 {name}：时间线 {} 条，读取 / 解析失败 {} 个",
+                    l.timelines, l.failed
+                );
+                loads.push((name, l));
             }
-            let Some(v) = std::fs::read_to_string(&p)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            else {
-                continue;
-            };
-            if v["kind"] != "lcu" {
-                continue;
-            }
-            if let Ok(Some(tl)) = serde_json::from_value::<Option<SlimTimeline>>(
-                v["expected"]["remappedTimeline"].clone(),
-            ) {
-                stats.add_timeline(&tl);
-                timelines += 1;
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
             }
         }
     }
-    if let Some(dir) = &ablation {
-        let games = dir.join("games");
-        let Ok(rd) = std::fs::read_dir(&games) else {
-            eprintln!("读目录失败 {}", games.display());
-            std::process::exit(1);
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if !p.to_string_lossy().ends_with(".DETAILS.json.gz") {
-                continue;
-            }
-            let Some(mut v) = read_gz_json(&p) else {
-                continue;
-            };
-            if let Ok(raw) = serde_json::from_value::<RawDetailsJson>(v["json"].take()) {
-                stats.add_timeline(&slim_from_raw(raw, &HashMap::new()));
-                timelines += 1;
-            }
-        }
-    }
+    let timelines: usize = loads.iter().map(|(_, l)| l.timelines).sum();
     if stats.deaths == 0 {
         eprintln!("[失败] 没有读到任何阵亡");
         std::process::exit(1);
@@ -306,6 +384,13 @@ fn main() {
         percentile_secs(&slack, 0.05),
         percentile_secs(&slack, 0.5)
     );
+    let load_errs = load_errors(&loads);
+    for e in &load_errs {
+        eprintln!("[失败] {e}");
+    }
+    if !load_errs.is_empty() {
+        std::process::exit(1);
+    }
     if rate > MAX_VIOLATION_RATE {
         eprintln!(
             "[停止] 违例率超过 {} ‰：复活常数估算偏长，P2-F2 不得落地，报告给人",
@@ -413,6 +498,104 @@ mod tests {
             violation(&after, &death()),
             None,
             "区间终点（开区间）之后不算"
+        );
+    }
+
+    /// 测试专用的空临时目录（进程号 + 名字区分，先删后建）
+    fn scratch_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("respawn_check_{}_{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn write_gz(path: &Path, text: &str) {
+        use std::io::Write;
+        let mut enc =
+            flate2::write::GzEncoder::new(std::fs::File::create(path).unwrap(), Default::default());
+        enc.write_all(text.as_bytes()).unwrap();
+        enc.finish().unwrap();
+    }
+
+    /// 读不了 / 解析不了的黄金计入 failed；SGP 黄金、无时间线黄金、非黄金文件按设计跳过
+    #[test]
+    fn should_count_unparseable_goldens_and_skip_by_design() {
+        let d = scratch_dir("goldens");
+        let timeline = serde_json::to_value(tl(vec![kill(DEATH_AT, 6, 1, vec![])])).unwrap();
+        let lcu = |remapped: Value| {
+            serde_json::json!({ "kind": "lcu", "expected": { "remappedTimeline": remapped } })
+                .to_string()
+        };
+        std::fs::write(d.join("ok.golden.json"), lcu(timeline)).unwrap();
+        std::fs::write(d.join("notl.golden.json"), lcu(Value::Null)).unwrap();
+        std::fs::write(d.join("sgp.golden.json"), r#"{"kind":"sgp"}"#).unwrap();
+        std::fs::write(d.join("broken.golden.json"), "{not json").unwrap();
+        std::fs::write(
+            d.join("bad-tl.golden.json"),
+            lcu(serde_json::json!({ "frames": 3 })),
+        )
+        .unwrap();
+        std::fs::write(d.join("readme.txt"), "x").unwrap();
+        let mut seen = 0;
+        let load = load_goldens(&d, |_| seen += 1).unwrap();
+        assert_eq!(
+            load,
+            Load {
+                timelines: 1,
+                failed: 2
+            }
+        );
+        assert_eq!(seen, 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// DETAILS：不是 gzip、gzip 里不是 JSON、JSON 不是 DETAILS 形状都计入 failed
+    #[test]
+    fn should_count_unparseable_details_files() {
+        let d = scratch_dir("ablation");
+        let games = d.join("games");
+        std::fs::create_dir_all(&games).unwrap();
+        std::fs::write(games.join("a.DETAILS.json.gz"), "plain text").unwrap();
+        write_gz(&games.join("b.DETAILS.json.gz"), "{not json");
+        write_gz(
+            &games.join("c.DETAILS.json.gz"),
+            r#"{"json":{"frames":"x"}}"#,
+        );
+        std::fs::write(games.join("a.SUMMARY.json.gz"), "ignored").unwrap();
+        let load = load_ablation(&d, |_| {}).unwrap();
+        assert_eq!(
+            load,
+            Load {
+                timelines: 0,
+                failed: 3
+            }
+        );
+        assert!(load_ablation(&d.join("missing"), |_| {}).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 任一语料有失败文件、或贡献 0 条时间线，都不放行
+    #[test]
+    fn should_reject_failed_files_and_empty_corpora() {
+        let ok = Load {
+            timelines: 3,
+            failed: 0,
+        };
+        let named = |l: Load| vec![("ok".to_string(), ok), ("x".to_string(), l)];
+        assert!(load_errors(&named(ok)).is_empty());
+        assert_eq!(
+            load_errors(&named(Load {
+                timelines: 3,
+                failed: 1
+            })),
+            vec!["x：1 个文件读不了或解析失败"]
+        );
+        assert_eq!(
+            load_errors(&named(Load {
+                timelines: 0,
+                failed: 0
+            })),
+            vec!["x：没有贡献任何时间线"]
         );
     }
 
