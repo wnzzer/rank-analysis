@@ -426,15 +426,16 @@ fn baseline_precheck(
                     .to_string(),
             )
         }
-        Some(f) if f == cur_fixes => {
-            return Some(format!(
-                "基线与本次的 fixes 相同（{f}），这是自比自，拒绝通过"
-            ))
-        }
-        Some(f) if parse_fixes(f).is_none() => {
-            return Some(format!("基线的 fixes 值无法识别（{f}）"));
-        }
-        Some(_) => {}
+        // 按解析后的开关比较（而非字符串），手改顺序 / 别名（`p2-f2,p3-l1`、`all`）也拦得住自比自
+        Some(f) => match parse_fixes(f) {
+            None => return Some(format!("基线的 fixes 值无法识别（{f}）")),
+            Some(pf) if Some(pf) == parse_fixes(cur_fixes) => {
+                return Some(format!(
+                    "基线与本次的 fixes 相同（{f}），这是自比自，拒绝通过"
+                ))
+            }
+            Some(_) => {}
+        },
     }
     None
 }
@@ -960,6 +961,10 @@ mod tests {
         // P2-F2 闸门：基线 l1、本次 all
         assert!(pre(Some("p3-l1"), "p3-l1,p2-f2").is_none());
         assert!(pre(Some("p3-l1,p2-f2"), "p3-l1,p2-f2").is_some());
+        // 顺序 / 别名不同但开关相同，也算自比自
+        assert!(pre(Some("p2-f2,p3-l1"), "p3-l1,p2-f2").is_some());
+        assert!(pre(Some("all"), "p3-l1,p2-f2").is_some());
+        assert!(pre(Some("l1"), "p3-l1").is_some());
         assert!(pre(Some("p2-f2"), "none").is_none());
         assert!(pre(None, "p3-l1").is_some());
         // M5：基线 fixes 值必须是已知名字
