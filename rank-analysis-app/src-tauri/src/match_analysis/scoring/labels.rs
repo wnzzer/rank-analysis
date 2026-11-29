@@ -214,7 +214,7 @@ pub const LOSER_TRIED_PERCENTILE: u32 = 50;
 /// 新标签体系（P3-L1）：在原判定 [`decide_label`] 之上改写，按顺序命中即停。
 ///
 /// - 胜方：Carry（原判定）→ 碾压（对线 ≥ P90 且 `gold_diff14` ≥ +1500；无对线十分位 / 对线分项为空 / 无时间线时不成立）→ 缚地灵（按条件判定，不看原标签）→ 正常
-/// - 败方：甩锅（原判定为被连累）→ 缚地灵（按条件判定，不看原标签；用户 2026-11-29 修订，排在尽力之前，负面信号不被总分盖掉）→ 尽力（总分 ≥ P50）→ 原判定（被爆 / 犯罪 / 正常）
+/// - 败方：甩锅（原判定为被连累）→ 缚地灵（按条件判定，不看原标签，但原判定为犯罪时保持犯罪；用户 2026-11-29 修订，排在尽力之前，负面信号不被总分盖掉）→ 尽力（总分 ≥ P50）→ 原判定（被爆 / 犯罪 / 正常）
 ///
 /// `gold_diff14` 取该玩家时间线指标 `goldDiff14`；不改总分，只改标签
 pub fn decide_label_p3(i: &LabelInput<'_>, gold_diff14: Option<f64>) -> VerdictLabel {
@@ -239,7 +239,7 @@ pub fn decide_label_p3(i: &LabelInput<'_>, gold_diff14: Option<f64>) -> VerdictL
     if old == VerdictLabel::Dragged {
         return VerdictLabel::Blameless;
     }
-    if meets_tethered_criteria(i) {
+    if old != VerdictLabel::Crime && meets_tethered_criteria(i) {
         return VerdictLabel::Tethered;
     }
     if i.total >= decile_at(&t.total, LOSER_TRIED_PERCENTILE) {
@@ -1243,5 +1243,23 @@ mod tests {
         assert_eq!(label(i), "被爆");
         assert_eq!(label_p3(i, Some(1500.0)), "碾压");
         assert_eq!(label_p3(i, Some(1499.0)), "正常");
+    }
+
+    /// 败方原判定为犯罪（更重的负面标签）时，即使满足缚地灵条件也保持犯罪
+    #[test]
+    fn should_keep_crime_over_tethered_for_loser_under_p3_l1() {
+        let th = label_threshold_cell();
+        let sub = SubScores {
+            teamfight: Some(-1.3),
+            growth: Some(0.5),
+            ..SubScores::default()
+        };
+        let i = LabelInput {
+            total: -0.6,
+            sub,
+            ..base(&th)
+        };
+        assert_eq!(label(i), "犯罪");
+        assert_eq!(label_p3(i, None), "犯罪");
     }
 }
