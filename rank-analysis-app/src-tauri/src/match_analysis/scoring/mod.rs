@@ -9,9 +9,11 @@
 //! - `sub_scores`：分项分与权重（TS `subScores.ts` + `weights.ts`）
 //! - `baseline`：基准 / 阈值查询、分位数、z 归一化、入库数据（TS `baseline.ts` / `thresholds.ts` / `normalize.ts` / `data.ts`）
 //! - `death_attribution`：阵亡归责（TS `deathAttribution.ts`）
+//! - `labels`：减责证据与标签（TS `labels.ts`）
 
 pub mod baseline;
 pub mod death_attribution;
+pub mod labels;
 pub mod metrics;
 pub mod sub_scores;
 #[cfg(test)]
