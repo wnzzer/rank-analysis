@@ -10,11 +10,13 @@
 //! - `baseline`：基准 / 阈值查询、分位数、z 归一化、入库数据（TS `baseline.ts` / `thresholds.ts` / `normalize.ts` / `data.ts`）
 //! - `death_attribution`：阵亡归责（TS `deathAttribution.ts`）
 //! - `labels`：减责证据与标签（TS `labels.ts`）
+//! - `score`：打分主流程、快照适配、点名名单、SGP 打分输入（TS `scorePlayers.ts` / `match.ts`、`scripts/baseline/corpus.ts#toScoringInputs`）
 
 pub mod baseline;
 pub mod death_attribution;
 pub mod labels;
 pub mod metrics;
+pub mod score;
 pub mod sub_scores;
 #[cfg(test)]
 pub(crate) mod test_helpers;
