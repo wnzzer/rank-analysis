@@ -84,6 +84,26 @@ fn record(by_path: &mut BTreeMap<String, PathStat>, game: &str, d: &Diff) {
     entry.count += 1;
 }
 
+/// 阶段差异：键加「<编号> 阶段」前缀，与 TS 对 R₀ 的差异分开汇总
+fn record_stage(by_path: &mut BTreeMap<String, PathStat>, game: &str, stage: &str, d: &Diff) {
+    let key = format!("<{stage} 阶段> {}", normalize_path(&d.path));
+    let entry = by_path.entry(key).or_insert_with(|| PathStat {
+        count: 0,
+        registered: d.registered,
+        example: if is_sensitive_path(&d.path) {
+            format!("{game} {} 前=<redacted> 后=<redacted>", d.path)
+        } else {
+            format!(
+                "{game} {} 前={} 后={}",
+                d.path,
+                short(&d.expected),
+                short(&d.actual)
+            )
+        },
+    });
+    entry.count += 1;
+}
+
 fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut entry_errors = 0usize;
@@ -120,6 +140,8 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
     let (mut p2_games, mut p2_cards) = (0usize, 0usize);
     let (mut p3_games, mut p3_players) = (0usize, 0usize);
     let mut old_version = 0usize;
+    // (阶段编号, 转换) → 黄金名 → 人数；只含登记内、经谓词重算确认的转换
+    let mut transitions: BTreeMap<(&str, String), BTreeMap<String, usize>> = BTreeMap::new();
     for file in &files {
         let report = std::fs::read_to_string(file)
             .map_err(|e| e.to_string())
@@ -145,6 +167,18 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
                 }
                 for d in &r.diffs {
                     record(&mut by_path, &r.name, d);
+                }
+                for s in &r.stages {
+                    for d in &s.diffs {
+                        record_stage(&mut by_path, &r.name, s.id, d);
+                    }
+                    for (tag, n) in &s.tags {
+                        *transitions
+                            .entry((s.id, tag.clone()))
+                            .or_default()
+                            .entry(r.name.clone())
+                            .or_default() += n;
+                    }
                 }
             }
             Err(e) => {
@@ -177,6 +211,10 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
             s.count,
             s.example
         );
+    }
+    for ((stage, tag), by_golden) in &transitions {
+        let total: usize = by_golden.values().sum();
+        println!("  [{stage} 转换] {tag} ×{total}  各黄金：{by_golden:?}");
     }
     if old_version > 0 {
         println!("旧版本黄金 {old_version} 份（只比到该版本有的段）");

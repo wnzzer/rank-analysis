@@ -10,18 +10,23 @@
 //! 比对规则：数值 |差| ≤ [`NUM_TOLERANCE`]；字符串 / 布尔完全一致；数组等长且逐项按序比较；
 //! 对象取键并集、缺键视同 `null`（TS `JSON.stringify` 会丢掉 undefined 字段）。
 //! 任何差异先查登记表 [`EXPECTED_DIFFS`]，查不到即移植错误。
+//!
+//! **分阶段登记（P3 起）**：有 Rust 开关（[`Fixes`]）的修复登在 [`STAGED_FIXES`]。先关掉全部开关（R₀）与 TS 比，
+//! 差异只按 [`EXPECTED_DIFFS`] 判定；再按落地顺序逐项打开，只比相邻两阶段 R_{k−1} → R_k，每处差异必须命中第 k 项登记。
+//! 阶段谓词能看到前后两阶段的全部根（含只供重算的 `scoringInputs`），所以能整局重算新值，而不是只看路径。只在 v3 黄金上跑阶段。
 
 use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{json, Value};
 
-use super::input::{from_lcu, LcuGame, NameTable, SgpSummary};
-use super::scoring::baseline::DEFAULT_SCORING_DATA;
+use super::input::{from_lcu, LcuGame, MatchInput, NameTable, SgpSummary};
+use super::scoring::baseline::{lookup_thresholds, DEFAULT_SCORING_DATA};
+use super::scoring::labels::{decide_label, decide_label_p3, LabelInput, VerdictLabel};
 use super::scoring::score::{
-    score_players_with, score_snapshot_with, scoring_inputs_from_summary, ScoringContext,
-    LANED_QUEUES,
+    score_players_with, score_snapshot_with, scoring_inputs_from_summary, snapshot_scoring_inputs,
+    PlayerScore, PlayerScoringInput, ScoringContext, LANED_QUEUES,
 };
-use super::snapshot::build_snapshot;
+use super::snapshot::{build_snapshot, MatchSnapshot};
 use super::timeline::geometry::fmt_time;
 use super::timeline::{
     build_snapshot_timeline, extract_numbers, select_cards, ReviewMode, TimelineCard,
@@ -440,12 +445,11 @@ fn p2_f3_turn_ignores_unrostered(v: &DiffValues<'_>) -> bool {
         && numbers_match_text(rust_card)
 }
 
-/// 按差异路径（如 `snapshot.players[3].kda`）取其父对象；`roots` 给出各根名对应的值
-fn parent_of<'a>(roots: &[(&str, &'a Value)], path: &str) -> Option<&'a Value> {
-    let parent = &path[..path.rfind('.')?];
-    let root_len = parent.find(['.', '[']).unwrap_or(parent.len());
-    let (_, mut cur) = roots.iter().find(|(r, _)| *r == &parent[..root_len])?;
-    let mut rest = &parent[root_len..];
+/// 按路径（如 `scores[3]`、`deaths[2].absentPartner`）取值；`roots` 给出各根名对应的值
+fn value_at<'a>(roots: &[(&str, &'a Value)], path: &str) -> Option<&'a Value> {
+    let root_len = path.find(['.', '[']).unwrap_or(path.len());
+    let (_, mut cur) = roots.iter().find(|(r, _)| *r == &path[..root_len])?;
+    let mut rest = &path[root_len..];
     while !rest.is_empty() {
         if let Some(r) = rest.strip_prefix('[') {
             let end = r.find(']')?;
@@ -459,6 +463,11 @@ fn parent_of<'a>(roots: &[(&str, &'a Value)], path: &str) -> Option<&'a Value> {
         }
     }
     Some(cur)
+}
+
+/// 按差异路径（如 `snapshot.players[3].kda`）取其父对象；`roots` 给出各根名对应的值
+fn parent_of<'a>(roots: &[(&str, &'a Value)], path: &str) -> Option<&'a Value> {
+    value_at(roots, &path[..path.rfind('.')?])
 }
 
 /// 预期差异登记表：经用户批准的 TS 疑似问题修复（编号 `P1-Fn`，Task 12）。
@@ -574,6 +583,287 @@ pub const EXPECTED_DIFFS: &[ExpectedDiff] = &[ExpectedDiff {
     affects_score: false,
 }];
 
+/// 分阶段谓词看到的一处差异
+///
+/// - `before` / `after`: 前一阶段（R_{k−1}）与本阶段（R_k）在 `path` 处的值
+/// - `before_roots` / `after_roots`: 两阶段的全部根（比对根 + 只供重算的 `scoringInputs`）
+#[derive(Debug, Clone, Copy)]
+pub struct StageValues<'a> {
+    pub path: &'a str,
+    pub before: &'a Value,
+    pub after: &'a Value,
+    pub before_roots: &'a [(&'a str, &'a Value)],
+    pub after_roots: &'a [(&'a str, &'a Value)],
+}
+
+/// 一条分阶段登记的修复（字段含义同 [`ExpectedDiff`]；`paths` 经 [`stage_path`] 归一后逐字相等，不支持 `**`）
+///
+/// `tag`: 给每处命中的差异分类（P3-L1 为「胜负 旧→新」），只用于报告各转换的命中人数，不参与放行
+#[derive(Debug, Clone)]
+pub struct StagedFix {
+    pub id: &'static str,
+    pub paths: &'static [&'static str],
+    pub queues: &'static [i64],
+    pub when: fn(&StageValues<'_>) -> bool,
+    pub tag: fn(&StageValues<'_>) -> Option<String>,
+    pub ts: &'static str,
+    pub rust: &'static str,
+    pub reason: &'static str,
+    pub test: &'static str,
+    pub affects_score: bool,
+}
+
+impl StagedFix {
+    /// 该登记是否放行 `queue_id` 局里取值为 `v` 的一处阶段差异
+    pub fn covers(&self, queue_id: i64, v: &StageValues<'_>) -> bool {
+        (self.queues.is_empty() || self.queues.contains(&queue_id))
+            && self.paths.contains(&stage_path(v.path).as_str())
+            && (self.when)(v)
+    }
+}
+
+/// 阶段路径归一：数组下标 → `[*]`（同 [`normalize_path`]），`metrics` 根下的 participantId 键 → `{pid}`
+pub fn stage_path(path: &str) -> String {
+    let normalized = normalize_path(path);
+    match normalized.strip_prefix("metrics.") {
+        Some(rest) => match rest.split_once('.') {
+            Some((pid, tail)) if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) => {
+                format!("metrics.{{pid}}.{tail}")
+            }
+            _ => normalized,
+        },
+        None => normalized,
+    }
+}
+
+/// 第 `stage` 阶段的修复开关：打开 [`STAGED_FIXES`] 的前 `stage` 项（0 = 全关）
+pub fn fixes_through(stage: usize) -> Fixes {
+    Fixes { p3_l1: stage >= 1 }
+}
+
+/// P3-L1 允许的（旧标签, 新标签, 是否胜方）：规格「P3 附加：新标签体系 / 落地方式」逐条列出的转换（用户 2026-11-29 修订）。
+/// 败方「缚地灵 → 尽力」「犯罪 → 缚地灵」不在其中（规则保证不会发生）；每条仍须与 Rust 分数的重算一致
+const P3_L1_TRANSITIONS: [(&str, &str, bool); 12] = [
+    ("被连累", "甩锅", false),
+    ("尽力", "碾压", true),
+    ("尽力", "正常", true),
+    ("尽力", "缚地灵", true),
+    ("正常", "碾压", true),
+    ("缚地灵", "碾压", true),
+    ("被爆", "碾压", true),
+    ("被爆", "正常", true),
+    ("被爆", "缚地灵", true),
+    ("正常", "尽力", false),
+    ("被爆", "尽力", false),
+    ("被爆", "缚地灵", false),
+];
+
+fn p3_l1_transition_allowed(old: &str, new: &str, win: bool) -> bool {
+    P3_L1_TRANSITIONS.contains(&(old, new, win))
+}
+
+/// 由 Rust 自己的分数重算出的某玩家新旧标签
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RecomputedLabels {
+    old: VerdictLabel,
+    new: VerdictLabel,
+    win: bool,
+}
+
+/// 从 `scoringInputs` 与 `scores` 两个根重建 `pid` 的 `LabelInput`，重算 TS 原判定与 P3-L1 新判定（阈值取入库数据）
+fn recompute_labels(roots: &[(&str, &Value)], pid: i64) -> Option<RecomputedLabels> {
+    let ctx = root(roots, "scoringInputs")?;
+    let queue_id = ctx["queueId"].as_i64()?;
+    let has_lanes = ctx["hasLanes"].as_bool()?;
+    let players: Vec<PlayerScoringInput> = serde_json::from_value(ctx["players"].clone()).ok()?;
+    let scores: Vec<PlayerScore> = serde_json::from_value(root(roots, "scores")?.clone()).ok()?;
+    if scores.len() != players.len() {
+        return None;
+    }
+    let i = players.iter().position(|p| p.participant_id == pid)?;
+    let (p, s) = (&players[i], &scores[i]);
+    if s.participant_id != pid {
+        return None;
+    }
+    let (mut has_mate, mut best, mut worst) = (false, true, true);
+    for (j, (q, t)) in players.iter().zip(&scores).enumerate() {
+        if j == i || q.team_id != p.team_id {
+            continue;
+        }
+        has_mate = true;
+        best &= t.total < s.total;
+        worst &= t.total > s.total;
+    }
+    let has_timeline = p.timeline.is_some();
+    let thresholds = lookup_thresholds(
+        &DEFAULT_SCORING_DATA.thresholds,
+        queue_id,
+        p.position,
+        has_lanes,
+        has_timeline,
+    );
+    let li = LabelInput {
+        win: p.win,
+        total: s.total,
+        sub: s.sub,
+        thresholds,
+        mitigated: s.mitigation.mitigated,
+        has_timeline,
+        team_best: has_mate && best,
+        team_worst: has_mate && worst,
+    };
+    Some(RecomputedLabels {
+        old: decide_label(&li),
+        new: decide_label_p3(&li, p.timeline.and_then(|t| t.gold_diff14)),
+        win: p.win,
+    })
+}
+
+/// P3-L1 谓词：本阶段标签 = 按本阶段分数重算的新标签，前一阶段标签 = 重算的旧标签，且转移在清单内
+fn p3_l1_new_label(v: &StageValues<'_>) -> bool {
+    p3_l1_recomputed(v).is_some()
+}
+
+/// 谓词主体：通过时返回（旧, 新, 是否胜方）
+fn p3_l1_recomputed(v: &StageValues<'_>) -> Option<(&'static str, &'static str, bool)> {
+    let (old, new) = (v.before.as_str()?, v.after.as_str()?);
+    let score = parent_of(v.after_roots, v.path)?;
+    let r = recompute_labels(v.after_roots, score["participantId"].as_i64()?)?;
+    (r.old.as_str() == old && r.new.as_str() == new && p3_l1_transition_allowed(old, new, r.win))
+        .then(|| (r.old.as_str(), r.new.as_str(), r.win))
+}
+
+/// P3-L1 分类：`胜 尽力→碾压` / `败 被连累→甩锅`
+fn p3_l1_tag(v: &StageValues<'_>) -> Option<String> {
+    let (old, new, win) = p3_l1_recomputed(v)?;
+    Some(format!("{} {old}→{new}", if win { "胜" } else { "败" }))
+}
+
+/// 分阶段登记的修复，按落地顺序（第 k 项 = R_{k−1} → R_k，开关见 [`fixes_through`]）
+pub const STAGED_FIXES: &[StagedFix] = &[StagedFix {
+    id: "P3-L1",
+    paths: &["scores[*].label"],
+    queues: &[],
+    when: p3_l1_new_label,
+    tag: p3_l1_tag,
+    ts: "labels.ts decideLabel：Carry → 尽力（胜方 ≥P80）→ 被连累（败方 ≥P70 或本队唯一最高 ≥P40）→ 被爆 → 犯罪 → 缚地灵 → 正常",
+    rust: "decide_label_p3：胜方 Carry → 碾压（对线 ≥ 同位置 P90 且 14 分钟对位经济差 ≥ +1500）→ 缚地灵（按条件）→ 正常；\
+           败方 甩锅（原被连累）→ 缚地灵（按条件，原为犯罪时保持犯罪）→ 尽力（总分 ≥ 同位置 P50）→ 原判定（被爆 / 犯罪 / 正常）",
+    reason: "用户 2026-11-29 决定的新标签体系（规格「P3 附加：新标签体系」）：败方打得不错的玩家缺少正面标签，胜方尽力与 Carry 区分度低。\
+             只改标签不改总分，106 条标注一致率（按总分）不受影响；大盘频率由 examples/label_freq 对规格表复现",
+    test: "labels::tests::should_*_under_p3_l1, score::tests::should_apply_p3_l1_only_when_fix_enabled, \
+           parity::tests::should_attribute_label_changes_to_p3_l1_stage, \
+           parity::tests::should_recompute_p3_l1_labels_and_reject_tampering, \
+           parity::tests::should_allow_only_listed_p3_l1_transitions",
+    affects_score: true,
+}];
+
+/// 一个阶段的比对结果；`diffs` 的 `expected` / `actual` 分别是前一阶段 / 本阶段的值；
+/// `tags` 是登记内差异按 [`StagedFix::tag`] 分类的命中人数
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageReport {
+    pub id: &'static str,
+    pub diffs: Vec<Diff>,
+    pub tags: std::collections::BTreeMap<String, usize>,
+}
+
+/// 一局 Rust 产物的各个根（某一组修复开关下）；`scoring_inputs` 只供阶段谓词重算，不参与比对
+#[derive(Debug, Clone)]
+struct RustRoots {
+    snapshot: Value,
+    remapped: Value,
+    cards: Value,
+    team_context: Value,
+    selection: Value,
+    deaths: Value,
+    metrics: Value,
+    scores: Value,
+    scoring_inputs: Value,
+}
+
+impl RustRoots {
+    /// 比对根（与 TS 黄金、或阶段之间）
+    fn compared(&self) -> [(&'static str, &Value); 8] {
+        [
+            ("snapshot", &self.snapshot),
+            ("remappedTimeline", &self.remapped),
+            ("timelineCards", &self.cards),
+            ("teamContext", &self.team_context),
+            ("cardSelection", &self.selection),
+            ("deaths", &self.deaths),
+            ("metrics", &self.metrics),
+            ("scores", &self.scores),
+        ]
+    }
+
+    /// 比对根 + `scoringInputs`（谓词用）
+    fn with_context(&self) -> [(&'static str, &Value); 9] {
+        let [a, b, c, d, e, f, g, h] = self.compared();
+        [
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+            ("scoringInputs", &self.scoring_inputs),
+        ]
+    }
+}
+
+/// 比较两阶段的比对根，差异逐处按 `fix` 判定（`expected` = 前一阶段值，`actual` = 本阶段值）
+fn stage_report(
+    fix: &'static StagedFix,
+    queue_id: i64,
+    before: &RustRoots,
+    after: &RustRoots,
+) -> StageReport {
+    let (b_roots, a_roots) = (before.with_context(), after.with_context());
+    let mut diffs = Vec::new();
+    for ((name, b), (_, a)) in before.compared().iter().zip(after.compared().iter()) {
+        diff_json(name, b, a, &mut diffs);
+    }
+    let mut tags = std::collections::BTreeMap::new();
+    for d in &mut diffs {
+        let v = StageValues {
+            path: &d.path,
+            before: &d.expected,
+            after: &d.actual,
+            before_roots: &b_roots,
+            after_roots: &a_roots,
+        };
+        if fix.covers(queue_id, &v) {
+            d.registered = Some(fix.id);
+            if let Some(t) = (fix.tag)(&v) {
+                *tags.entry(t).or_default() += 1;
+            }
+        }
+    }
+    StageReport {
+        id: fix.id,
+        diffs,
+        tags,
+    }
+}
+
+/// 依次打开 [`STAGED_FIXES`]，返回每个阶段的比对结果；`roots_for(stage)` 产出该阶段的 Rust 根
+fn run_stages(
+    queue_id: i64,
+    r0: RustRoots,
+    mut roots_for: impl FnMut(usize) -> Result<RustRoots, String>,
+) -> Result<Vec<StageReport>, String> {
+    let mut stages = Vec::new();
+    let mut prev = r0;
+    for (k, fix) in STAGED_FIXES.iter().enumerate() {
+        let next = roots_for(k + 1)?;
+        stages.push(stage_report(fix, queue_id, &prev, &next));
+        prev = next;
+    }
+    Ok(stages)
+}
+
 /// 差异示例里该路径的取值是否含个人信息（名字 / puuid），须脱敏后再打印
 ///
 /// 命中规则：路径以 `.name` / `.opponentName` 结尾，或最后一段（去掉下标）含 `Name` / `puuid`（不分大小写）；
@@ -603,18 +893,23 @@ pub struct Diff {
 ///
 /// - `timeline_cards`: v2 黄金里比对过的 TS 卡片张数；v1 黄金或 TS 无卡片（`null`）时为 `None`
 /// - `scores`: v3 黄金里比对过的 TS 评分人数；v1 / v2 黄金为 `None`
+/// - `stages`: v3 黄金的分阶段比对结果（按 [`STAGED_FIXES`] 顺序）；v1 / v2 为空
 #[derive(Debug, Clone, PartialEq)]
 pub struct GoldenReport {
     pub name: String,
     pub diffs: Vec<Diff>,
     pub timeline_cards: Option<usize>,
     pub scores: Option<usize>,
+    pub stages: Vec<StageReport>,
 }
 
 impl GoldenReport {
-    /// 登记表外的差异
+    /// 登记表外的差异（含各阶段里未命中该阶段登记的差异）
     pub fn unregistered(&self) -> impl Iterator<Item = &Diff> + '_ {
-        self.diffs.iter().filter(|d| d.registered.is_none())
+        self.diffs
+            .iter()
+            .chain(self.stages.iter().flat_map(|s| s.diffs.iter()))
+            .filter(|d| d.registered.is_none())
     }
 }
 
@@ -824,19 +1119,11 @@ fn to_json<T: serde::Serialize>(name: &str, what: &str, v: &T) -> Result<Value, 
     serde_json::to_value(v).map_err(|e| format!("{name}: {what}序列化失败: {e}"))
 }
 
-/// LCU 黄金：`from_lcu` → `build_snapshot` 对 `expected.snapshot`，`MatchInput.timeline`（Rust remap 结果）对
-/// `expected.remappedTimeline`；v2 起用 `build_snapshot_timeline` 对卡片三段（Rust 返回 `None` 时三者按 `null` 比）；
-/// v3 起再对 `deaths` / `metrics`（同上按 `null` 比）与 `scores`（[`score_snapshot`]，入库基准）。
-/// 名称表完全取自黄金（`championNames` / `spellNames` / `spellFallback`）；`me_puuid` 取输入里的战绩查询对象
-/// （[`LcuGame::queried_puuid`]），不看 TS 结果，所以 isMe 的任何分歧都会以登记表外差异暴露。
-fn check_lcu_golden(golden: &Value, name: String, version: u64) -> Result<GoldenReport, String> {
-    let expected = &golden["expected"];
-    if version >= 2 {
-        require_keys(expected, &P2_KEYS, &name, version)?;
-    }
-    if version >= 3 {
-        require_keys(expected, &P3_KEYS, &name, version)?;
-    }
+/// LCU 黄金 → (中立输入, 快照)；名称表完全取自黄金，`me_puuid` 取战绩查询对象
+fn lcu_input_and_snapshot(
+    golden: &Value,
+    name: &str,
+) -> Result<(MatchInput, MatchSnapshot), String> {
     let input = &golden["input"];
     let game: LcuGame = serde_json::from_value(input["game"].clone())
         .map_err(|e| format!("{name}: input.game 解析失败: {e}"))?;
@@ -851,11 +1138,107 @@ fn check_lcu_golden(golden: &Value, name: String, version: u64) -> Result<Golden
         parse_name_map("spellNames", &input["spellNames"])?,
         fallback,
     );
-
     let match_input = from_lcu(&game, slim.as_ref(), &names, game.queried_puuid());
     let snap = build_snapshot(&match_input);
-    let snapshot = to_json(&name, "快照", &snap)?;
-    let remapped = to_json(&name, "时间线", &match_input.timeline)?;
+    Ok((match_input, snap))
+}
+
+/// 某组修复开关下的 LCU Rust 根；`version` < 2 / < 3 时对应段为 `null`
+fn lcu_rust_roots(
+    match_input: &MatchInput,
+    snap: &MatchSnapshot,
+    version: u64,
+    fixes: Fixes,
+    name: &str,
+) -> Result<RustRoots, String> {
+    let snap_tl = build_snapshot_timeline(match_input, snap);
+    let mut r = RustRoots {
+        snapshot: to_json(name, "快照", snap)?,
+        remapped: to_json(name, "时间线", &match_input.timeline)?,
+        cards: Value::Null,
+        team_context: Value::Null,
+        selection: Value::Null,
+        deaths: Value::Null,
+        metrics: Value::Null,
+        scores: Value::Null,
+        scoring_inputs: Value::Null,
+    };
+    if version >= 2 {
+        if let Some(t) = &snap_tl {
+            let pids: Vec<i64> = snap.players.iter().map(|p| p.participant_id).collect();
+            r.cards = to_json(name, "卡片", &t.cards)?;
+            r.team_context = to_json(name, "队伍上下文", &t.team_context)?;
+            r.selection = card_selection_value(&t.cards, &pids);
+        }
+    }
+    if version >= 3 {
+        if let Some(t) = &snap_tl {
+            r.deaths = to_json(name, "阵亡归责", &t.deaths)?;
+            r.metrics = to_json(name, "时间线指标", &t.metrics)?;
+        }
+        let scores = score_snapshot_with(snap, snap_tl.as_ref(), &DEFAULT_SCORING_DATA, fixes);
+        r.scores = to_json(name, "评分", &scores)?;
+        r.scoring_inputs = json!({
+            "queueId": snap.queue_id,
+            "hasLanes": snap.mode_context.has_lanes,
+            "players": to_json(name, "打分输入", &snapshot_scoring_inputs(snap, snap_tl.as_ref()))?,
+        });
+    }
+    Ok(r)
+}
+
+/// 某组修复开关下的 SGP Rust 根（只有 P3 段与 `scoringInputs`）
+fn sgp_rust_roots(
+    summary: &SgpSummary,
+    slim: Option<&SlimTimeline>,
+    fixes: Fixes,
+    name: &str,
+) -> Result<RustRoots, String> {
+    let s = scoring_inputs_from_summary(summary, slim);
+    let has_lanes = LANED_QUEUES.contains(&summary.queue_id);
+    let ctx = ScoringContext {
+        queue_id: summary.queue_id,
+        has_lanes,
+    };
+    Ok(RustRoots {
+        snapshot: Value::Null,
+        remapped: Value::Null,
+        cards: Value::Null,
+        team_context: Value::Null,
+        selection: Value::Null,
+        deaths: to_json(name, "阵亡归责", &s.deaths)?,
+        metrics: to_json(name, "时间线指标", &s.metrics)?,
+        scores: to_json(
+            name,
+            "评分",
+            &score_players_with(&s.inputs, ctx, &DEFAULT_SCORING_DATA, fixes),
+        )?,
+        scoring_inputs: json!({
+            "queueId": summary.queue_id,
+            "hasLanes": has_lanes,
+            "players": to_json(name, "打分输入", &s.inputs)?,
+        }),
+    })
+}
+
+/// LCU 黄金：`from_lcu` → `build_snapshot` 对 `expected.snapshot`，`MatchInput.timeline`（Rust remap 结果）对
+/// `expected.remappedTimeline`；v2 起用 `build_snapshot_timeline` 对卡片三段（Rust 返回 `None` 时三者按 `null` 比）；
+/// v3 起再对 `deaths` / `metrics`（同上按 `null` 比）与 `scores`（[`score_snapshot_with`]，入库基准）。
+/// 这些都是 R₀（[`fixes_through`]`(0)` = 全部分阶段修复关闭）；v3 之后再跑分阶段（[`run_stages`]）。
+/// 名称表完全取自黄金（`championNames` / `spellNames` / `spellFallback`）；`me_puuid` 取输入里的战绩查询对象
+/// （[`LcuGame::queried_puuid`]），不看 TS 结果，所以 isMe 的任何分歧都会以登记表外差异暴露。
+fn check_lcu_golden(golden: &Value, name: String, version: u64) -> Result<GoldenReport, String> {
+    let expected = &golden["expected"];
+    if version >= 2 {
+        require_keys(expected, &P2_KEYS, &name, version)?;
+    }
+    if version >= 3 {
+        require_keys(expected, &P3_KEYS, &name, version)?;
+    }
+    let (match_input, snap) = lcu_input_and_snapshot(golden, &name)?;
+    let queue_id = match_input.queue_id;
+    // R₀：全部分阶段修复关闭，与 TS 比
+    let r0 = lcu_rust_roots(&match_input, &snap, version, fixes_through(0), &name)?;
 
     // TS 侧的 P1 根，供谓词要求两侧一致
     let expected_p1_roots = [
@@ -863,34 +1246,27 @@ fn check_lcu_golden(golden: &Value, name: String, version: u64) -> Result<Golden
         ("remappedTimeline", &expected["remappedTimeline"]),
     ];
     let mut diffs = Vec::new();
-    diff_json("snapshot", &expected["snapshot"], &snapshot, &mut diffs);
+    diff_json("snapshot", &expected["snapshot"], &r0.snapshot, &mut diffs);
     diff_json(
         "remappedTimeline",
         &expected["remappedTimeline"],
-        &remapped,
+        &r0.remapped,
         &mut diffs,
     );
 
-    // 时间线段（卡片 / 队伍上下文 / 阵亡归责 / 指标）只算一次，P2 与 P3 共用
-    let snap_tl = build_snapshot_timeline(&match_input, &snap);
-
     // P2（v2 起）：卡片、队伍上下文、选卡；Rust 无时间线段时三者都是 null，对应 TS 的 null
-    let (mut cards, mut team_context, mut selection) = (Value::Null, Value::Null, Value::Null);
     // TS 卡片（经 P2-F1 预处理后）：谓词按下标对照同一张卡
     let mut expected_cards = Value::Null;
     let mut timeline_cards = None;
     if version >= 2 {
-        if let Some(t) = &snap_tl {
-            let pids: Vec<i64> = snap.players.iter().map(|p| p.participant_id).collect();
-            cards = to_json(&name, "卡片", &t.cards)?;
-            team_context = to_json(&name, "队伍上下文", &t.team_context)?;
-            selection = card_selection_value(&t.cards, &pids);
-        }
         timeline_cards = expected["timelineCards"].as_array().map(Vec::len);
         // P2-F1：先摘掉 TS 给 remap 失配玩家出的全 0 视野卡（每张记一处差异），再逐张比对
         expected_cards = expected["timelineCards"].clone();
         let mut expected_selection = expected["cardSelection"].clone();
-        let p1_roots = [("snapshot", &snapshot), ("remappedTimeline", &remapped)];
+        let p1_roots = [
+            ("snapshot", &r0.snapshot),
+            ("remappedTimeline", &r0.remapped),
+        ];
         diffs.extend(
             strip_p2_f1_cards(
                 &mut expected_cards,
@@ -900,66 +1276,62 @@ fn check_lcu_golden(golden: &Value, name: String, version: u64) -> Result<Golden
             )
             .map_err(|e| format!("{name}: {e}"))?,
         );
-        diff_json("timelineCards", &expected_cards, &cards, &mut diffs);
+        diff_json("timelineCards", &expected_cards, &r0.cards, &mut diffs);
         diff_json(
             "teamContext",
             &expected["teamContext"],
-            &team_context,
+            &r0.team_context,
             &mut diffs,
         );
-        diff_json("cardSelection", &expected_selection, &selection, &mut diffs);
+        diff_json(
+            "cardSelection",
+            &expected_selection,
+            &r0.selection,
+            &mut diffs,
+        );
     }
 
     // P3（v3 起）：阵亡归责、时间线指标（无时间线段时为 null）、评分（恒为数组）
-    let (mut deaths, mut metrics, mut scores) = (Value::Null, Value::Null, Value::Null);
     let mut scores_compared = None;
     if version >= 3 {
-        if let Some(t) = &snap_tl {
-            deaths = to_json(&name, "阵亡归责", &t.deaths)?;
-            metrics = to_json(&name, "时间线指标", &t.metrics)?;
-        }
-        // R₀（全部修复关闭）与 TS 比；修复后的阶段在 T2 加入
-        let rust_scores =
-            score_snapshot_with(&snap, snap_tl.as_ref(), &DEFAULT_SCORING_DATA, Fixes::NONE);
-        scores = to_json(&name, "评分", &rust_scores)?;
         scores_compared = expected["scores"].as_array().map(Vec::len);
-        diff_json("deaths", &expected["deaths"], &deaths, &mut diffs);
-        diff_json("metrics", &expected["metrics"], &metrics, &mut diffs);
-        diff_json("scores", &expected["scores"], &scores, &mut diffs);
+        diff_json("deaths", &expected["deaths"], &r0.deaths, &mut diffs);
+        diff_json("metrics", &expected["metrics"], &r0.metrics, &mut diffs);
+        diff_json("scores", &expected["scores"], &r0.scores, &mut diffs);
     }
 
-    let roots = [
-        ("snapshot", &snapshot),
-        ("remappedTimeline", &remapped),
-        ("timelineCards", &cards),
-        ("teamContext", &team_context),
-        ("cardSelection", &selection),
-        ("deaths", &deaths),
-        ("metrics", &metrics),
-        ("scores", &scores),
-    ];
+    let roots = r0.compared();
     for d in &mut diffs {
         let values = DiffValues {
             expected: &d.expected,
             actual: &d.actual,
             actual_parent: parent_of(&roots, &d.path),
-            cards: card_pair(&expected_cards, &cards, &d.path),
+            cards: card_pair(&expected_cards, &r0.cards, &d.path),
             expected_roots: &expected_p1_roots,
             actual_roots: &roots,
         };
-        d.registered =
-            find_expected_in(EXPECTED_DIFFS, &d.path, game.queue_id, &values).map(|e| e.id);
+        d.registered = find_expected_in(EXPECTED_DIFFS, &d.path, queue_id, &values).map(|e| e.id);
     }
+
+    // 分阶段修复（v3 起）
+    let stages = if version >= 3 {
+        run_stages(queue_id, r0.clone(), |stage| {
+            lcu_rust_roots(&match_input, &snap, version, fixes_through(stage), &name)
+        })?
+    } else {
+        Vec::new()
+    };
     Ok(GoldenReport {
         name,
         diffs,
         timeline_cards,
         scores: scores_compared,
+        stages,
     })
 }
 
 /// SGP 评分黄金（只有 v3）：`input.summary` + `input.slim` 经 [`scoring_inputs_from_summary`] 打分
-/// （入库基准，`hasLanes` 按 [`LANED_QUEUES`]），对 `deaths` / `metrics` / `scores`；登记表按 SUMMARY 的队列查
+/// （入库基准，`hasLanes` 按 [`LANED_QUEUES`]），对 `deaths` / `metrics` / `scores`（R₀）；登记表按 SUMMARY 的队列查，再跑分阶段
 fn check_sgp_golden(golden: &Value, name: String, version: u64) -> Result<GoldenReport, String> {
     if version < 3 {
         return Err(format!("{name}: sgp 黄金至少 v3（实际 v{version}）"));
@@ -970,27 +1342,12 @@ fn check_sgp_golden(golden: &Value, name: String, version: u64) -> Result<Golden
         .map_err(|e| format!("{name}: input.summary 解析失败: {e}"))?;
     let slim: Option<SlimTimeline> = serde_json::from_value(golden["input"]["slim"].clone())
         .map_err(|e| format!("{name}: input.slim 解析失败: {e}"))?;
-    let s = scoring_inputs_from_summary(&summary, slim.as_ref());
-    let ctx = ScoringContext {
-        queue_id: summary.queue_id,
-        has_lanes: LANED_QUEUES.contains(&summary.queue_id),
-    };
-    let deaths = to_json(&name, "阵亡归责", &s.deaths)?;
-    let metrics = to_json(&name, "时间线指标", &s.metrics)?;
-    let scores = to_json(
-        &name,
-        "评分",
-        &score_players_with(&s.inputs, ctx, &DEFAULT_SCORING_DATA, Fixes::NONE),
-    )?;
+    let r0 = sgp_rust_roots(&summary, slim.as_ref(), fixes_through(0), &name)?;
     let mut diffs = Vec::new();
-    diff_json("deaths", &expected["deaths"], &deaths, &mut diffs);
-    diff_json("metrics", &expected["metrics"], &metrics, &mut diffs);
-    diff_json("scores", &expected["scores"], &scores, &mut diffs);
-    let roots = [
-        ("deaths", &deaths),
-        ("metrics", &metrics),
-        ("scores", &scores),
-    ];
+    diff_json("deaths", &expected["deaths"], &r0.deaths, &mut diffs);
+    diff_json("metrics", &expected["metrics"], &r0.metrics, &mut diffs);
+    diff_json("scores", &expected["scores"], &r0.scores, &mut diffs);
+    let roots = r0.compared();
     for d in &mut diffs {
         let values = DiffValues {
             expected: &d.expected,
@@ -1003,11 +1360,15 @@ fn check_sgp_golden(golden: &Value, name: String, version: u64) -> Result<Golden
         d.registered =
             find_expected_in(EXPECTED_DIFFS, &d.path, summary.queue_id, &values).map(|e| e.id);
     }
+    let stages = run_stages(summary.queue_id, r0.clone(), |stage| {
+        sgp_rust_roots(&summary, slim.as_ref(), fixes_through(stage), &name)
+    })?;
     Ok(GoldenReport {
         name,
         diffs,
         timeline_cards: None,
         scores: expected["scores"].as_array().map(Vec::len),
+        stages,
     })
 }
 
@@ -2057,7 +2418,11 @@ mod tests {
         let golden: Value = serde_json::from_str(text).unwrap();
         let report = check_golden(&golden).unwrap();
         let mut got: std::collections::BTreeMap<&str, usize> = Default::default();
-        for d in &report.diffs {
+        for d in report
+            .diffs
+            .iter()
+            .chain(report.stages.iter().flat_map(|s| s.diffs.iter()))
+        {
             *got.entry(d.registered.unwrap()).or_default() += 1;
         }
         let want: std::collections::BTreeMap<&str, usize> = pinned.iter().copied().collect();
@@ -2066,36 +2431,64 @@ mod tests {
 
     #[test]
     fn should_match_ts_golden_regression_a() {
-        assert_registered_exactly(GOLDEN_A, &[("P1-F3", 16)]);
+        assert_registered_exactly(GOLDEN_A, &[("P1-F3", 16), ("P3-L1", 4)]);
+        assert_p3_l1_transitions(GOLDEN_A, &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 3)]);
     }
 
     #[test]
     fn should_match_ts_golden_regression_b() {
-        assert_registered_exactly(GOLDEN_B, &[("P1-F3", 16)]);
+        assert_registered_exactly(GOLDEN_B, &[("P1-F3", 16), ("P3-L1", 4)]);
+        assert_p3_l1_transitions(
+            GOLDEN_B,
+            &[
+                ("败 被连累→甩锅", 1),
+                ("胜 尽力→正常", 1),
+                ("败 正常→尽力", 2),
+            ],
+        );
     }
 
     /// 回归局 A 改 queueId=400 后由 TS 实生成的黄金：F1 全部生效
     #[test]
     fn should_match_ts_golden_regression_a_queue_400() {
-        assert_registered_exactly(GOLDEN_A_Q400, &[("P1-F1", 32), ("P1-F3", 16)]);
+        assert_registered_exactly(GOLDEN_A_Q400, &[("P1-F1", 32), ("P1-F3", 16), ("P3-L1", 4)]);
+        assert_p3_l1_transitions(GOLDEN_A_Q400, &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 3)]);
     }
 
     /// 回归局 A 删掉三名玩家的部分名字字段后由 TS 实生成的黄金：F4 全部生效
     /// app 形状、空串名字：TS 拼出 "玩家3#"、"#"、"#0000"；app Stats 无视野字段，F3 不出现
     #[test]
     fn should_match_ts_golden_regression_a_app_blank_names() {
-        assert_registered_exactly(GOLDEN_A_APP_NAMES, &[("P1-F4", 12)]);
+        assert_registered_exactly(GOLDEN_A_APP_NAMES, &[("P1-F4", 12), ("P3-L1", 3)]);
+        assert_p3_l1_transitions(
+            GOLDEN_A_APP_NAMES,
+            &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 2)],
+        );
     }
 
     #[test]
     fn should_match_ts_golden_regression_a_missing_names() {
-        assert_registered_exactly(GOLDEN_A_NAMES, &[("P1-F3", 16), ("P1-F4", 12)]);
+        assert_registered_exactly(
+            GOLDEN_A_NAMES,
+            &[("P1-F3", 16), ("P1-F4", 12), ("P3-L1", 4)],
+        );
+        assert_p3_l1_transitions(
+            GOLDEN_A_NAMES,
+            &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 3)],
+        );
     }
 
     /// 回归局 A 的 remap 失配变体：TS 给失配玩家出的全 0 视野卡由 P2-F1 摘掉，其余卡逐张一致
     #[test]
     fn should_match_ts_golden_regression_a_remap_miss() {
-        assert_registered_exactly(GOLDEN_A_REMAP_MISS, &[("P1-F3", 16), ("P2-F1", 1)]);
+        assert_registered_exactly(
+            GOLDEN_A_REMAP_MISS,
+            &[("P1-F3", 16), ("P2-F1", 1), ("P3-L1", 3)],
+        );
+        assert_p3_l1_transitions(
+            GOLDEN_A_REMAP_MISS,
+            &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 2)],
+        );
     }
 
     #[test]
@@ -2238,7 +2631,8 @@ mod tests {
 
     #[test]
     fn should_match_ts_golden_regression_a_sgp() {
-        assert_registered_exactly(GOLDEN_A_SGP, &[]);
+        assert_registered_exactly(GOLDEN_A_SGP, &[("P3-L1", 4)]);
+        assert_p3_l1_transitions(GOLDEN_A_SGP, &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 3)]);
     }
 
     #[test]
@@ -2255,12 +2649,28 @@ mod tests {
 
     #[test]
     fn should_match_ts_golden_regression_a_notl() {
-        assert_registered_exactly(GOLDEN_A_NOTL, &[("P1-F3", 16)]);
+        assert_registered_exactly(GOLDEN_A_NOTL, &[("P1-F3", 16), ("P3-L1", 4)]);
+        assert_p3_l1_transitions(
+            GOLDEN_A_NOTL,
+            &[
+                ("败 被连累→甩锅", 1),
+                ("胜 尽力→正常", 2),
+                ("败 正常→尽力", 1),
+            ],
+        );
     }
 
     #[test]
     fn should_match_ts_golden_regression_a_sgp_notl() {
-        assert_registered_exactly(GOLDEN_A_SGP_NOTL, &[]);
+        assert_registered_exactly(GOLDEN_A_SGP_NOTL, &[("P3-L1", 4)]);
+        assert_p3_l1_transitions(
+            GOLDEN_A_SGP_NOTL,
+            &[
+                ("败 被连累→甩锅", 1),
+                ("胜 尽力→正常", 2),
+                ("败 正常→尽力", 1),
+            ],
+        );
     }
 
     /// 无时间线黄金确实走了无时间线分支：输入没有时间线，评分与有时间线的回归局 A 不同（阈值 `|notl`、罪行截断）
@@ -2289,5 +2699,329 @@ mod tests {
         let lcu: Value = serde_json::from_str(GOLDEN_A).unwrap();
         let sgp: Value = serde_json::from_str(GOLDEN_A_SGP).unwrap();
         assert_eq!(lcu["expected"]["deaths"], sgp["expected"]["deaths"]);
+    }
+
+    /// 全部入库黄金（LCU 与 SGP、有 / 无时间线）
+    const ALL_GOLDENS: [&str; 9] = [
+        GOLDEN_A,
+        GOLDEN_B,
+        GOLDEN_A_Q400,
+        GOLDEN_A_NAMES,
+        GOLDEN_A_APP_NAMES,
+        GOLDEN_A_REMAP_MISS,
+        GOLDEN_A_SGP,
+        GOLDEN_A_NOTL,
+        GOLDEN_A_SGP_NOTL,
+    ];
+
+    // ═════ 分阶段对拍 ═════
+    #[test]
+    fn should_normalize_stage_paths() {
+        assert_eq!(stage_path("scores[3].label"), "scores[*].label");
+        assert_eq!(
+            stage_path("metrics.4.deathCostPerMin"),
+            "metrics.{pid}.deathCostPerMin"
+        );
+        assert_eq!(
+            stage_path("scores[1].deaths[0].kind"),
+            "scores[*].deaths[*].kind"
+        );
+        assert_eq!(
+            stage_path("timelineCards[12].numbers.length"),
+            "timelineCards[*].numbers.length"
+        );
+    }
+
+    #[test]
+    fn should_keep_staged_fixes_complete_and_ordered() {
+        let mut seen = BTreeSet::new();
+        for (k, f) in STAGED_FIXES.iter().enumerate() {
+            assert!(seen.insert(f.id), "{} 重复", f.id);
+            assert!(
+                EXPECTED_DIFFS.iter().all(|e| e.id != f.id),
+                "{} 与 EXPECTED_DIFFS 重名",
+                f.id
+            );
+            assert!(
+                !f.paths.is_empty() && f.paths.iter().all(|p| !p.contains("**")),
+                "{}",
+                f.id
+            );
+            assert!(
+                !f.ts.is_empty()
+                    && !f.rust.is_empty()
+                    && !f.reason.is_empty()
+                    && !f.test.is_empty()
+            );
+            assert!(f.affects_score, "{} 影响分数 / 标签，须带标注复测", f.id);
+            assert_ne!(
+                fixes_through(k),
+                fixes_through(k + 1),
+                "第 {} 阶段没有打开新开关",
+                k + 1
+            );
+        }
+        assert_eq!(fixes_through(0), Fixes::NONE);
+        assert_eq!(fixes_through(STAGED_FIXES.len()), Fixes::ALL);
+    }
+
+    /// 回归局 A 的 R₀ / R₁ 根（LCU 黄金）
+    fn regression_a_roots(stage: usize) -> RustRoots {
+        let golden: Value = serde_json::from_str(GOLDEN_A).unwrap();
+        let (match_input, snap) = lcu_input_and_snapshot(&golden, "regression-a").unwrap();
+        lcu_rust_roots(&match_input, &snap, 3, fixes_through(stage), "regression-a").unwrap()
+    }
+
+    /// 每份入库黄金（含 SGP 与无时间线变体）的 P3-L1 阶段：只有 `scores[*].label` 变化，且全部登记内。
+    /// 总分与分项零差异：阶段里没有任何 `scores[*].label` 以外的路径，所以 `total` / `sub` / `contributions` 在 R₀→R_L1 间逐项相同
+    #[test]
+    fn should_attribute_label_changes_to_p3_l1_stage() {
+        for text in ALL_GOLDENS {
+            let golden: Value = serde_json::from_str(text).unwrap();
+            let report = check_golden(&golden).unwrap();
+            let stage = report
+                .stages
+                .iter()
+                .find(|s| s.id == "P3-L1")
+                .expect("有 P3-L1 阶段");
+            for d in &stage.diffs {
+                assert_eq!(
+                    stage_path(&d.path),
+                    "scores[*].label",
+                    "{} {}",
+                    report.name,
+                    d.path
+                );
+                assert_eq!(d.registered, Some("P3-L1"), "{} {d:?}", report.name);
+            }
+            assert_eq!(
+                stage.tags.values().sum::<usize>(),
+                stage.diffs.len(),
+                "{} 每处登记内差异都应有分类",
+                report.name
+            );
+        }
+    }
+
+    /// 谓词的重算与 Rust 实际输出逐人一致；旧 / 新标签被篡改或转移不在清单里时不放行
+    #[test]
+    fn should_recompute_p3_l1_labels_and_reject_tampering() {
+        let (r0, r1) = (regression_a_roots(0), regression_a_roots(1));
+        let (before, after) = (r0.with_context(), r1.with_context());
+        let scores = r1.scores.as_array().unwrap();
+        for (i, s) in scores.iter().enumerate() {
+            let pid = s["participantId"].as_i64().unwrap();
+            let r = recompute_labels(&after, pid).expect("可重算");
+            assert_eq!(r.new.as_str(), s["label"].as_str().unwrap(), "pid {pid}");
+            assert_eq!(
+                r.old.as_str(),
+                r0.scores[i]["label"].as_str().unwrap(),
+                "pid {pid}"
+            );
+            let path = format!("scores[{i}].label");
+            let ok = |b: &str, a: &str| {
+                p3_l1_new_label(&StageValues {
+                    path: &path,
+                    before: &Value::from(b),
+                    after: &Value::from(a),
+                    before_roots: &before,
+                    after_roots: &after,
+                })
+            };
+            let (old, new) = (r.old.as_str(), r.new.as_str());
+            if old != new {
+                assert!(ok(old, new), "pid {pid} {old}→{new} 应放行");
+            }
+            // 变异：任何不等于重算新 / 旧标签的值都不放行，哪怕转移本身在清单里
+            for wrong in ALL_LABELS {
+                if wrong != new {
+                    assert!(!ok(old, wrong), "pid {pid} 新标签 {old}→{wrong} 不应放行");
+                }
+                if wrong != old {
+                    assert!(!ok(wrong, new), "pid {pid} 旧标签 {wrong}→{new} 不应放行");
+                }
+            }
+        }
+    }
+
+    /// 变异：整局经 `stage_report` 篡改单人的新 / 旧标签，篡改处必须落在登记表外
+    #[test]
+    fn should_not_absorb_wrong_p3_l1_labels_in_stage_report() {
+        let (r0, r1) = (regression_a_roots(0), regression_a_roots(1));
+        let n = r1.scores.as_array().unwrap().len();
+        let unreg = |before: &RustRoots, after: &RustRoots| -> Vec<String> {
+            stage_report(&STAGED_FIXES[0], 420, before, after)
+                .diffs
+                .iter()
+                .filter(|d| d.registered.is_none())
+                .map(|d| d.path.clone())
+                .collect()
+        };
+        assert!(unreg(&r0, &r1).is_empty(), "未篡改时全部登记内");
+        for i in 0..n {
+            let (old, new) = (
+                r0.scores[i]["label"].as_str().unwrap().to_string(),
+                r1.scores[i]["label"].as_str().unwrap().to_string(),
+            );
+            for wrong in ALL_LABELS {
+                if wrong != new && wrong != old {
+                    let mut bad = r1.clone();
+                    bad.scores[i]["label"] = Value::from(wrong);
+                    assert_eq!(
+                        unreg(&r0, &bad),
+                        vec![format!("scores[{i}].label")],
+                        "{i}: 新标签篡改为 {wrong}（{old}→{new}）"
+                    );
+                }
+                if wrong != old && wrong != new {
+                    let mut bad = r0.clone();
+                    bad.scores[i]["label"] = Value::from(wrong);
+                    assert_eq!(
+                        unreg(&bad, &r1),
+                        vec![format!("scores[{i}].label")],
+                        "{i}: 旧标签篡改为 {wrong}（{old}→{new}）"
+                    );
+                }
+            }
+        }
+    }
+
+    const ALL_LABELS: [&str; 9] = [
+        "Carry",
+        "尽力",
+        "犯罪",
+        "被爆",
+        "被连累",
+        "缚地灵",
+        "正常",
+        "甩锅",
+        "碾压",
+    ];
+
+    /// 规格「落地方式」逐条列出的转换才放行；败方缚地灵→尽力、犯罪→缚地灵、胜负错位一律不放行
+    #[test]
+    fn should_allow_only_listed_p3_l1_transitions() {
+        let allowed = [
+            ("被连累", "甩锅", false),
+            ("尽力", "碾压", true),
+            ("尽力", "正常", true),
+            ("尽力", "缚地灵", true),
+            ("正常", "碾压", true),
+            ("缚地灵", "碾压", true),
+            ("被爆", "碾压", true),
+            ("被爆", "正常", true),
+            ("被爆", "缚地灵", true),
+            ("正常", "尽力", false),
+            ("被爆", "尽力", false),
+            ("被爆", "缚地灵", false),
+        ];
+        for (old, new, win) in allowed {
+            assert!(p3_l1_transition_allowed(old, new, win), "{old}→{new} {win}");
+            assert!(
+                !p3_l1_transition_allowed(old, new, !win) || (old, new) == ("被爆", "缚地灵"),
+                "{old}→{new} 胜负错位不应放行"
+            );
+        }
+        // 穷举：清单之外的每个 (旧, 新, 胜负) 都不放行
+        for old in ALL_LABELS {
+            for new in ALL_LABELS {
+                for win in [false, true] {
+                    assert_eq!(
+                        p3_l1_transition_allowed(old, new, win),
+                        allowed.contains(&(old, new, win)),
+                        "{old}→{new} {win}"
+                    );
+                }
+            }
+        }
+        // 用户 2026-11-29 明确排除或规则保证不出现的转换
+        assert!(!p3_l1_transition_allowed("缚地灵", "尽力", false));
+        assert!(!p3_l1_transition_allowed("犯罪", "缚地灵", false));
+        assert!(!p3_l1_transition_allowed("犯罪", "尽力", false));
+        assert!(!p3_l1_transition_allowed("被连累", "甩锅", true));
+        assert!(!p3_l1_transition_allowed("Carry", "碾压", true));
+        assert!(!p3_l1_transition_allowed("正常", "甩锅", false));
+    }
+
+    /// 阶段里出现登记路径以外的变化（这里伪造一处总分变化）必须报为登记表外
+    #[test]
+    fn should_flag_stage_change_outside_registered_paths() {
+        let r0 = regression_a_roots(0);
+        let mut r1 = regression_a_roots(1);
+        let t = r1.scores[0]["total"].as_f64().unwrap();
+        r1.scores[0]["total"] = Value::from(t + 0.5);
+        let report = stage_report(&STAGED_FIXES[0], 420, &r0, &r1);
+        let stray: Vec<&str> = report
+            .diffs
+            .iter()
+            .filter(|d| d.registered.is_none())
+            .map(|d| d.path.as_str())
+            .collect();
+        assert_eq!(stray, vec!["scores[0].total"]);
+    }
+
+    /// 入库黄金只覆盖 3 种转换；这里把一名非 Carry 的胜方改成「对线极高 + 14 分钟 +2000」，
+    /// 经同一谓词核对「→碾压」：重算得碾压，清单内的旧标签放行，其他新标签不放行
+    #[test]
+    fn should_accept_dominant_only_when_recomputed_from_lane_and_gold_diff() {
+        let mut r1 = regression_a_roots(1);
+        let players = r1.scoring_inputs["players"].as_array().unwrap().clone();
+        let i = players
+            .iter()
+            .enumerate()
+            .position(|(i, p)| {
+                p["win"] == true
+                    && !p["timeline"].is_null()
+                    && r1.scores[i]["label"] != "Carry"
+                    && r1.scores[i]["label"] != "碾压"
+            })
+            .expect("回归局 A 有非 Carry 的胜方");
+        r1.scoring_inputs["players"][i]["timeline"]["goldDiff14"] = Value::from(2000.0);
+        r1.scores[i]["sub"]["lane"] = Value::from(100.0);
+        let pid = r1.scores[i]["participantId"].as_i64().unwrap();
+        let roots = r1.with_context();
+        let r = recompute_labels(&roots, pid).unwrap();
+        assert_eq!(r.new, VerdictLabel::Dominant);
+        assert!(r.win);
+        let path = format!("scores[{i}].label");
+        let ok = |b: &str, a: &str| {
+            p3_l1_new_label(&StageValues {
+                path: &path,
+                before: &Value::from(b),
+                after: &Value::from(a),
+                before_roots: &roots,
+                after_roots: &roots,
+            })
+        };
+        assert!(ok(r.old.as_str(), "碾压"), "{}→碾压 应放行", r.old.as_str());
+        for wrong in ALL_LABELS {
+            assert!(wrong == "碾压" || !ok(r.old.as_str(), wrong), "→{wrong}");
+        }
+        // 经济差不到 +1500 时重算不是碾压，同样的「→碾压」不再放行
+        let mut low = r1.clone();
+        low.scoring_inputs["players"][i]["timeline"]["goldDiff14"] = Value::from(1499.0);
+        let roots = low.with_context();
+        assert_ne!(
+            recompute_labels(&roots, pid).unwrap().new,
+            VerdictLabel::Dominant
+        );
+        assert!(!p3_l1_new_label(&StageValues {
+            path: &path,
+            before: &Value::from(r.old.as_str()),
+            after: &Value::from("碾压"),
+            before_roots: &roots,
+            after_roots: &roots,
+        }));
+    }
+
+    /// 钉住 P3-L1 阶段各转换的命中人数（`<胜负> <旧>→<新>`）；总数等于该阶段的登记内差异数
+    fn assert_p3_l1_transitions(text: &str, pinned: &[(&str, usize)]) {
+        let golden: Value = serde_json::from_str(text).unwrap();
+        let report = check_golden(&golden).unwrap();
+        let stage = report.stages.iter().find(|s| s.id == "P3-L1").unwrap();
+        let got: Vec<(&str, usize)> = stage.tags.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let mut want = pinned.to_vec();
+        want.sort();
+        assert_eq!(got, want, "{} 的 P3-L1 转换计数与钉住的不符", report.name);
     }
 }
