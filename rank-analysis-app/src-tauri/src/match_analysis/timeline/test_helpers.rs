@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::RosterPlayer;
+use super::{CardInput, RosterPlayer};
 use crate::lcu::api::timeline::{SlimEvent, SlimFrame, SlimPlayerFrame, SlimTimeline};
 use crate::match_analysis::position::TeamPosition;
 
@@ -83,5 +83,17 @@ pub(crate) fn timeline(frames: Vec<SlimFrame>, events: Vec<SlimEvent>) -> SlimTi
         events,
         items: BTreeMap::new(),
         win_probability: None,
+    }
+}
+
+/// 提取器输入（TS `input(over, opts)` 的默认值：召唤师峡谷、有分路、有出装、10 人名册）。
+/// 需要改开关时对返回值直接赋字段，如 `i.has_lanes = false`
+pub(crate) fn input(tl: SlimTimeline) -> CardInput {
+    CardInput {
+        tl,
+        roster: roster(),
+        has_lanes: true,
+        has_item_build: true,
+        map_id: 11,
     }
 }

@@ -22,8 +22,11 @@ use crate::lcu::api::timeline::SlimTimeline;
 
 pub mod geometry;
 pub mod labels;
+pub mod lane;
+pub mod team_context;
 #[cfg(test)]
 pub(crate) mod test_helpers;
+pub mod vision;
 
 /// 卡片类别（TS `CardKind`），序列化为小写
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
