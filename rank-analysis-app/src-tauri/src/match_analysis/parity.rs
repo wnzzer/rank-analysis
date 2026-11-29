@@ -524,8 +524,12 @@ pub const EXPECTED_DIFFS: &[ExpectedDiff] = &[ExpectedDiff {
     when: Some(p2_f3_turn_ignores_unrostered),
     ts: "经济差逐帧求和时按名册查队伍，查不到队伍的 participantId（名册外）记进红方（`teamOf.get(pid) === 100 ? + : -`）",
     rust: "名册外的 participantId 两边都不计；名册内非蓝方仍记红方（同 TS）",
-    reason: "名册外玩家不属于任何一方，记进红方会凭空制造经济摆动。LCU 路径 remap 会丢掉对不上的帧玩家，             正常语料 0 处命中（SGP 路径不 remap，SUMMARY 缺人时可能出现）。只登记两侧选中同一窗口、仅经济差数值不同的卡；             名册外玩家改变了窗口选择时以登记表外差异暴露。转折卡不进评分",
-    test: "timeline::turn::tests::should_ignore_frame_players_missing_from_roster,            parity::tests::should_accept_only_unrostered_gold_shift_in_turn_card,            parity::tests::should_parse_turn_card_text",
+    reason: "名册外玩家不属于任何一方，记进红方会凭空制造经济摆动。LCU 路径 remap 会丢掉对不上的帧玩家，\
+             正常语料 0 处命中（SGP 路径不 remap，SUMMARY 缺人时可能出现）。只登记两侧选中同一窗口、仅经济差数值不同的卡；\
+             名册外玩家改变了窗口选择时以登记表外差异暴露。转折卡不进评分",
+    test: "timeline::turn::tests::should_ignore_frame_players_missing_from_roster, \
+           parity::tests::should_accept_only_unrostered_gold_shift_in_turn_card, \
+           parity::tests::should_parse_turn_card_text",
     affects_score: false,
 }];
 
@@ -1178,6 +1182,8 @@ mod tests {
                 ("test", d.test),
             ] {
                 assert!(!v.trim().is_empty(), "{} 的 {field} 为空", d.id);
+                // 续行漏写 `\` 时，下一行的缩进会原样嵌进字符串
+                assert!(!v.contains("  "), "{} 的 {field} 含连续空白: {v}", d.id);
             }
         }
     }
