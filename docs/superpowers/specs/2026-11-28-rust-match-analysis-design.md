@@ -150,6 +150,8 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 - **P2-F3 可达性**：LCU 路径的 remap 会丢掉对不上名册的帧玩家，入库黄金、本人 50 局均 0 处命中；SGP 路径不 remap，SUMMARY 缺人时可能出现。**因此 P2-F3 只可能出现在 SGP 来源的时间线上；而卡片层目前没有 SGP 对拍（SGP 冒烟只查快照），其覆盖只有谓词测试与单元测试。**
 - **TS 疑似问题 4 / 6 / 7 不修（用户 2026-11-29 决定）**：4——Rust `NameTable` 从不返回空名，TS 的空英雄名分支在 Rust 不可达；6——只影响合成测试名，真实数据不触发；7——精简时间线已丢 `LEVEL_UP` 事件、帧为分钟粒度，没有更准的等级来源，NORMAL 加点次数本就约等于英雄等级。
 - **P2 对拍口径（修复垫片，2026-11-29）**：黄金升到 v2，`expected` 追加 `timelineCards` / `teamContext` / `cardSelection`。这三段由 TS 生成器在两个修复垫片下产出：P1-F1 用 `vi.mock` 把 `classifyMode(400, 非 CHERRY)` 换成 `classifyMode(420, …)`；P1-F4 因 `buildDisplayName` 是模块私有函数而 mock 不到，改为重建 `CardInput`（先断言与 `snapshot.timeline` 逐字节相同）后把名册名字换成 F4 规则重算。`expected.snapshot` 仍是纯 TS，P1 登记项与各黄金的钉住计数不变；垫片本身不给卡片层引入登记项；卡片层只有上条的 P2-Fn，其余差异都是移植错误。`parity.rs` 同时接受 v1（只比 P1 部分）与 v2。
+- **P3 对拍口径（2026-11-29）**：LCU 黄金升到 v3，`expected` 追加 `deaths` / `metrics` / `scores`，取自 F1 垫片打开的快照（`snapshot.timeline.deaths` / `.metrics` 与 `scoreSnapshot`，入库基准）；F4 只改名字、评分不读名字，不需要垫片。新增 SGP 评分黄金（`kind: "sgp"`，`scripts/parity/sgpGolden.eval.ts`），口径是基线管线 `toScoringInputs`，Rust 对应 `scoring::score::scoring_inputs_from_summary`；入库一份由回归局 A 合成的 `regression-a-sgp`，基准语料抽 300 局只在本机跑。P3 纯移植不新增登记项，各黄金的钉住计数不变。`selectVerdicts` 已移植（`score::select_verdicts`），但不进 `MatchAnalysis` 与黄金。
+- **P3 标注评测（2026-11-29）**：`examples/label_agreement` 在 106 条标注上逐人复现 TS 总分与命中（`sgp-inputs` 模式，关键 45/92 + 犯罪 51/96 = 96/188，51.1%）；`app` 模式（`from_sgp` + `analyze`）同为 96/188 = 51.1%，两条装配的差异（待办 (b)）在这 106 条标注上没有改变命中。参与评测的 106 条全为 420 / 440（另有 1 条 450 不在评测口径内、被跳过），P1-F1 只影响 400，对一致率的影响为 0 局。
 
 ### 子项目 2 待办 / 待用户决定
 
@@ -166,6 +168,8 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 
   **P2 已落实（2026-11-29）**：卡片层用垫片（见「已登记差异」的「P2 对拍口径」）；死亡卡文本含玩家名，F4 同样走垫片。P3 的分数 / 标签黄金沿用同一机制，F1 影响评分的标注复测仍在 P3 执行。
 - **(b) SGP 两条路径的装配不一致**：TS 基线 `scripts/baseline/corpus.ts#toScoringInputs` 直接用原始 `teamPosition`、不做推断，`mapId` 写死，名字为空；Rust 的 `from_sgp` + `build_snapshot` 会解析分路，并优先取 `summary.map_id`。SGP 冒烟只检查有真值分路的玩家。P3 / 子项目 3 要么让 `toScoringInputs` 输出真正的 SGP 对拍目标，要么把这处差异登记并附标注复测数据。
+
+  **P3 进展（2026-11-29）**：Rust 侧有了 `toScoringInputs` 的镜像（`scoring_inputs_from_summary`）与 SGP 评分黄金，SGP 评分层可逐局对拍；`from_sgp` + `build_snapshot` 这条装配仍未对拍，`label_agreement --mode app` 给出它在 106 条标注上的一致率作对照。子项目 3 仍须二选一：基线管线改走 `from_sgp` + `analyze`（并以标注复测验收），或保留 `toScoringInputs` 口径。
 - **(c) app 路径字段丢失风险（F3 待办的推广）**：app 的 `Stats` 里没有的任何 `LcuStats` 字段，经往返后都会变成 0 / None；个人语料两侧都有同一个洞，对拍看不出来。子项目 2 要加测试，确认每个 `LcuStats` 键都能在 `Game` 序列化后保留，或改成 command 直接读原始 LCU JSON。
 - **(d) 【P3 必做】P2-F2「最近队友排除已阵亡队友」推迟到 P3（2026-11-29 审查撤回）**：P2 曾按「阵亡前 30 秒内被击杀即视为阵亡」修过 `nearest_ally_distance`，审查发现三处问题后撤回，卡片层恢复与 TS 逐字节一致：① 登记谓词放行任意距离增大，有漏判空洞；② TS `deathAttribution` 先判 `isolated`（最近队友 > 2000）再判 `collapse`，排除阵亡队友会把团灭阵亡（collapse，责任 0.3）翻成 isolated（责任 1.0），归责变差；③ 固定 30 秒两头都错（前期复活约 10–16 秒，后期 40–60 秒以上）。依据：时间线无复活事件，阵亡玩家的帧坐标停在倒地处（本人 50 局：阵亡后首帧 55% 仍在倒地点 300 码内，仅 11% 已在己方基地，37% 之后再没出现在基地），「下一帧出现在泉水」推不出复活。P3 重做方案：
   - 阵亡区间 `[t_kill, t_kill + respawn(level, 游戏时间)]`，等级取帧 `level`；复活常数须按当前版本核实后再用；
@@ -173,7 +177,7 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
   - 卡片文本改为「最近存活队友约 N 码（K 名队友已先倒）」这类写法，让模型看得到队友先倒；
   - 用区间内的插眼 / 击杀 / 助攻事件校验区间（区间内有本人主动事件即说明已复活，估算有误）；
   - 106 条标注复测，队内一致率不低于现状，并作为 P3 登记项（影响评分）。
-- **P3 前性能项**：`js_to_fixed` 每次调用要格式化约 1100 个字符，在基线规模使用前需要加快速路径。
+- **P3 前性能项**：`js_to_fixed` 每次调用要格式化约 1100 个字符，在基线规模使用前需要加快速路径。P3 评分路径（归责、指标、打分）不调用 `js_to_fixed`，本项仍是子项目 3 在基线规模使用前的前置。
 - **SGP 宽容度**：非 Option 字段出现显式 `null` 会让整行被拒收，子项目 3 前需要做宽容处理。
 
 ## P3 附加：新标签体系（用户 2026-11-29 决定）
