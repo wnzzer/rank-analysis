@@ -330,6 +330,34 @@ fn hits_from_json(v: &Value) -> Result<Vec<Hits>, String> {
         .collect()
 }
 
+/// mode 的名字（与 `--out` 里的 `mode` 字段一致）
+fn mode_name(mode: Mode) -> &'static str {
+    if mode == Mode::App {
+        "app"
+    } else {
+        "sgp-inputs"
+    }
+}
+
+/// 空跑检查：评了 0 局或 0 条标注时返回错误描述（任何 mode 都适用，避免 0/0 空过）
+fn empty_run_error(games: usize, picks: usize) -> Option<String> {
+    (games == 0 || picks == 0).then(|| format!("空跑：评了 {games} 局 / {picks} 条标注，拒绝通过"))
+}
+
+/// `--baseline` 的前置检查：基线不得为空，且其 mode 必须与本次一致
+fn baseline_precheck(prev: &[Hits], prev_mode: Option<&str>, cur_mode: &str) -> Option<String> {
+    if prev.is_empty() {
+        return Some("基线没有任何局，拒绝通过".to_string());
+    }
+    if prev_mode != Some(cur_mode) {
+        return Some(format!(
+            "mode 不一致：基线 {} / 本次 {cur_mode}",
+            prev_mode.unwrap_or("缺失")
+        ));
+    }
+    None
+}
+
 /// 命令行参数
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -415,7 +443,7 @@ fn run(args: Vec<String>) -> i32 {
     let (hit, n) = (key_hit + blame_hit, key_n + blame_n);
     println!(
         "[{}] 关键 {key_hit}/{key_n}（{}）  犯罪 {blame_hit}/{blame_n}（{}）  合计 {hit}/{n} = {}  跳过非 420/440 {skipped}（按 queueId {skipped_by_queue:?}）  失败 {errors}",
-        if mode == Mode::App { "app" } else { "sgp-inputs" },
+        mode_name(mode),
         pct(key_hit, key_n),
         pct(blame_hit, blame_n),
         pct(hit, n)
@@ -436,7 +464,7 @@ fn run(args: Vec<String>) -> i32 {
             })
             .collect();
         let body = json!({
-            "mode": if mode == Mode::App { "app" } else { "sgp-inputs" },
+            "mode": mode_name(mode),
             "keyHit": key_hit, "keyN": key_n, "blameHit": blame_hit, "blameN": blame_n,
             "skippedQueue": skipped, "skippedByQueue": skipped_by_queue, "games": games,
         });
@@ -446,6 +474,10 @@ fn run(args: Vec<String>) -> i32 {
         }
     }
 
+    if let Some(msg) = empty_run_error(results.len(), n) {
+        eprintln!("{msg}");
+        return 1;
+    }
     if errors > 0 {
         return 1;
     }
@@ -471,17 +503,23 @@ fn run(args: Vec<String>) -> i32 {
         println!("与 TS 导出逐局逐人一致（{} 局）", results.len());
     }
     if let Some(path) = baseline {
-        let prev = std::fs::read_to_string(&path)
+        let prev_json = std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
-            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
-            .and_then(|v| hits_from_json(&v));
-        let prev = match prev {
+            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()));
+        let (prev, prev_mode) = match prev_json.and_then(|v| {
+            let mode = v["mode"].as_str().map(str::to_string);
+            hits_from_json(&v).map(|h| (h, mode))
+        }) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("读 {} 失败: {e}", path.display());
                 return 1;
             }
         };
+        if let Some(msg) = baseline_precheck(&prev, prev_mode.as_deref(), mode_name(mode)) {
+            eprintln!("[baseline] {msg}");
+            return 1;
+        }
         let cur: Vec<Hits> = results
             .iter()
             .map(|g| Hits {
@@ -652,5 +690,23 @@ mod tests {
         assert!(baseline_compare(&prev, &[]).failed());
         assert!(baseline_compare(&prev, &[h("a", Some(true), Some(true))]).failed());
         assert!(baseline_compare(&prev, &[h("a", None, None)]).failed());
+    }
+
+    #[test]
+    fn should_reject_empty_run_and_empty_baseline() {
+        assert!(empty_run_error(0, 0).is_some());
+        assert!(empty_run_error(3, 0).is_some());
+        assert!(empty_run_error(0, 3).is_some());
+        assert!(empty_run_error(3, 5).is_none());
+        // 两边都空：基线前置检查必须拒绝，不能空过
+        assert!(baseline_precheck(&[], Some("sgp-inputs"), "sgp-inputs").is_some());
+    }
+
+    #[test]
+    fn should_reject_baseline_with_different_or_missing_mode() {
+        let prev = vec![h("a", Some(true), None)];
+        assert!(baseline_precheck(&prev, Some("sgp-inputs"), "sgp-inputs").is_none());
+        assert!(baseline_precheck(&prev, Some("app"), "sgp-inputs").is_some());
+        assert!(baseline_precheck(&prev, None, "sgp-inputs").is_some());
     }
 }
