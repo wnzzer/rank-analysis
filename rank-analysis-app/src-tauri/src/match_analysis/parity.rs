@@ -273,57 +273,6 @@ fn numbers_match_text(card: &Value) -> bool {
     got == want
 }
 
-/// 两段卡片文本按 `｜` 切开后段数相同、恰有一段不同时，返回该段的 (TS, Rust)
-fn single_differing_segment<'a>(ts: &'a str, rust: &'a str) -> Option<(&'a str, &'a str)> {
-    let (a, b): (Vec<&str>, Vec<&str>) = (ts.split('｜').collect(), rust.split('｜').collect());
-    if a.len() != b.len() {
-        return None;
-    }
-    let mut differing = a.iter().zip(&b).filter(|(x, y)| x != y);
-    let only = differing.next()?;
-    differing.next().is_none().then_some((*only.0, *only.1))
-}
-
-/// 死亡卡「最近队友」片段：`最近队友约 <N> 码`（N 为 100 的整数倍）→ `Some(Some(N))`，`队友位置未知` → `Some(None)`，
-/// 其他文本 → `None`
-fn parse_nearest_ally_segment(seg: &str) -> Option<Option<u64>> {
-    if seg == "队友位置未知" {
-        return Some(None);
-    }
-    let n = seg.strip_prefix("最近队友约 ")?.strip_suffix(" 码")?;
-    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let n: u64 = n.parse().ok()?;
-    n.is_multiple_of(100).then_some(Some(n))
-}
-
-/// P2-F2 谓词（死亡卡 `text` / `numbers`）：TS 与 Rust 都是死亡卡，文本只在「最近队友」那一段不同，
-/// 且 Rust 的距离更远或变成 `队友位置未知`（跳过阵亡队友只会让最近距离变大）；两侧 `numbers` 都恰由各自文本派生
-fn p2_f2_nearest_ally_skips_dead(v: &DiffValues<'_>) -> bool {
-    let Some((ts_card, rust_card)) = v.cards else {
-        return false;
-    };
-    if ts_card["kind"] != "death" || rust_card["kind"] != "death" {
-        return false;
-    }
-    let (Some(ts), Some(rust)) = (ts_card["text"].as_str(), rust_card["text"].as_str()) else {
-        return false;
-    };
-    let Some((ts_seg, rust_seg)) = single_differing_segment(ts, rust) else {
-        return false;
-    };
-    let farther = match (
-        parse_nearest_ally_segment(ts_seg),
-        parse_nearest_ally_segment(rust_seg),
-    ) {
-        (Some(Some(t)), Some(Some(r))) => r > t,
-        (Some(Some(_)), Some(None)) => true,
-        _ => false,
-    };
-    farther && numbers_match_text(ts_card) && numbers_match_text(rust_card)
-}
-
 /// 转折卡文本的取值（`{from}-{to} 经济转折：{lead} → {lead}（{方} +N）｜期间：…`）
 ///
 /// - `from` / `to`: `m:ss` 原文
@@ -563,26 +512,6 @@ pub const EXPECTED_DIFFS: &[ExpectedDiff] = &[ExpectedDiff {
            parity::tests::should_match_ts_golden_regression_a_remap_miss, \
            parity::tests::should_strip_only_all_zero_vision_card_of_unmapped_player, \
            parity::tests::should_flag_vision_card_kept_for_unmapped_player",
-    affects_score: false,
-}, ExpectedDiff {
-    id: "P2-F2",
-    paths: &[
-        "timelineCards[*].text",
-        "timelineCards[*].numbers[*]",
-        "timelineCards[*].numbers.length",
-    ],
-    queues: &[],
-    when: Some(p2_f2_nearest_ally_skips_dead),
-    ts: "最近队友取同队所有其他人在阵亡时刻的插值位置；阵亡队友的帧坐标停在倒地处，会被当成「就在身边」",
-    rust: "跳过受害者阵亡前 30 秒内（含同一时刻）被击杀过的队友（与队伍上下文「队友先倒」同一窗口）；\
-           全部队友都被跳过时为「队友位置未知」",
-    reason: "时间线没有复活事件，阵亡玩家的帧坐标停在倒地处，「下一帧出现在泉水」推不出复活时刻（见 death.rs \
-             DEAD_WINDOW_MS 的实测）。死亡卡文本不进评分；但 P3 阵亡归责（isolated 判定）复用 \
-             nearest_ally_distance，P3 须用 106 条标注复测（一致率不低于现状）",
-    test: "timeline::death::tests::should_skip_dead_teammates_when_finding_nearest_ally, \
-           parity::tests::should_accept_only_farther_nearest_ally_segment, \
-           parity::tests::should_flag_death_text_mutation_outside_nearest_ally, \
-           parity::tests::should_match_ts_golden_regression_{a,b,a_queue_400,a_missing_names,a_app_blank_names,a_remap_miss}",
     affects_score: false,
 }, ExpectedDiff {
     id: "P2-F3",
@@ -1428,96 +1357,6 @@ mod tests {
         assert_eq!(paths, vec!["timelineCards[0].text"]);
     }
 
-    /// 一张卡：`numbers` 由文本派生
-    fn card_with_text(kind: &str, text: &str) -> Value {
-        json!({ "id": "D1", "kind": kind, "text": text, "numbers": extract_numbers(text) })
-    }
-
-    /// 用真实登记表判一处卡片差异；`cards` 为 (TS 卡, Rust 卡)
-    fn card_registered_as(path: &str, ts: &Value, rust: &Value) -> Option<&'static str> {
-        let (e, a) = (&ts["text"], &rust["text"]);
-        let values = DiffValues {
-            expected: e,
-            actual: a,
-            actual_parent: Some(rust),
-            cards: Some((ts, rust)),
-            actual_roots: &[],
-        };
-        find_expected_in(EXPECTED_DIFFS, path, 420, &values).map(|d| d.id)
-    }
-
-    /// P2-F2 只放行「文本只在最近队友片段不同、Rust 更远或变成位置未知」的死亡卡
-    #[test]
-    fn should_accept_only_farther_nearest_ally_segment() {
-        let death = |ally: &str, killer: &str| {
-            card_with_text(
-                "death",
-                &format!(
-                    "12:34 卡莎(某人) 死于下路｜击杀：{killer}｜伤害来源：皇子60%（R为主）｜{ally}｜之后 60 秒内己方丢失：无"
-                ),
-            )
-        };
-        let ts = death("最近队友约 700 码", "皇子");
-        for path in [
-            "timelineCards[3].text",
-            "timelineCards[3].numbers[4]",
-            "timelineCards[3].numbers.length",
-        ] {
-            let f2 = |rust: &Value| card_registered_as(path, &ts, rust);
-            assert_eq!(f2(&death("最近队友约 6500 码", "皇子")), Some("P2-F2"));
-            assert_eq!(f2(&death("队友位置未知", "皇子")), Some("P2-F2"));
-            // 更近 / 相等不是跳过阵亡队友能产生的
-            assert_eq!(f2(&death("最近队友约 600 码", "皇子")), None);
-            // 别的片段也变了
-            assert_eq!(f2(&death("最近队友约 6500 码", "妖姬")), None);
-            // 码数不是 100 的整数倍、或不是该片段的格式
-            assert_eq!(f2(&death("最近队友约 6550 码", "皇子")), None);
-            assert_eq!(f2(&death("最近队友 6500 码", "皇子")), None);
-            // 卡种不对
-            let mut not_death = death("最近队友约 6500 码", "皇子");
-            not_death["kind"] = Value::from("fight");
-            assert_eq!(f2(&not_death), None);
-            // numbers 与文本对不上
-            let mut bad_numbers = death("最近队友约 6500 码", "皇子");
-            bad_numbers["numbers"] = json!([1, 2, 3]);
-            assert_eq!(f2(&bad_numbers), None);
-        }
-        // TS 位置未知 → Rust 有距离：不可能由跳过队友产生
-        let ts_unknown = death("队友位置未知", "皇子");
-        assert_eq!(
-            card_registered_as(
-                "timelineCards[3].text",
-                &ts_unknown,
-                &death("最近队友约 900 码", "皇子")
-            ),
-            None
-        );
-        // 没有卡片上下文时不放行
-        assert_eq!(
-            registered_as(
-                "timelineCards[3].text",
-                ts["text"].clone(),
-                Value::from("x"),
-                None
-            ),
-            None
-        );
-    }
-
-    /// 死亡卡最近队友以外的片段被改，即使该卡也有 P2-F2 变化，仍是登记表外差异
-    #[test]
-    fn should_flag_death_text_mutation_outside_nearest_ally() {
-        let k = golden_a_cards()
-            .iter()
-            .position(|c| c["kind"] == "death")
-            .expect("A 有死亡卡");
-        let paths = mutated_paths(|e| {
-            let t = &mut e["timelineCards"][k]["text"];
-            *t = Value::from(t.as_str().unwrap().replacen("｜击杀：", "｜击杀：某", 1));
-        });
-        assert_eq!(paths, vec![format!("timelineCards[{k}].text")]);
-    }
-
     #[test]
     fn should_parse_turn_card_text() {
         let t = "2:00-4:00 经济转折：蓝方领先 200 → 红方领先 2500（红方 +2700）｜期间：击杀 蓝方1:0红方；蓝方推掉红方上路一塔";
@@ -2025,45 +1864,36 @@ mod tests {
 
     #[test]
     fn should_match_ts_golden_regression_a() {
-        assert_registered_exactly(GOLDEN_A, &[("P1-F3", 16), ("P2-F2", 48)]);
+        assert_registered_exactly(GOLDEN_A, &[("P1-F3", 16)]);
     }
 
     #[test]
     fn should_match_ts_golden_regression_b() {
-        assert_registered_exactly(GOLDEN_B, &[("P1-F3", 16), ("P2-F2", 68)]);
+        assert_registered_exactly(GOLDEN_B, &[("P1-F3", 16)]);
     }
 
     /// 回归局 A 改 queueId=400 后由 TS 实生成的黄金：F1 全部生效
     #[test]
     fn should_match_ts_golden_regression_a_queue_400() {
-        assert_registered_exactly(
-            GOLDEN_A_Q400,
-            &[("P1-F1", 32), ("P1-F3", 16), ("P2-F2", 48)],
-        );
+        assert_registered_exactly(GOLDEN_A_Q400, &[("P1-F1", 32), ("P1-F3", 16)]);
     }
 
     /// 回归局 A 删掉三名玩家的部分名字字段后由 TS 实生成的黄金：F4 全部生效
     /// app 形状、空串名字：TS 拼出 "玩家3#"、"#"、"#0000"；app Stats 无视野字段，F3 不出现
     #[test]
     fn should_match_ts_golden_regression_a_app_blank_names() {
-        assert_registered_exactly(GOLDEN_A_APP_NAMES, &[("P1-F4", 12), ("P2-F2", 48)]);
+        assert_registered_exactly(GOLDEN_A_APP_NAMES, &[("P1-F4", 12)]);
     }
 
     #[test]
     fn should_match_ts_golden_regression_a_missing_names() {
-        assert_registered_exactly(
-            GOLDEN_A_NAMES,
-            &[("P1-F3", 16), ("P1-F4", 12), ("P2-F2", 48)],
-        );
+        assert_registered_exactly(GOLDEN_A_NAMES, &[("P1-F3", 16), ("P1-F4", 12)]);
     }
 
     /// 回归局 A 的 remap 失配变体：TS 给失配玩家出的全 0 视野卡由 P2-F1 摘掉，其余卡逐张一致
     #[test]
     fn should_match_ts_golden_regression_a_remap_miss() {
-        assert_registered_exactly(
-            GOLDEN_A_REMAP_MISS,
-            &[("P1-F3", 16), ("P2-F1", 1), ("P2-F2", 44)],
-        );
+        assert_registered_exactly(GOLDEN_A_REMAP_MISS, &[("P1-F3", 16), ("P2-F1", 1)]);
     }
 
     #[test]

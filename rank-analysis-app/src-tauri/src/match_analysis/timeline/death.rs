@@ -4,7 +4,7 @@
 //! 之后 60 秒内己方丢失的资源 / 建筑、送出的终结赏金。
 //! `nearest_ally_distance` / `losses_after_death` / `gains_after_death` 也是 P3 阵亡归责的依赖。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::geometry::{dist, fmt_time, position_at};
 use super::labels::{building_label, monster_label, slot_label, zone_of};
@@ -15,17 +15,7 @@ use crate::match_analysis::js::{js_int_string, js_round};
 /// 死后多久内的资源 / 建筑丢失算作"后果"（毫秒）
 const CONSEQUENCE_WINDOW_MS: i64 = 60000;
 
-/// 队友在这段时间内阵亡过即视为「此刻已阵亡」（毫秒）。
-///
-/// 时间线没有复活事件，帧里阵亡玩家的坐标停在倒地处（本人 50 局：阵亡后首帧 55% 仍在倒地点 300 码内、
-/// 只有 11% 已在己方基地，37% 之后再没出现在基地），按「下一帧出现在泉水」推复活时刻不可行；
-/// 取与队伍上下文「队友先倒」、P3 `COLLAPSE_WINDOW_MS` 相同的 30 秒窗口
-const DEAD_WINDOW_MS: i64 = 30000;
-
-/// 阵亡时刻最近队友的距离（TS `nearestAllyDistance`，帧插值，约值）；无任何可用的队友位置时为 `None`。
-///
-/// 登记差异 P2-F2：跳过此刻已阵亡的队友——在 `[ms - 30s, ms]` 内（含同一时刻）被击杀过的；
-/// TS 不跳过，阵亡队友停在倒地处的帧坐标会被当成「就在身边」。P3 阵亡归责复用此函数，须用 106 条标注复测
+/// 阵亡时刻最近队友的距离（TS `nearestAllyDistance`，帧插值，约值）；无任何队友位置数据时为 `None`
 pub fn nearest_ally_distance(
     tl: &SlimTimeline,
     roster: &[RosterPlayer],
@@ -34,24 +24,9 @@ pub fn nearest_ally_distance(
     y: i64,
     ms: i64,
 ) -> Option<f64> {
-    let dead: HashSet<i64> = tl
-        .events
-        .iter()
-        .filter_map(|e| match e {
-            SlimEvent::ChampionKill {
-                timestamp,
-                victim_id,
-                ..
-            } if *timestamp >= ms - DEAD_WINDOW_MS && *timestamp <= ms => Some(*victim_id),
-            _ => None,
-        })
-        .collect();
     let mut nearest: Option<f64> = None;
     for ally in roster {
-        if ally.team_id != victim.team_id
-            || ally.participant_id == victim.participant_id
-            || dead.contains(&ally.participant_id)
-        {
+        if ally.team_id != victim.team_id || ally.participant_id == victim.participant_id {
             continue;
         }
         let Some(p) = position_at(tl, ally.participant_id, ms) else {
@@ -234,7 +209,6 @@ pub fn build_death_cards(input: &CardInput) -> Vec<CardDraft> {
 mod tests {
     use super::*;
     use crate::lcu::api::timeline::{DamageSource, SlimFrame};
-    use crate::match_analysis::js::js_hypot;
     use crate::match_analysis::timeline::test_helpers::{at, frame, input, timeline};
 
     /// TS：t=0 与 t=60000 两帧，站位相同
@@ -407,60 +381,6 @@ mod tests {
             cards[0].text.ends_with("之后 60 秒内己方丢失：无"),
             "{}",
             cards[0].text
-        );
-    }
-
-    /// 一次只关心时间与受害者的击杀（坐标落在受害者站位附近）
-    fn kill_at(timestamp: i64, victim_id: i64) -> SlimEvent {
-        SlimEvent::ChampionKill {
-            timestamp,
-            killer_id: 7,
-            victim_id,
-            assisting: vec![],
-            x: 9000,
-            y: 5000,
-            bounty: 300,
-            shutdown_bounty: 0,
-            damage_received: vec![],
-        }
-    }
-
-    /// P2-F2：受害者阵亡前 30 秒内（含同一时刻）已阵亡的队友不算「最近队友」——帧里阵亡队友的位置停在倒地处，
-    /// 会被误当成就在身边；30 秒前阵亡、或在受害者之后才阵亡的队友照常计入
-    #[test]
-    fn should_skip_dead_teammates_when_finding_nearest_ally() {
-        let tl = timeline(frames(), vec![kill_at(20000, 5), kill_at(30000, 4)]);
-        let roster = crate::match_analysis::timeline::test_helpers::roster();
-        let victim = &roster[3];
-        // 卡莎(4) 死于 (9866, 4414)：锤石(5) 10 秒前倒在 (9000, 5000) 附近，最近的活人是发条(3) (6000, 6000)
-        let d = nearest_ally_distance(&tl, &roster, victim, 9866, 4414, 30000).unwrap();
-        assert!((d - js_hypot(3866.0, -1586.0)).abs() < 1e-9, "{d}");
-        // 卡片用击杀坐标 (9000, 5000)：到发条 hypot(3000, 1000) ≈ 3162 → 3200（TS 取到倒地锤石的 0 码）
-        let cards = build_death_cards(&input(tl));
-        let card = cards.iter().find(|c| c.subjects[0] == 4).unwrap();
-        assert!(
-            card.text.contains("｜最近队友约 3200 码｜"),
-            "{}",
-            card.text
-        );
-
-        // 同一时刻阵亡也算已阵亡
-        let tl = timeline(frames(), vec![kill_at(30000, 5), kill_at(30000, 4)]);
-        let d = nearest_ally_distance(&tl, &roster, victim, 9866, 4414, 30000).unwrap();
-        assert!((d - js_hypot(3866.0, -1586.0)).abs() < 1e-9, "{d}");
-
-        // 31 秒前阵亡（窗口外）与之后才阵亡的队友照常计入
-        for other in [kill_at(-1000, 5), kill_at(31000, 5)] {
-            let tl = timeline(frames(), vec![other]);
-            let d = nearest_ally_distance(&tl, &roster, victim, 9866, 4414, 30000).unwrap();
-            assert!((d - js_hypot(866.0, -586.0)).abs() < 1e-9, "{d}");
-        }
-
-        // 队友全倒 → 无可用位置
-        let tl = timeline(frames(), (1..=5).map(|pid| kill_at(25000, pid)).collect());
-        assert_eq!(
-            nearest_ally_distance(&tl, &roster, victim, 9866, 4414, 30000),
-            None
         );
     }
 
