@@ -127,7 +127,9 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 | P2 | `timeline/` 全部 | 卡片全文、队伍上下文 |
 | P3 | `scoring/` 全部 | 分数、标签、阵亡归责、时间线指标 |
 
-每期合并后：Rust 代码与测试全绿、线上行为不变。P3 合并即子项目 1 完成。实施计划按期分别编写，P1 合并后再写 P2 的计划，以吸收前一期的经验。
+P3 拆成两步合并：**P3a**（纯评分移植，对拍零差异，即当前分支）与 **P3b**（P3-L1 新标签体系 + P2-F2 重做并重新登记）。子项目 1 随 P3b 合并才算完成。
+
+每期合并后：Rust 代码与测试全绿、线上行为不变。子项目 1 随 P3b 合并完成（见上）。实施计划按期分别编写，P1 合并后再写 P2 的计划，以吸收前一期的经验。
 
 ## 已登记差异
 
@@ -135,7 +137,7 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 
 | 编号 | 字段路径 | 队列 / 取值谓词 | TS 行为 | Rust 行为 | 影响评分 | 测试 |
 |---|---|---|---|---|---|---|
-| P1-F1 | `modeContext.{kind,description,hasLanes,championAssignment}`；`players[*]` 与 `teams[*].players[*]` 的 `teamPosition` / `vsLaneOpponent` | 仅 400 | 400 不在 `RANKED_QUEUE_IDS`，兜底成大乱斗：无分路、无对位差值 | 400 归入有分路的排位类，分路走选秀槽位 | 是，标注复测：P3 | `mode::should_classify_400_as_ranked_with_lanes`、`snapshot::should_assign_slot_positions_for_normal_draft_400`、`parity::should_match_ts_golden_regression_a_queue_400` |
+| P1-F1 | `modeContext.{kind,description,hasLanes,championAssignment}`；`players[*]` 与 `teams[*].players[*]` 的 `teamPosition` / `vsLaneOpponent` | 仅 400 | 400 不在 `RANKED_QUEUE_IDS`，兜底成大乱斗：无分路、无对位差值 | 400 归入有分路的排位类，分路走选秀槽位 | 是，标注复测：P3（**复测空转**：106 条标注里 0 局是 400，对一致率的影响未测得；按用户 P1 决定接受） | `mode::should_classify_400_as_ranked_with_lanes`、`snapshot::should_assign_slot_positions_for_normal_draft_400`、`parity::should_match_ts_golden_regression_a_queue_400` |
 | P1-F3 | `players[*].controlWardsPlaced`、`teams[*].players[*].controlWardsPlaced` | 全部；TS 为 0 或 null，Rust 为数字且等于同一玩家 Rust 的 `visionWardsBought` | 读已废弃的 `sightWardsBoughtInGame`（恒为 0） | 读 `visionWardsBoughtInGame`（真眼购买数） | 否（评分的真眼指标取自时间线） | `snapshot::should_read_control_wards_from_vision_wards_bought`、`parity::should_require_control_wards_to_match_rust_vision_wards_bought`、`parity::should_flag_control_ward_mutation_outside_predicate`、`parity::should_match_ts_golden_regression_{a,b,a_queue_400,a_missing_names}` |
 | P1-F4 | `players[*].name`、`teams[*].players[*].name` 及两处 `vsLaneOpponent.opponentName` | 全部；TS 为 `g#` / `g#undefined` 时 Rust 须恰为 g；TS 以 `#` / `undefined#` 开头时 Rust 不含 `#`、`undefined`（`undefined` 只按整段匹配） | 拼 `gameName#tagLine`：原始 LCU 缺字段时出现 `undefined`，app 路径空串时出现 `丙#` / `#9` / `#`；缺 `player` 时抛错 | `gameName#tagLine` → `gameName` → `summonerName` → `未知玩家`；整条身份缺失时仍为 `玩家<pid>`；本人键用同一规则 | 否 | `input::should_build_display_name_with_fallbacks`、`input::should_name_missing_player_and_missing_identity`、`input::should_mark_me_when_tag_line_missing`、`parity::should_accept_only_rule_shaped_display_name_fallbacks`、`parity::should_match_ts_golden_regression_a_missing_names`、`parity::should_match_ts_golden_regression_a_app_blank_names` |
 | P2-F1 | 整张卡 `timelineCards[*]`（比对前预处理产生） | 全部；TS 卡为视野卡（kind `vision`、单一主体、minute 0、weight 0.5），主体在名册里、在 remap 后时间线任何帧里都没出现，文本恰为该玩家的全 0 视野卡，且 Rust 无此卡 | 名册里每人一张视野卡，remap 失配（puuid 对不上，帧被丢、事件记成 0）的玩家也出一张全 0 卡 | 帧里一次都没出现的玩家不出视野卡 | 否 | `vision::should_skip_vision_card_for_player_without_frames`、`parity::should_match_ts_golden_regression_a_remap_miss`、`parity::should_strip_only_all_zero_vision_card_of_unmapped_player`、`parity::should_flag_vision_card_kept_for_unmapped_player`、`parity::should_renumber_vision_cards_and_selection_after_strip`、`parity::should_fail_loudly_on_non_contiguous_vision_ids` |
@@ -178,6 +180,8 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
   - 用区间内的插眼 / 击杀 / 助攻事件校验区间（区间内有本人主动事件即说明已复活，估算有误）；
   - 106 条标注复测，队内一致率不低于现状，并作为 P3 登记项（影响评分）。
 - **P3 前性能项**：`js_to_fixed` 每次调用要格式化约 1100 个字符，在基线规模使用前需要加快速路径。P3 评分路径（归责、指标、打分）不调用 `js_to_fixed`，本项仍是子项目 3 在基线规模使用前的前置。
+- **【子项目 2 清理】删前端内置基线**：切到 Rust 评分后，删掉前端 `src/services/ai/shared/scoring/data.ts` 对 `src/data/baseline/*.json` 的 import，避免约 0.5MB 数据在前端与 Rust 里各打包一份。
+- **【子项目 3 性能项】** `lookup_stats` 的 key 字符串分配、`tl.clone()`：基线规模使用前需要优化。
 - **SGP 宽容度**：非 Option 字段出现显式 `null` 会让整行被拒收，子项目 3 前需要做宽容处理。
 
 ## P3 附加：新标签体系（用户 2026-11-29 决定）
