@@ -39,13 +39,13 @@ const SHARE_TOL: f64 = 2.0;
 const SPEC: [(&str, bool, f64, Option<f64>); 10] = [
     ("Carry", true, 0.61, Some(61.0)),
     ("碾压", true, 0.24, Some(20.0)),
-    ("缚地灵", true, 0.15, Some(13.0)),
-    ("正常", true, 4.01, None),
+    ("缚地灵", true, 0.16, Some(14.0)),
+    ("正常", true, 3.99, None),
     ("甩锅", false, 1.00, Some(87.0)),
-    ("尽力", false, 0.50, Some(37.0)),
+    ("尽力", false, 0.49, Some(37.0)),
     ("犯罪", false, 0.83, Some(71.0)),
-    ("被爆", false, 0.58, Some(27.0)),
-    ("缚地灵", false, 0.04, None),
+    ("被爆", false, 0.57, Some(27.0)),
+    ("缚地灵", false, 0.05, Some(5.0)),
     ("正常", false, 2.05, None),
 ];
 
