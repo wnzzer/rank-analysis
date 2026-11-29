@@ -8,8 +8,10 @@
 //! - `metrics`：指标名、终局指标、时间线指标（TS `metrics.ts`）
 //! - `sub_scores`：分项分与权重（TS `subScores.ts` + `weights.ts`）
 //! - `baseline`：基准 / 阈值查询、分位数、z 归一化、入库数据（TS `baseline.ts` / `thresholds.ts` / `normalize.ts` / `data.ts`）
+//! - `death_attribution`：阵亡归责（TS `deathAttribution.ts`）
 
 pub mod baseline;
+pub mod death_attribution;
 pub mod metrics;
 pub mod sub_scores;
 #[cfg(test)]
