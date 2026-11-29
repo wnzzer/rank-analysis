@@ -6,6 +6,7 @@
 //!
 //! 子模块：
 //! - `geometry`：时间格式、距离、插值位置、取帧（TS `geometry.ts`）
+//! - `respawn`：复活时间估算、阵亡区间与队友处境（P2-F2，P3 落地）
 //! - `labels`：阵营 / 区域 / 野怪 / 建筑 / 技能槽中文（TS `labels.ts`）
 //! - `team_context`：队伍上下文（TS `teamContext.ts`）
 //! - `lane` `death` `fight` `item` `skill` `vision` `turn`：七类卡片（TS `cards/*.ts`）
@@ -42,6 +43,7 @@ pub mod geometry;
 pub mod item;
 pub mod labels;
 pub mod lane;
+pub mod respawn;
 pub mod skill;
 pub mod team_context;
 #[cfg(test)]
