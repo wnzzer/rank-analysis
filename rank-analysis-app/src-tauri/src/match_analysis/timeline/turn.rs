@@ -29,7 +29,9 @@ fn lead(diff: i64) -> String {
 }
 
 /// 生成转折卡（TS `buildTurnCards`）；weight 固定 3。
-/// 经济差 = 蓝方（teamId 100）总经济 − 其余所有帧内玩家（含名册外的 pid，同 TS）
+/// 经济差 = 名册里蓝方（teamId 100）总经济 − 名册里其余玩家总经济（同 TS）。
+///
+/// 登记差异 P2-F3：帧里查不到队伍的 participantId（名册外）两边都不计；TS 把它算进红方（`teamOf.get(pid) === 100 ? + : -`）
 pub fn build_turn_cards(input: &CardInput) -> Vec<CardDraft> {
     let (tl, roster) = (&input.tl, &input.roster);
     let team_of: HashMap<i64, i64> = roster
@@ -41,10 +43,10 @@ pub fn build_turn_cards(input: &CardInput) -> Vec<CardDraft> {
         .iter()
         .map(|f| {
             f.players.iter().fold(0_i64, |s, p| {
-                s + if team_of.get(&p.participant_id) == Some(&100) {
-                    p.total_gold
-                } else {
-                    -p.total_gold
+                s + match team_of.get(&p.participant_id) {
+                    Some(100) => p.total_gold,
+                    Some(_) => -p.total_gold,
+                    None => 0,
                 }
             })
         })
@@ -197,6 +199,27 @@ mod tests {
             cards[0].text,
             "2:00-4:00 经济转折：蓝方领先 200 → 蓝方领先 2500（蓝方 +2300）｜期间：击杀 蓝方1:0红方；蓝方推掉红方上路一塔"
         );
+    }
+
+    /// P2-F3：帧里查不到队伍的 participantId（名册外）既不算蓝方也不算红方，经济差与转折卡不受其影响
+    #[test]
+    fn should_ignore_frame_players_missing_from_roster() {
+        let gold = [0, 0, 200, 2200, 2500, 2600, 2700];
+        let extra = [0, 0, 0, 0, 3000, 6000, 6000];
+        let with_extra: Vec<SlimFrame> = gold_frames(&gold)
+            .into_iter()
+            .zip(extra)
+            .map(|(mut f, g)| {
+                f.players.push(SlimPlayerFrame {
+                    total_gold: g,
+                    ..pf(11)
+                });
+                f
+            })
+            .collect();
+        let base = build_turn_cards(&input(timeline(gold_frames(&gold), vec![])));
+        assert_eq!(base.len(), 1);
+        assert_eq!(build_turn_cards(&input(timeline(with_extra, vec![]))), base);
     }
 
     #[test]

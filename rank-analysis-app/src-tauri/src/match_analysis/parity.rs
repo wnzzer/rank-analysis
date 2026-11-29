@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 
 use super::input::{from_lcu, LcuGame, NameTable};
 use super::snapshot::build_snapshot;
+use super::timeline::geometry::fmt_time;
 use super::timeline::{
     build_snapshot_timeline, extract_numbers, select_cards, ReviewMode, TimelineCard,
 };
@@ -323,6 +324,134 @@ fn p2_f2_nearest_ally_skips_dead(v: &DiffValues<'_>) -> bool {
     farther && numbers_match_text(ts_card) && numbers_match_text(rust_card)
 }
 
+/// 转折卡文本的取值（`{from}-{to} 经济转折：{lead} → {lead}（{方} +N）｜期间：…`）
+///
+/// - `from` / `to`: `m:ss` 原文
+/// - `start` / `end` / `delta`: 带符号经济差（蓝方领先为正）；`delta` 按 TS 规则 `delta > 0 ? 蓝方 : 红方` 还原符号
+/// - `during`: `期间：` 之后的原文
+#[derive(Debug, PartialEq)]
+struct TurnText<'a> {
+    from: &'a str,
+    to: &'a str,
+    start: i64,
+    end: i64,
+    delta: i64,
+    during: &'a str,
+}
+
+/// TS `lead` 的逆：`持平` → 0，`蓝方领先 N` → N，`红方领先 N` → -N（N 为正整数）
+fn parse_lead(s: &str) -> Option<i64> {
+    if s == "持平" {
+        return Some(0);
+    }
+    let positive = |n: &str| n.parse::<i64>().ok().filter(|v| *v > 0);
+    if let Some(n) = s.strip_prefix("蓝方领先 ") {
+        return positive(n);
+    }
+    positive(s.strip_prefix("红方领先 ")?).map(|v| -v)
+}
+
+/// 解析转折卡文本；格式不符为 `None`
+fn parse_turn_text(text: &str) -> Option<TurnText<'_>> {
+    let (head, during) = text.split_once("｜期间：")?;
+    let (range, swing) = head.split_once(" 经济转折：")?;
+    let (from, to) = range.split_once('-')?;
+    let (leads, side) = swing.strip_suffix('）')?.split_once('（')?;
+    let (start, end) = leads.split_once(" → ")?;
+    let (side, abs) = side.split_once(" +")?;
+    let abs: i64 = abs.parse().ok().filter(|v| *v >= 0)?;
+    let delta = match side {
+        "蓝方" if abs > 0 => abs,
+        "红方" => -abs,
+        _ => return None,
+    };
+    Some(TurnText {
+        from,
+        to,
+        start: parse_lead(start)?,
+        end: parse_lead(end)?,
+        delta,
+        during,
+    })
+}
+
+/// P2-F3 谓词（转折卡 `text` / `numbers`）：TS 与 Rust 都是转折卡、时间窗与「期间」原文相同，且两侧经济差
+/// 恰为各自口径在该窗口首尾两帧（Rust remap 后时间线，已与 TS 对拍）上的取值：
+///
+/// - TS 口径：帧内每人按名册查队伍，蓝方 +、其余（含名册外 pid）−
+/// - Rust 口径：名册外 pid 不计；两口径之差恰为名册外玩家的经济（一倍，不是两倍：TS 只是把它记进红方）
+///
+/// 名册外玩家改变了 TS 选中的窗口时（卡片增减、时间窗不同）不放行，以登记表外差异暴露
+fn p2_f3_turn_ignores_unrostered(v: &DiffValues<'_>) -> bool {
+    let Some((ts_card, rust_card)) = v.cards else {
+        return false;
+    };
+    if ts_card["kind"] != "turn" || rust_card["kind"] != "turn" {
+        return false;
+    }
+    let (Some(ts), Some(rust)) = (
+        ts_card["text"].as_str().and_then(parse_turn_text),
+        rust_card["text"].as_str().and_then(parse_turn_text),
+    ) else {
+        return false;
+    };
+    if (ts.from, ts.to, ts.during) != (rust.from, rust.to, rust.during)
+        || ts.delta != ts.end - ts.start
+        || rust.delta != rust.end - rust.start
+    {
+        return false;
+    }
+    let (Some(snapshot), Some(tl)) = (
+        root(v.actual_roots, "snapshot"),
+        root(v.actual_roots, "remappedTimeline"),
+    ) else {
+        return false;
+    };
+    let (Some(players), Some(frames)) = (snapshot["players"].as_array(), tl["frames"].as_array())
+    else {
+        return false;
+    };
+    let team_of: HashMap<i64, i64> = players
+        .iter()
+        .filter_map(|p| Some((p["participantId"].as_i64()?, p["teamId"].as_i64()?)))
+        .collect();
+    // (TS 口径, Rust 口径)；帧数据不全时为 None
+    let diffs_at = |f: &Value| -> Option<(i64, i64)> {
+        let (mut ts_sum, mut rust_sum) = (0, 0);
+        for p in f["players"].as_array()? {
+            let gold = p["totalGold"].as_i64()?;
+            let team = team_of.get(&p["participantId"].as_i64()?);
+            ts_sum += if team == Some(&100) { gold } else { -gold };
+            rust_sum += match team {
+                Some(100) => gold,
+                Some(_) => -gold,
+                None => 0,
+            };
+        }
+        Some((ts_sum, rust_sum))
+    };
+    let Some(i) = frames
+        .iter()
+        .position(|f| f["timestamp"].as_f64().map(fmt_time).as_deref() == Some(rust.from))
+    else {
+        return false;
+    };
+    let Some(last) = frames.get(i + 2) else {
+        return false;
+    };
+    if last["timestamp"].as_f64().map(fmt_time).as_deref() != Some(rust.to) {
+        return false;
+    }
+    let (Some((ts_start, rust_start)), Some((ts_end, rust_end))) =
+        (diffs_at(&frames[i]), diffs_at(last))
+    else {
+        return false;
+    };
+    (ts.start, ts.end, rust.start, rust.end) == (ts_start, ts_end, rust_start, rust_end)
+        && numbers_match_text(ts_card)
+        && numbers_match_text(rust_card)
+}
+
 /// 按差异路径（如 `snapshot.players[3].kda`）取其父对象；`roots` 给出各根名对应的值
 fn parent_of<'a>(roots: &[(&str, &'a Value)], path: &str) -> Option<&'a Value> {
     let parent = &path[..path.rfind('.')?];
@@ -454,6 +583,20 @@ pub const EXPECTED_DIFFS: &[ExpectedDiff] = &[ExpectedDiff {
            parity::tests::should_accept_only_farther_nearest_ally_segment, \
            parity::tests::should_flag_death_text_mutation_outside_nearest_ally, \
            parity::tests::should_match_ts_golden_regression_{a,b,a_queue_400,a_missing_names,a_app_blank_names,a_remap_miss}",
+    affects_score: false,
+}, ExpectedDiff {
+    id: "P2-F3",
+    paths: &[
+        "timelineCards[*].text",
+        "timelineCards[*].numbers[*]",
+        "timelineCards[*].numbers.length",
+    ],
+    queues: &[],
+    when: Some(p2_f3_turn_ignores_unrostered),
+    ts: "经济差逐帧求和时按名册查队伍，查不到队伍的 participantId（名册外）记进红方（`teamOf.get(pid) === 100 ? + : -`）",
+    rust: "名册外的 participantId 两边都不计；名册内非蓝方仍记红方（同 TS）",
+    reason: "名册外玩家不属于任何一方，记进红方会凭空制造经济摆动。LCU 路径 remap 会丢掉对不上的帧玩家，             正常语料 0 处命中（SGP 路径不 remap，SUMMARY 缺人时可能出现）。只登记两侧选中同一窗口、仅经济差数值不同的卡；             名册外玩家改变了窗口选择时以登记表外差异暴露。转折卡不进评分",
+    test: "timeline::turn::tests::should_ignore_frame_players_missing_from_roster,            parity::tests::should_accept_only_unrostered_gold_shift_in_turn_card,            parity::tests::should_parse_turn_card_text",
     affects_score: false,
 }];
 
@@ -1373,6 +1516,124 @@ mod tests {
             *t = Value::from(t.as_str().unwrap().replacen("｜击杀：", "｜击杀：某", 1));
         });
         assert_eq!(paths, vec![format!("timelineCards[{k}].text")]);
+    }
+
+    #[test]
+    fn should_parse_turn_card_text() {
+        let t = "2:00-4:00 经济转折：蓝方领先 200 → 红方领先 2500（红方 +2700）｜期间：击杀 蓝方1:0红方；蓝方推掉红方上路一塔";
+        assert_eq!(
+            parse_turn_text(t),
+            Some(TurnText {
+                from: "2:00",
+                to: "4:00",
+                start: 200,
+                end: -2500,
+                delta: -2700,
+                during: "击杀 蓝方1:0红方；蓝方推掉红方上路一塔",
+            })
+        );
+        assert_eq!(
+            parse_turn_text("0:00-2:00 经济转折：持平 → 持平（红方 +0）｜期间：击杀 蓝方0:0红方")
+                .map(|x| (x.start, x.end, x.delta)),
+            Some((0, 0, 0))
+        );
+        for bad in [
+            "0:00-2:00 经济转折：持平 → 持平（蓝方 +0）｜期间：x",
+            "0:00-2:00 经济转折：蓝方领先 0 → 持平（红方 +0）｜期间：x",
+            "0:00-2:00 经济转折：持平 → 蓝方领先 2000（蓝方 2000）｜期间：x",
+            "0:00-2:00 持平 → 蓝方领先 2000（蓝方 +2000）｜期间：x",
+            "0:30 卡莎(某人) 死于下路｜击杀：皇子",
+        ] {
+            assert_eq!(parse_turn_text(bad), None, "{bad}");
+        }
+    }
+
+    /// P2-F3 只放行「同一窗口、两侧经济差恰为各自口径在首尾帧上的取值」的转折卡；
+    /// Rust 文本由 `build_turn_cards` 实算，TS 文本按 TS 口径（名册外 pid 记红方）手写
+    #[test]
+    fn should_accept_only_unrostered_gold_shift_in_turn_card() {
+        use crate::lcu::api::timeline::{SlimFrame, SlimPlayerFrame};
+        use crate::match_analysis::timeline::test_helpers::{input, pf, roster, timeline};
+        use crate::match_analysis::timeline::turn::build_turn_cards;
+
+        // 名册 1-10；名册外 pid 11 第 1 分钟起有 500 经济，pid 1 第 2 分钟 2000
+        let gold = |g1: i64, g11: i64| {
+            let mut players: Vec<SlimPlayerFrame> = (1..=10).map(pf).collect();
+            players[0].total_gold = g1;
+            players.push(SlimPlayerFrame {
+                total_gold: g11,
+                ..pf(11)
+            });
+            players
+        };
+        let frames: Vec<SlimFrame> = [(0, 0, 0), (60000, 0, 500), (120000, 2000, 500)]
+            .into_iter()
+            .map(|(timestamp, g1, g11)| SlimFrame {
+                timestamp,
+                players: gold(g1, g11),
+            })
+            .collect();
+        let tl = timeline(frames, vec![]);
+        let rust_cards = build_turn_cards(&input(tl.clone()));
+        assert_eq!(rust_cards.len(), 1);
+        let rust_text = rust_cards[0].text.clone();
+        assert_eq!(
+            rust_text,
+            "0:00-2:00 经济转折：持平 → 蓝方领先 2000（蓝方 +2000）｜期间：击杀 蓝方0:0红方"
+        );
+        let snapshot = json!({ "players": roster() });
+        let remapped = serde_json::to_value(&tl).unwrap();
+        let roots = [("snapshot", &snapshot), ("remappedTimeline", &remapped)];
+        let turn = |text: &str| json!({ "id": "T1", "kind": "turn", "minute": 0, "text": text, "numbers": extract_numbers(text) });
+        let rust = turn(&rust_text);
+        let f3 = |ts: &Value, rust: &Value, roots: &[(&str, &Value)], path: &str| {
+            let values = DiffValues {
+                expected: &ts["text"],
+                actual: &rust["text"],
+                actual_parent: Some(rust),
+                cards: Some((ts, rust)),
+                actual_roots: roots,
+            };
+            find_expected_in(EXPECTED_DIFFS, path, 420, &values).map(|d| d.id)
+        };
+        let ts_text =
+            "0:00-2:00 经济转折：持平 → 蓝方领先 1500（蓝方 +1500）｜期间：击杀 蓝方0:0红方";
+        for path in [
+            "timelineCards[0].text",
+            "timelineCards[0].numbers[2]",
+            "timelineCards[0].numbers.length",
+        ] {
+            assert_eq!(f3(&turn(ts_text), &rust, &roots, path), Some("P2-F3"));
+            // TS 数值与 TS 口径对不上
+            let off =
+                "0:00-2:00 经济转折：持平 → 蓝方领先 1400（蓝方 +1400）｜期间：击杀 蓝方0:0红方";
+            assert_eq!(f3(&turn(off), &rust, &roots, path), None);
+            // 「期间」不同
+            let during =
+                "0:00-2:00 经济转折：持平 → 蓝方领先 1500（蓝方 +1500）｜期间：击杀 蓝方1:0红方";
+            assert_eq!(f3(&turn(during), &rust, &roots, path), None);
+            // 时间窗不同（名册外玩家改变了窗口选择）
+            let window =
+                "1:00-3:00 经济转折：持平 → 蓝方领先 1500（蓝方 +1500）｜期间：击杀 蓝方0:0红方";
+            assert_eq!(f3(&turn(window), &rust, &roots, path), None);
+            // 卡种不对
+            let mut not_turn = turn(ts_text);
+            not_turn["kind"] = Value::from("fight");
+            assert_eq!(f3(&not_turn, &rust, &roots, path), None);
+            // 缺上下文
+            assert_eq!(f3(&turn(ts_text), &rust, &[], path), None);
+        }
+        // 帧里没有名册外玩家：两口径相同，TS 文本的偏移解释不了
+        let mut plain = tl.clone();
+        for f in &mut plain.frames {
+            f.players.retain(|p| p.participant_id != 11);
+        }
+        let plain = serde_json::to_value(&plain).unwrap();
+        let roots = [("snapshot", &snapshot), ("remappedTimeline", &plain)];
+        assert_eq!(
+            f3(&turn(ts_text), &rust, &roots, "timelineCards[0].text"),
+            None
+        );
     }
 
     #[test]
