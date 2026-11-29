@@ -14,12 +14,23 @@
 //!
 //! `position_at`、`cluster_fights`、`lane_check_frame` 等辅助函数也是 P3 `scoring/` 的依赖，保持 `pub`。
 
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use self::death::build_death_cards;
+use self::fight::build_fight_cards;
+use self::item::build_item_cards;
+use self::lane::build_lane_cards;
+use self::skill::build_skill_cards;
+use self::turn::build_turn_cards;
+use self::vision::build_vision_cards;
+use super::js::js_sort_order;
 use super::position::TeamPosition;
 use super::snapshot::SnapshotPlayer;
 use crate::lcu::api::timeline::SlimTimeline;
-
 pub mod death;
 pub mod fight;
 pub mod geometry;
@@ -133,10 +144,428 @@ pub struct CardInput {
     pub map_id: i64,
 }
 
+/// 整局复盘每位玩家保留的自有卡张数（TS `OVERVIEW_PER_PLAYER`）
+const OVERVIEW_PER_PLAYER: usize = 1;
+/// 两种模式都只保留 weight 最高的前 N 张团战卡（TS `MAX_FIGHT_CARDS`）
+const MAX_FIGHT_CARDS: usize = 8;
+
+/// TS `matchDetail/postprocess.ts` 的 `NUMBER_TOKEN`（`/\d[\d,]*(?:\.\d+)?/g`）
+static NUMBER_TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[0-9][0-9,]*(?:\.[0-9]+)?").expect("NUMBER_TOKEN 是合法正则"));
+/// TS `visibleCards` 里 winReason 的引用编号（`/\[([A-Z]\d+)\]/g`）
+static WIN_REASON_CITATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\[([A-Z][0-9]+)\]").expect("WIN_REASON_CITATION 是合法正则"));
+
+/// 提取文本中出现的全部数字（TS `extractNumbers`）：千分位逗号去掉后 `parseFloat`，
+/// 有限值按首次出现顺序去重（JS `Set` 的插入序）。卡片 `numbers` 字段由它产出
+///
+/// # 示例
+/// ```
+/// use rank_analysis_lib::match_analysis::timeline::extract_numbers;
+/// assert_eq!(extract_numbers("gold 3,045 kp 75% 75%"), vec![3045.0, 75.0]);
+/// ```
+pub fn extract_numbers(text: &str) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    for tok in NUMBER_TOKEN.find_iter(text) {
+        let Ok(n) = tok.as_str().replace(',', "").parse::<f64>() else {
+            continue;
+        };
+        if n.is_finite() && !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// 从时间线生成全部事实卡片（TS `buildTimelineCards`）。
+///
+/// 提取器顺序：转折、团战、死亡、出装、加点、对线、视野；按 minute 升序稳定排序（同分钟保持该顺序），
+/// 每类按排序后的次序编号 `<前缀><n>`，`numbers` 由 [`extract_numbers`] 从 `text` 提取
+pub fn build_timeline_cards(input: &CardInput) -> Vec<TimelineCard> {
+    let mut drafts: Vec<CardDraft> = Vec::new();
+    drafts.extend(build_turn_cards(input));
+    drafts.extend(build_fight_cards(input));
+    drafts.extend(build_death_cards(input));
+    drafts.extend(build_item_cards(input));
+    drafts.extend(build_skill_cards(input));
+    drafts.extend(build_lane_cards(input));
+    drafts.extend(build_vision_cards(input));
+    // TS `.map((d, order) => ({ d, order })).sort((a, b) => a.d.minute - b.d.minute || a.order - b.order)`
+    let mut ordered: Vec<(usize, CardDraft)> = drafts.into_iter().enumerate().collect();
+    ordered.sort_by(|(ia, a), (ib, b)| js_sort_order(a.minute - b.minute).then_with(|| ia.cmp(ib)));
+    let mut counters: HashMap<CardKind, usize> = HashMap::new();
+    ordered
+        .into_iter()
+        .map(|(_, d)| {
+            let counter = counters.entry(d.kind).or_insert(0);
+            *counter += 1;
+            let n = *counter;
+            TimelineCard {
+                id: format!("{}{n}", d.kind.prefix()),
+                numbers: extract_numbers(&d.text),
+                kind: d.kind,
+                subjects: d.subjects,
+                minute: d.minute,
+                text: d.text,
+                weight: d.weight,
+            }
+        })
+        .collect()
+}
+
+/// 复盘模式（TS `'overview' | 'player'`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewMode {
+    Overview,
+    Player,
+}
+
+/// weight 最高的前 8 张团战卡 id（TS `topFightIds`：同权重取更早的，cards 本身按时间升序）
+fn top_fight_ids(cards: &[TimelineCard]) -> HashSet<&str> {
+    let mut fights: Vec<(usize, &TimelineCard)> = cards
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kind == CardKind::Fight)
+        .collect();
+    fights.sort_by(|(ia, a), (ib, b)| js_sort_order(b.weight - a.weight).then_with(|| ia.cmp(ib)));
+    fights
+        .into_iter()
+        .take(MAX_FIGHT_CARDS)
+        .map(|(_, c)| c.id.as_str())
+        .collect()
+}
+
+/// 按复盘模式挑卡（TS `selectCards`），结果保持 `cards` 原顺序。
+///
+/// - 整局（或单人但缺 `participant_id`）：全部 T + 前 8 张 F + 每位玩家按 weight 取前 1 张自有卡
+/// - 单人：全部 T + 前 8 张 F + 该玩家全部自有卡（`subjects[0]` 为本人的非团队卡）
+pub fn select_cards(
+    cards: &[TimelineCard],
+    mode: ReviewMode,
+    participant_id: Option<i64>,
+) -> Vec<&TimelineCard> {
+    if let (ReviewMode::Player, Some(pid)) = (mode, participant_id) {
+        let fights = top_fight_ids(cards);
+        return cards
+            .iter()
+            .filter(|c| {
+                c.kind == CardKind::Turn
+                    || (c.kind == CardKind::Fight && fights.contains(c.id.as_str()))
+                    || (!c.kind.is_team() && c.subjects.first() == Some(&pid))
+            })
+            .collect();
+    }
+    let fights = top_fight_ids(cards);
+    let mut keep: HashSet<&str> = cards
+        .iter()
+        .filter(|c| c.kind == CardKind::Turn || fights.contains(c.id.as_str()))
+        .map(|c| c.id.as_str())
+        .collect();
+    // TS `Map<owner, TimelineCard[]>`
+    let mut by_owner: Vec<(i64, Vec<&TimelineCard>)> = Vec::new();
+    for c in cards {
+        if c.kind.is_team() || c.subjects.is_empty() {
+            continue;
+        }
+        let owner = c.subjects[0];
+        let found = by_owner.iter().position(|(o, _)| *o == owner);
+        match found {
+            Some(i) => by_owner[i].1.push(c),
+            None => by_owner.push((owner, vec![c])),
+        }
+    }
+    for (_, list) in &by_owner {
+        let mut sorted = list.clone();
+        sorted.sort_by(|a, b| js_sort_order(b.weight - a.weight));
+        for c in sorted.iter().take(OVERVIEW_PER_PLAYER) {
+            keep.insert(c.id.as_str());
+        }
+    }
+    cards
+        .iter()
+        .filter(|c| keep.contains(c.id.as_str()))
+        .collect()
+}
+
+/// 模型实际看到的卡片（TS `visibleCards`），按 `cards` 原顺序去重。
+///
+/// - 整局，或单人但缺 `participant_id`：整局选卡
+/// - 单人：该玩家的单人选卡 ∪ `win_reason` 里 `[T1]` / `[F2]` 形式引用到的编号
+pub fn visible_cards<'a>(
+    cards: &'a [TimelineCard],
+    mode: ReviewMode,
+    participant_id: Option<i64>,
+    win_reason: Option<&str>,
+) -> Vec<&'a TimelineCard> {
+    let (ReviewMode::Player, Some(pid)) = (mode, participant_id) else {
+        let ids: HashSet<&str> = select_cards(cards, ReviewMode::Overview, None)
+            .into_iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        return cards
+            .iter()
+            .filter(|c| ids.contains(c.id.as_str()))
+            .collect();
+    };
+    let mut ids: HashSet<String> = select_cards(cards, ReviewMode::Player, Some(pid))
+        .into_iter()
+        .map(|c| c.id.clone())
+        .collect();
+    if let Some(w) = win_reason {
+        for cap in WIN_REASON_CITATION.captures_iter(w) {
+            ids.insert(cap[1].to_string());
+        }
+    }
+    cards.iter().filter(|c| ids.contains(&c.id)).collect()
+}
+
+/// 渲染成 prompt 行（TS `renderCardLines`）：每张 `[D3] 文本`，换行分隔
+pub fn render_card_lines<'a>(cards: impl IntoIterator<Item = &'a TimelineCard>) -> String {
+    cards
+        .into_iter()
+        .map(|c| format!("[{}] {}", c.id, c.text))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lcu::api::timeline::SlimEvent;
+    use crate::match_analysis::timeline::test_helpers::{input, roster, timeline};
     use serde_json::json;
+
+    const RANKED: &str = include_str!(
+        "../../../../src/services/ai/shared/timeline/__tests__/fixtures/ranked.slim.json"
+    );
+    const KIWI: &str = include_str!(
+        "../../../../src/services/ai/shared/timeline/__tests__/fixtures/kiwi.slim.json"
+    );
+
+    /// TS `card(id, kind, subjects, weight = 1)`：minute 1、text 即 id、无数字
+    fn card(id: &str, kind: CardKind, subjects: &[i64], weight: f64) -> TimelineCard {
+        TimelineCard {
+            id: id.to_string(),
+            kind,
+            subjects: subjects.to_vec(),
+            minute: 1.0,
+            text: id.to_string(),
+            numbers: vec![],
+            weight,
+        }
+    }
+
+    fn ids(cards: Vec<&TimelineCard>) -> Vec<&str> {
+        cards.into_iter().map(|c| c.id.as_str()).collect()
+    }
+
+    /// TS `selectCards` describe 里的 7 张卡
+    fn sample() -> Vec<TimelineCard> {
+        vec![
+            card("T1", CardKind::Turn, &[], 1.0),
+            card("F1", CardKind::Fight, &[1, 2], 1.0),
+            card("F2", CardKind::Fight, &[6], 1.0),
+            card("D1", CardKind::Death, &[1, 6], 3.0),
+            card("D2", CardKind::Death, &[1, 7], 1.0),
+            card("I1", CardKind::Item, &[1], 2.0),
+            card("D3", CardKind::Death, &[6, 1], 1.0),
+        ]
+    }
+
+    fn death_at(timestamp: i64, killer_id: i64, victim_id: i64) -> SlimEvent {
+        SlimEvent::ChampionKill {
+            timestamp,
+            killer_id,
+            victim_id,
+            assisting: vec![],
+            x: 0,
+            y: 0,
+            bounty: 300,
+            shutdown_bounty: 0,
+            damage_received: vec![],
+        }
+    }
+
+    #[test]
+    fn should_keep_all_turns_fights_and_top_1_per_owner_in_overview() {
+        let cards = sample();
+        assert_eq!(
+            ids(select_cards(&cards, ReviewMode::Overview, None)),
+            vec!["T1", "F1", "F2", "D1", "D3"]
+        );
+    }
+
+    #[test]
+    fn should_cap_fights_to_top_8_by_weight_ties_earlier_first_in_both_modes() {
+        let weights = [1.0, 5.0, 2.0, 9.0, 2.0, 3.0, 3.0, 4.0, 8.0, 1.0, 1.0, 7.0];
+        let fights: Vec<TimelineCard> = weights
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| card(&format!("F{}", i + 1), CardKind::Fight, &[1], w))
+            .collect();
+        // 权重降序：F4(9) F9(8) F12(7) F2(5) F8(4) F6(3) F7(3) 然后 F3/F5(2) 中取更早的 F3
+        let expected = vec!["F2", "F3", "F4", "F6", "F7", "F8", "F9", "F12"];
+        assert_eq!(
+            ids(select_cards(&fights, ReviewMode::Overview, None)),
+            expected
+        );
+        assert_eq!(
+            ids(select_cards(&fights, ReviewMode::Player, Some(1))),
+            expected
+        );
+    }
+
+    #[test]
+    fn should_keep_own_cards_all_turns_and_top_fights_for_player() {
+        let cards = sample();
+        assert_eq!(
+            ids(select_cards(&cards, ReviewMode::Player, Some(1))),
+            vec!["T1", "F1", "F2", "D1", "D2", "I1"]
+        );
+    }
+
+    #[test]
+    fn should_make_visible_overview_equal_the_overview_selection() {
+        let cards = sample();
+        assert_eq!(
+            ids(visible_cards(&cards, ReviewMode::Overview, None, None)),
+            ids(select_cards(&cards, ReviewMode::Overview, None))
+        );
+    }
+
+    #[test]
+    fn should_make_visible_player_only_the_player_selection() {
+        // D3 只在整局选卡里（玩家 6 的最高权重卡），单人 prompt 里没有
+        let cards = sample();
+        let visible = ids(visible_cards(&cards, ReviewMode::Player, Some(1), None));
+        assert_eq!(visible, vec!["T1", "F1", "F2", "D1", "D2", "I1"]);
+        assert!(!visible.contains(&"D3"));
+    }
+
+    #[test]
+    fn should_add_cards_cited_in_win_reason_for_player() {
+        let cards = sample();
+        let visible = ids(visible_cards(
+            &cards,
+            ReviewMode::Player,
+            Some(1),
+            Some("蓝方领先；[D3] 被引用，[T1] 经济转折。"),
+        ));
+        assert!(visible.contains(&"D3"));
+        assert!(visible.contains(&"T1"));
+        assert_eq!(visible, vec!["T1", "F1", "F2", "D1", "D2", "I1", "D3"]);
+    }
+
+    #[test]
+    fn should_fall_back_to_overview_for_player_without_participant_id() {
+        let cards = sample();
+        assert_eq!(
+            ids(visible_cards(&cards, ReviewMode::Player, None, None)),
+            ids(select_cards(&cards, ReviewMode::Overview, None))
+        );
+    }
+
+    #[test]
+    fn should_render_one_line_per_card() {
+        let c = card("D1", CardKind::Death, &[1], 1.0);
+        assert_eq!(render_card_lines([&c]), "[D1] D1");
+    }
+
+    #[test]
+    fn should_number_per_kind_chronologically_and_extract_numbers() {
+        let cards = build_timeline_cards(&input(timeline(
+            vec![],
+            vec![death_at(120000, 7, 4), death_at(60000, 8, 5)],
+        )));
+        let deaths: Vec<&TimelineCard> =
+            cards.iter().filter(|c| c.kind == CardKind::Death).collect();
+        let pairs: Vec<(&str, i64)> = deaths
+            .iter()
+            .map(|c| (c.id.as_str(), c.subjects[0]))
+            .collect();
+        assert_eq!(pairs, vec![("D1", 5), ("D2", 4)]);
+        assert!(deaths[0].numbers.contains(&1.0));
+        assert!(deaths[0].numbers.contains(&0.0));
+    }
+
+    /// TS `it.each` 的两例共用断言
+    fn assert_sane_cards(tl: SlimTimeline, has_lanes: bool, map_id: i64) {
+        let cards = build_timeline_cards(&CardInput {
+            tl,
+            roster: roster(),
+            has_lanes,
+            has_item_build: true,
+            map_id,
+        });
+        let unique: HashSet<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(unique.len(), cards.len());
+        for kind in [CardKind::Death, CardKind::Fight, CardKind::Item] {
+            assert!(cards.iter().any(|c| c.kind == kind), "缺 {kind:?} 卡");
+        }
+        assert!(cards
+            .iter()
+            .all(|c| !c.text.contains("NaN") && !c.text.contains("undefined")));
+        assert!(cards
+            .iter()
+            .all(|c| c.subjects.iter().all(|s| (1..=10).contains(s))));
+        if !has_lanes {
+            assert!(!cards
+                .iter()
+                .any(|c| matches!(c.kind, CardKind::Lane | CardKind::Vision)));
+        }
+    }
+
+    #[test]
+    fn should_build_sane_cards_from_real_ranked_fixture() {
+        assert_sane_cards(
+            serde_json::from_str(RANKED).expect("ranked.slim.json 可解析为 SlimTimeline"),
+            true,
+            11,
+        );
+    }
+
+    #[test]
+    fn should_build_sane_cards_from_real_kiwi_fixture() {
+        assert_sane_cards(
+            serde_json::from_str(KIWI).expect("kiwi.slim.json 可解析为 SlimTimeline"),
+            false,
+            12,
+        );
+    }
+
+    /// TS `postprocess.spec.ts`「提取整数/小数/千分位并去重」
+    #[test]
+    fn should_extract_integers_decimals_thousands_and_dedupe() {
+        let s = extract_numbers("kda 1.78, dpm 930.5, gold 3,045, kp 75% 75%");
+        for n in [1.78, 930.5, 3045.0, 75.0] {
+            assert!(s.contains(&n), "{s:?} 缺 {n}");
+        }
+    }
+
+    /// Rust 新增：去重保序，以及 JS 正则的边界（`\d` 只认 ASCII、`1,.5` → 1.5、前导零、尾随逗号）；期望值 node 实测
+    #[test]
+    fn should_extract_numbers_in_first_seen_order_like_js() {
+        assert_eq!(
+            extract_numbers("kda 1.78, dpm 930.5, gold 3,045, kp 75% 75%"),
+            vec![1.78, 930.5, 3045.0, 75.0]
+        );
+        assert_eq!(
+            extract_numbers("0:30 卡莎(玩家4) 最近队友约 1000 码｜10-20分钟 1,.5 05 ３"),
+            vec![0.0, 30.0, 4.0, 1000.0, 10.0, 20.0, 1.5, 5.0]
+        );
+        assert!(extract_numbers("大招 未学").is_empty());
+    }
+
+    /// Rust 新增：同一分钟的卡片保持提取器顺序（转折→团战→死亡→出装→加点→对线→视野），编号按类各自递增
+    #[test]
+    fn should_keep_extractor_order_for_same_minute() {
+        let cards = build_timeline_cards(&input(timeline(vec![], vec![death_at(0, 7, 4)])));
+        let got: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            got,
+            vec!["D1", "V1", "V2", "V3", "V4", "V5", "V6", "V7", "V8", "V9", "V10"]
+        );
+    }
 
     /// Rust 新增：卡片与名册的 serde 形状与 TS 一致
     #[test]
