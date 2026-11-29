@@ -12,7 +12,8 @@
 //!
 //! 不移植：`rawWindow.ts`（无任何调用方）、`fetch.ts`（IO，留在 TS 到子项目 2）、`remap.ts`（P1 已在 `input.rs`）。
 //!
-//! `position_at`、`cluster_fights`、`lane_check_frame` 等辅助函数也是 P3 `scoring/` 的依赖，保持 `pub`。
+//! `position_at`、`cluster_fights`、`lane_check_frame` 等辅助函数也是 `scoring/` 的依赖，保持 `pub`。
+//! 入口 [`build_snapshot_timeline`] 在同一个 [`CardInput`] 上依次算卡片、队伍上下文、阵亡归责与时间线指标（TS `snapshot.timeline` 四段）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -31,6 +32,8 @@ use self::vision::build_vision_cards;
 use super::input::MatchInput;
 use super::js::js_sort_order;
 use super::position::TeamPosition;
+use super::scoring::death_attribution::{attribute_deaths, AttributedDeath};
+use super::scoring::metrics::{timeline_metrics, TimelineMetricValues};
 use super::snapshot::{MatchSnapshot, SnapshotPlayer};
 use crate::lcu::api::timeline::SlimTimeline;
 pub mod death;
@@ -344,23 +347,26 @@ impl CardInput {
     }
 }
 
-/// P2 产物：TS `snapshot.timeline` 的 `cards` 与 `teamContext`（`deaths` / `metrics` 是 P3）
+/// TS `snapshot.timeline`：卡片、队伍上下文、阵亡归责、时间线指标
 ///
-/// - `team_context`: participantId → 队伍上下文；序列化为以 pid 字符串为键的对象（同 TS `Record<number, …>`）
+/// - `team_context` / `metrics`: participantId → …；序列化为以 pid 字符串为键的对象（同 TS `Record<number, …>`）
+/// - `deaths`: 名册内玩家的每次阵亡，按事件时间顺序（评分用）
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotTimeline {
     pub cards: Vec<TimelineCard>,
     pub team_context: BTreeMap<i64, PlayerTeamContext>,
+    pub deaths: Vec<AttributedDeath>,
+    pub metrics: BTreeMap<i64, TimelineMetricValues>,
 }
 
-/// P2 对外入口：由中立输入与 P1 快照组装时间线卡片与队伍上下文。
+/// 时间线段入口：由中立输入与 P1 快照组装卡片、队伍上下文、阵亡归责与时间线指标。
 ///
 /// # 行为（与 TS `buildMatchSnapshot` 的 timeline 段一致）
 /// 1. `input.timeline`（P1 已 remap）为空 → `None`
 /// 2. 用 [`CardInput::from_snapshot`] 组装提取器输入，跑 [`build_timeline_cards`]
 /// 3. 卡片为空 → `None`（TS `cardInput && timelineCards?.length ? … : undefined`）
-/// 4. 否则附上 [`build_team_context`]
+/// 4. 否则在同一个 `CardInput` 上附上 [`build_team_context`]、`attribute_deaths` 与 `timeline_metrics`（时长取快照 `durationSeconds`）
 ///
 /// # 示例
 /// ```
@@ -380,9 +386,13 @@ pub fn build_snapshot_timeline(
     if cards.is_empty() {
         return None;
     }
+    let deaths = attribute_deaths(&card_input);
+    let metrics = timeline_metrics(&card_input, &deaths, snapshot.duration_seconds);
     Some(SnapshotTimeline {
         team_context: build_team_context(&card_input),
         cards,
+        deaths,
+        metrics,
     })
 }
 

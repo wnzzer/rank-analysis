@@ -28,7 +28,8 @@ use crate::lcu::api::timeline::SlimTimeline;
 use crate::match_analysis::input::SgpSummary;
 use crate::match_analysis::js::js_sort_order;
 use crate::match_analysis::position::TeamPosition;
-use crate::match_analysis::snapshot::SnapshotPlayer;
+use crate::match_analysis::snapshot::{MatchSnapshot, SnapshotPlayer};
+use crate::match_analysis::timeline::SnapshotTimeline;
 use crate::match_analysis::timeline::{CardInput, RosterPlayer};
 
 /// 单个玩家的打分输入（TS `PlayerScoringInput`）
@@ -175,6 +176,67 @@ pub fn score_players(
             }
         })
         .collect()
+}
+
+/// 快照 → 打分输入（TS `scoreSnapshot` 的输入构造）：终局指标从快照玩家行算（参团率分母为本队击杀和，
+/// 视野 / 资源伤害 / 控制时长缺失为 `None`），时间线部分取时间线段预先算好的 `metrics` / `deaths`；顺序同 `snapshot.players`
+pub fn snapshot_scoring_inputs(
+    snapshot: &MatchSnapshot,
+    timeline: Option<&SnapshotTimeline>,
+) -> Vec<PlayerScoringInput> {
+    let mut team_kills: HashMap<i64, i64> = HashMap::new();
+    for p in &snapshot.players {
+        *team_kills.entry(p.team_id).or_insert(0) += p.kills;
+    }
+    snapshot
+        .players
+        .iter()
+        .map(|p| PlayerScoringInput {
+            participant_id: p.participant_id,
+            team_id: p.team_id,
+            win: p.win,
+            position: p.team_position,
+            champion_id: p.champion_id,
+            end: end_metrics(&EndStatsInput {
+                duration_sec: snapshot.duration_seconds as f64,
+                kills: p.kills as f64,
+                deaths: p.deaths as f64,
+                assists: p.assists as f64,
+                team_kills: team_kills.get(&p.team_id).copied().unwrap_or(0) as f64,
+                damage_to_champions: p.damage as f64,
+                gold: p.gold as f64,
+                cs: p.cs as f64,
+                vision_score: p.ward_score.map(|v| v as f64),
+                objective_damage: p.objective_damage.map(|v| v as f64),
+                cc_seconds: p.cc_seconds.map(|v| v as f64),
+            }),
+            timeline: timeline.and_then(|t| t.metrics.get(&p.participant_id).copied()),
+            deaths: timeline.map(|t| {
+                t.deaths
+                    .iter()
+                    .filter(|d| d.victim_id == p.participant_id)
+                    .cloned()
+                    .collect()
+            }),
+        })
+        .collect()
+}
+
+/// 给快照里每位玩家打分（TS `scoreSnapshot`）；`timeline` 为 [`build_snapshot_timeline`](crate::match_analysis::timeline::build_snapshot_timeline) 的结果，
+/// 返回顺序同 `snapshot.players`
+pub fn score_snapshot(
+    snapshot: &MatchSnapshot,
+    timeline: Option<&SnapshotTimeline>,
+    data: &ScoringData,
+) -> Vec<PlayerScore> {
+    score_players(
+        &snapshot_scoring_inputs(snapshot, timeline),
+        ScoringContext {
+            queue_id: snapshot.queue_id,
+            has_lanes: snapshot.mode_context.has_lanes,
+        },
+        data,
+    )
 }
 
 /// 有分路的队列（TS `scripts/baseline/corpus.ts` 的 `LANED_QUEUES`）
@@ -423,11 +485,17 @@ pub fn select_verdicts(players: &[VerdictCandidate], scores: &[PlayerScore]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::match_analysis::input::{from_lcu, LcuGame, NameTable};
+    use crate::match_analysis::scoring::baseline::DEFAULT_SCORING_DATA;
+    use crate::match_analysis::scoring::death_attribution::blame_of;
     use crate::match_analysis::scoring::death_attribution::DeathKind;
     use crate::match_analysis::scoring::test_helpers::{
         assert_close, unit_scoring_data, zero_end_metrics, zero_timeline_metrics,
     };
+    use crate::match_analysis::snapshot::build_snapshot;
     use crate::match_analysis::test_support::make_scoring_timeline;
+    use crate::match_analysis::test_support::{make_scoring_game, regression_fixture};
+    use crate::match_analysis::timeline::{build_snapshot_timeline, SnapshotTimeline};
     use serde_json::json;
 
     const POS: [TeamPosition; 5] = [
@@ -841,5 +909,175 @@ mod tests {
         assert!(scores
             .iter()
             .all(|x| x.sub.lane.is_none() && x.deaths.is_none()));
+    }
+
+    // ═════ match.spec.ts：scoreSnapshot ═════
+    fn scoring_game() -> LcuGame {
+        serde_json::from_value(make_scoring_game()).expect("构造对局可解析为 LcuGame")
+    }
+
+    #[test]
+    fn should_score_every_player_in_snapshot_order_without_timeline() {
+        let input = from_lcu(&scoring_game(), None, &NameTable::default(), None);
+        let snap = build_snapshot(&input);
+        let scores = score_snapshot(&snap, None, &ScoringData::default());
+        assert_eq!(
+            scores.iter().map(|s| s.participant_id).collect::<Vec<_>>(),
+            snap.players
+                .iter()
+                .map(|p| p.participant_id)
+                .collect::<Vec<_>>()
+        );
+        assert!(scores.iter().all(|s| s.deaths.is_none()));
+    }
+
+    #[test]
+    fn should_take_victim_deaths_from_snapshot_attribution() {
+        // TS 把未 remap 的时间线直接交给 buildMatchSnapshot（participants 为空、pid 已是 LCU 口径）；
+        // Rust 的 from_lcu 会按 puuid remap（空映射会把 pid 全清成 0），所以绕过 remap、直接放进 MatchInput
+        let mut input = from_lcu(&scoring_game(), None, &NameTable::default(), None);
+        input.timeline = Some(make_scoring_timeline());
+        let snap = build_snapshot(&input);
+        let tl = build_snapshot_timeline(&input, &snap).expect("有死亡卡");
+        let s6 = score_snapshot(&snap, Some(&tl), &ScoringData::default())
+            .into_iter()
+            .find(|s| s.participant_id == 6)
+            .unwrap();
+        let kinds: Vec<DeathKind> = s6.deaths.unwrap().iter().map(|d| d.kind).collect();
+        assert_eq!(kinds, vec![DeathKind::Solo]);
+    }
+
+    // ═════ regression.spec.ts（入库匿名回归局 + 入库基准） ═════
+    const NEGATIVE: [VerdictLabel; 3] = [
+        VerdictLabel::Crime,
+        VerdictLabel::Stomped,
+        VerdictLabel::Tethered,
+    ];
+
+    /// TS `snapOf(fx, withTimeline)`：remap 后组快照与时间线段；本人取战绩查询对象（同 parity）
+    fn snap_of(which: char, with_timeline: bool) -> (MatchSnapshot, Option<SnapshotTimeline>) {
+        let (game, slim) = regression_fixture(which);
+        let input = from_lcu(
+            &game,
+            with_timeline.then_some(&slim),
+            &NameTable::default(),
+            game.queried_puuid(),
+        );
+        let snap = build_snapshot(&input);
+        let tl = build_snapshot_timeline(&input, &snap);
+        (snap, tl)
+    }
+
+    fn scores_of(snap: &(MatchSnapshot, Option<SnapshotTimeline>)) -> Vec<PlayerScore> {
+        score_snapshot(&snap.0, snap.1.as_ref(), &DEFAULT_SCORING_DATA)
+    }
+
+    fn label_of(snap: &(MatchSnapshot, Option<SnapshotTimeline>), pid: i64) -> VerdictLabel {
+        scores_of(snap)
+            .into_iter()
+            .find(|s| s.participant_id == pid)
+            .unwrap()
+            .label
+    }
+
+    fn candidates(snap: &MatchSnapshot) -> Vec<VerdictCandidate> {
+        snap.players.iter().map(VerdictCandidate::from).collect()
+    }
+
+    #[test]
+    fn should_not_label_losing_carry_of_a_as_crime_or_outclassed() {
+        let l = label_of(&snap_of('a', true), 4);
+        assert!(
+            ![VerdictLabel::Crime, VerdictLabel::Stomped].contains(&l),
+            "{l:?}"
+        );
+    }
+
+    #[test]
+    fn should_name_and_negatively_label_player_1_of_a() {
+        let snap = snap_of('a', true);
+        let chosen = select_verdicts(&candidates(&snap.0), &scores_of(&snap));
+        let v = chosen
+            .iter()
+            .find(|x| x.score.participant_id == 1)
+            .expect("pid 1 应被点名");
+        assert!(NEGATIVE.contains(&v.score.label), "{:?}", v.score.label);
+    }
+
+    #[test]
+    fn should_not_label_carry_of_a_as_crime_without_timeline() {
+        assert_ne!(label_of(&snap_of('a', false), 4), VerdictLabel::Crime);
+    }
+
+    #[test]
+    fn should_not_label_losing_carry_of_b_as_crime_or_outclassed() {
+        let l = label_of(&snap_of('b', true), 9);
+        assert!(
+            ![VerdictLabel::Crime, VerdictLabel::Stomped].contains(&l),
+            "{l:?}"
+        );
+    }
+
+    #[test]
+    fn should_label_constructed_solo_killed_top_negatively_without_mitigation() {
+        let mut players = game();
+        players[0].timeline = Some(TimelineMetricValues {
+            gold_diff14: Some(-1.0),
+            xp_diff14: Some(-1.0),
+            cs_diff14: Some(-1.0),
+            death_cost_per_min: Some(2.0),
+            ..zero_timeline_metrics()
+        });
+        players[0].deaths = Some(vec![
+            death(1, 4, DeathKind::Solo, 1.0),
+            death(1, 7, DeathKind::Solo, 1.0),
+            death(1, 10, DeathKind::Solo, 1.0),
+        ]);
+        let s = &score_players(&players, CTX, &unit_scoring_data())[0];
+        assert!(NEGATIVE.contains(&s.label), "{:?}", s.label);
+        assert!(!s.mitigation.mitigated);
+        assert!(s.mitigation.reasons.is_empty());
+    }
+
+    /// TS 的确定性用例另断言 `buildScoredAttribution`（`matchDetail/`，不在子项目 1），此处不移植该断言
+    #[test]
+    fn should_be_deterministic_across_runs() {
+        for which in ['a', 'b'] {
+            let (s1, s2) = (snap_of(which, true), snap_of(which, true));
+            let (r1, r2) = (scores_of(&s1), scores_of(&s2));
+            assert_eq!(r1, r2);
+            assert_eq!(
+                r1.iter().map(|s| s.label).collect::<Vec<_>>(),
+                r2.iter().map(|s| s.label).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                select_verdicts(&candidates(&s1.0), &r1),
+                select_verdicts(&candidates(&s2.0), &r2)
+            );
+        }
+    }
+
+    /// TS `it.each` 的公共断言：每次阵亡全场分到的责任 = 死者 + 搭档分担，且不超过该类型的满额系数
+    fn assert_blame_closure(which: char) {
+        let (snap, tl) = snap_of(which, true);
+        let deaths = tl.expect("回归局有时间线").deaths;
+        assert!(!deaths.is_empty());
+        let pids: Vec<i64> = snap.players.iter().map(|p| p.participant_id).collect();
+        for d in &deaths {
+            let total = pids.iter().fold(0.0, |s, pid| s + blame_of(d, *pid));
+            let shared = d.responsibility + d.absent_partner.map_or(0.0, |a| a.share);
+            assert_close(total, shared, 6);
+            assert!(total <= d.kind.responsibility() + 1e-9, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn should_conserve_blame_in_regression_a() {
+        assert_blame_closure('a');
+    }
+
+    #[test]
+    fn should_conserve_blame_in_regression_b() {
+        assert_blame_closure('b');
     }
 }
