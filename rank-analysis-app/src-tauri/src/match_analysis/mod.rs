@@ -24,6 +24,7 @@ pub mod timeline;
 
 pub use input::{from_lcu, from_sgp, MatchInput, NameTable};
 pub use snapshot::{build_snapshot, MatchSnapshot};
+pub use timeline::{build_snapshot_timeline, SnapshotTimeline};
 
 #[cfg(test)]
 pub(crate) mod test_support;

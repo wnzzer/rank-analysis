@@ -14,7 +14,7 @@
 //!
 //! `position_at`、`cluster_fights`、`lane_check_frame` 等辅助函数也是 P3 `scoring/` 的依赖，保持 `pub`。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -25,11 +25,13 @@ use self::fight::build_fight_cards;
 use self::item::build_item_cards;
 use self::lane::build_lane_cards;
 use self::skill::build_skill_cards;
+use self::team_context::{build_team_context, PlayerTeamContext};
 use self::turn::build_turn_cards;
 use self::vision::build_vision_cards;
+use super::input::MatchInput;
 use super::js::js_sort_order;
 use super::position::TeamPosition;
-use super::snapshot::SnapshotPlayer;
+use super::snapshot::{MatchSnapshot, SnapshotPlayer};
 use crate::lcu::api::timeline::SlimTimeline;
 pub mod death;
 pub mod fight;
@@ -328,12 +330,74 @@ pub fn render_card_lines<'a>(cards: impl IntoIterator<Item = &'a TimelineCard>) 
         .join("\n")
 }
 
+impl CardInput {
+    /// TS `snapshot.ts` 的 `cardInput`：名册 = 快照 `players`（同序，已带 P1 的分路与显示名），
+    /// `has_lanes` / `has_item_build` 取快照 `modeContext`，地图取快照 `mapId`（= `game.mapId`）
+    pub fn from_snapshot(tl: &SlimTimeline, snapshot: &MatchSnapshot) -> Self {
+        CardInput {
+            tl: tl.clone(),
+            roster: snapshot.players.iter().map(RosterPlayer::from).collect(),
+            has_lanes: snapshot.mode_context.has_lanes,
+            has_item_build: snapshot.mode_context.has_item_build,
+            map_id: snapshot.map_id,
+        }
+    }
+}
+
+/// P2 产物：TS `snapshot.timeline` 的 `cards` 与 `teamContext`（`deaths` / `metrics` 是 P3）
+///
+/// - `team_context`: participantId → 队伍上下文；序列化为以 pid 字符串为键的对象（同 TS `Record<number, …>`）
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotTimeline {
+    pub cards: Vec<TimelineCard>,
+    pub team_context: BTreeMap<i64, PlayerTeamContext>,
+}
+
+/// P2 对外入口：由中立输入与 P1 快照组装时间线卡片与队伍上下文。
+///
+/// # 行为（与 TS `buildMatchSnapshot` 的 timeline 段一致）
+/// 1. `input.timeline`（P1 已 remap）为空 → `None`
+/// 2. 用 [`CardInput::from_snapshot`] 组装提取器输入，跑 [`build_timeline_cards`]
+/// 3. 卡片为空 → `None`（TS `cardInput && timelineCards?.length ? … : undefined`）
+/// 4. 否则附上 [`build_team_context`]
+///
+/// # 示例
+/// ```
+/// use rank_analysis_lib::match_analysis::{build_snapshot, build_snapshot_timeline, from_lcu, NameTable};
+/// use rank_analysis_lib::match_analysis::input::LcuGame;
+/// let game: LcuGame = serde_json::from_str(r#"{"gameId":1,"queueId":450,"gameMode":"ARAM"}"#).unwrap();
+/// let input = from_lcu(&game, None, &NameTable::default(), None);
+/// assert!(build_snapshot_timeline(&input, &build_snapshot(&input)).is_none());
+/// ```
+pub fn build_snapshot_timeline(
+    input: &MatchInput,
+    snapshot: &MatchSnapshot,
+) -> Option<SnapshotTimeline> {
+    let tl = input.timeline.as_ref()?;
+    let card_input = CardInput::from_snapshot(tl, snapshot);
+    let cards = build_timeline_cards(&card_input);
+    if cards.is_empty() {
+        return None;
+    }
+    Some(SnapshotTimeline {
+        team_context: build_team_context(&card_input),
+        cards,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::lcu::api::timeline::SlimEvent;
     use crate::match_analysis::timeline::test_helpers::{input, roster, timeline};
     use serde_json::json;
+
+    use crate::match_analysis::input::{from_lcu, LcuGame, MatchInput, NameTable};
+    use crate::match_analysis::snapshot::build_snapshot;
+    use crate::match_analysis::test_support::{
+        make_scoring_game, merge_shallow, regression_fixture,
+    };
 
     const RANKED: &str = include_str!(
         "../../../../src/services/ai/shared/timeline/__tests__/fixtures/ranked.slim.json"
@@ -611,5 +675,92 @@ mod tests {
         assert_eq!(prefixes, "LDISVFT");
         assert!(CardKind::Fight.is_team() && CardKind::Turn.is_team());
         assert!(!CardKind::Death.is_team());
+    }
+
+    /// 回归局 A → (中立输入, 快照)；`me_puuid` 取战绩查询对象（同 parity）
+    fn regression_a(with_timeline: bool) -> (MatchInput, MatchSnapshot) {
+        let (game, slim) = regression_fixture('a');
+        let input = from_lcu(
+            &game,
+            with_timeline.then_some(&slim),
+            &NameTable::default(),
+            game.queried_puuid(),
+        );
+        let snapshot = build_snapshot(&input);
+        (input, snapshot)
+    }
+
+    #[test]
+    fn should_return_none_without_timeline() {
+        let (input, snapshot) = regression_a(false);
+        assert!(input.timeline.is_none());
+        assert!(build_snapshot_timeline(&input, &snapshot).is_none());
+    }
+
+    #[test]
+    fn should_take_roster_switches_and_map_from_snapshot() {
+        let (input, snapshot) = regression_a(true);
+        let tl = input.timeline.as_ref().expect("回归局 A 有时间线");
+        let ci = CardInput::from_snapshot(tl, &snapshot);
+        assert_eq!(&ci.tl, tl);
+        assert_eq!(ci.roster.len(), snapshot.players.len());
+        for (r, p) in ci.roster.iter().zip(&snapshot.players) {
+            assert_eq!(
+                (r.participant_id, r.team_id, r.team_position),
+                (p.participant_id, p.team_id, p.team_position)
+            );
+            assert_eq!(
+                (r.champion.as_str(), r.name.as_str()),
+                (p.champion.as_str(), p.name.as_str())
+            );
+        }
+        assert_eq!(ci.has_lanes, snapshot.mode_context.has_lanes);
+        assert_eq!(ci.has_item_build, snapshot.mode_context.has_item_build);
+        assert_eq!(ci.map_id, snapshot.map_id);
+    }
+
+    #[test]
+    fn should_build_cards_and_team_context_for_regression_a() {
+        let (input, snapshot) = regression_a(true);
+        let out = build_snapshot_timeline(&input, &snapshot).expect("回归局 A 有卡片");
+        let ci = CardInput::from_snapshot(input.timeline.as_ref().unwrap(), &snapshot);
+        assert_eq!(out.cards, build_timeline_cards(&ci));
+        assert_eq!(out.team_context, build_team_context(&ci));
+        let mut pids: Vec<i64> = snapshot.players.iter().map(|p| p.participant_id).collect();
+        pids.sort();
+        assert_eq!(out.team_context.keys().copied().collect::<Vec<_>>(), pids);
+        let unique: HashSet<&str> = out.cards.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(unique.len(), out.cards.len());
+        let v = serde_json::to_value(&out).unwrap();
+        assert!(
+            v["cards"].is_array() && v["teamContext"]["4"].is_object(),
+            "{}",
+            v["teamContext"]
+        );
+    }
+
+    #[test]
+    fn should_return_none_when_no_card_is_produced() {
+        // 大乱斗（无分路）+ 空时间线：无对线 / 视野卡，也无事件与物品 → TS 卡片数为 0，snapshot.timeline 为 undefined
+        let mut game = make_scoring_game();
+        merge_shallow(
+            &mut game,
+            json!({ "queueId": 450, "gameMode": "ARAM", "mapId": 12 }),
+        );
+        let game: LcuGame = serde_json::from_value(game).expect("构造对局可解析为 LcuGame");
+        let empty = SlimTimeline {
+            game_id: 1,
+            frame_interval_ms: 60000,
+            participants: vec![],
+            frames: vec![],
+            events: vec![],
+            items: BTreeMap::new(),
+            win_probability: None,
+        };
+        let input = from_lcu(&game, Some(&empty), &NameTable::default(), None);
+        let snapshot = build_snapshot(&input);
+        assert!(!snapshot.mode_context.has_lanes);
+        assert!(input.timeline.is_some());
+        assert!(build_snapshot_timeline(&input, &snapshot).is_none());
     }
 }
