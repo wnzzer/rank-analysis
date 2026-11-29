@@ -1,14 +1,16 @@
 //! 106 条线上玩家标注的队内一致率评测（P3；对拍 / 复测专用，子项目 3 再决定是否并入 Rust 管线）。
 //!
-//! 口径同 `scratchpad/ablation/zzAblation2.eval.ts` 的「现行」行：只取 420 / 440；「最关键」（key_pick）在本队没有队友总分严格更高
-//! 记命中，「最犯罪」（blame_pick）在本队没有队友严格更低记命中；一致率 = 两类命中之和 / 两类样本之和。
+//! 口径同 `scratchpad/ablation/zzAblation2.eval.ts` 的「现行」行：只取 420 / 440（队列集合取自 zzAblation2；zzAblation 的分路集合不同，故其数字不可直接对照）。
+//! 「最关键」（key_pick）在本队没有队友总分严格更高记命中，「最犯罪」（blame_pick）在本队没有队友严格更低记命中；一致率 = 两类命中之和 / 两类样本之和。
+//! 被跳过的局按 queueId 计数输出。
 //!
 //! 用法（在 src-tauri/ 下）：
-//!   cargo run --release --example label_agreement -- <ablation 目录> [--mode sgp-inputs|app] [--expect <agree-ts.json>] [--out <结果.json>]
+//!   cargo run --release --example label_agreement -- <ablation 目录> [--mode sgp-inputs|app] [--expect <agree-ts.json>] [--out <结果.json>] [--baseline <之前的 --out.json>]
 //!
 //! - `sgp-inputs`（默认）：打分输入走 `scoring_inputs_from_summary`（TS `toScoringInputs` 的镜像），与 TS 评测同口径
 //! - `app`：走 `from_sgp` + `analyze`（Rust 生产装配：分路解析、地图取 SUMMARY），只作对照
-//! - `--expect`：与 TS 导出逐局逐人比总分（|差| ≤ 1e-9）与命中标记
+//! - `--expect`：与 TS 导出逐局逐人比总分（|差| ≤ 1e-9，NaN/null 仅在两侧都是 NaN 时算一致）、标签与命中标记
+//! - `--baseline`：读之前的 `--out` 文件前后对比，合计命中数下降或局 / 标注集合不同则退出码 1
 //! - `--out`：写出逐局命中与总分，供修复前后对比
 //!
 //! ⚠️ 标注与对局数据含个人信息，目录与输出都只能在仓库外。
@@ -107,8 +109,8 @@ fn team_rank(rows: &[Row], pick: &Pick, low: bool) -> usize {
         .count()
 }
 
-/// 评一局；非 420 / 440 返回 `None`
-fn evaluate(dir: &Path, label: &Label, mode: Mode) -> Result<Option<GameResult>, String> {
+/// 评一局；非 420 / 440 返回 `Ok(Err(queueId))`
+fn evaluate(dir: &Path, label: &Label, mode: Mode) -> Result<Result<GameResult, i64>, String> {
     let id = format!("{}_{}", label.platform, label.game_id);
     let games = dir.join("games");
     let mut summary_raw = read_gz_json(&games.join(format!("{id}.SUMMARY.json.gz")))?;
@@ -117,7 +119,7 @@ fn evaluate(dir: &Path, label: &Label, mode: Mode) -> Result<Option<GameResult>,
     let summary: SgpSummary =
         serde_json::from_value(summary_json).map_err(|e| format!("{id} SUMMARY: {e}"))?;
     if ![420, 440].contains(&summary.queue_id) {
-        return Ok(None);
+        return Ok(Err(summary.queue_id));
     }
     let mut details_raw = read_gz_json(&games.join(format!("{id}.DETAILS.json.gz")))?;
     let details: RawDetailsJson = serde_json::from_value(details_raw["json"].take())
@@ -165,7 +167,7 @@ fn evaluate(dir: &Path, label: &Label, mode: Mode) -> Result<Option<GameResult>,
         .blame_pick
         .as_ref()
         .map(|p| team_rank(&rows, p, true) == 1);
-    Ok(Some(GameResult {
+    Ok(Ok(GameResult {
         id,
         key,
         blame,
@@ -180,6 +182,15 @@ fn pct(hit: usize, n: usize) -> String {
     }
     let permille = (hit * 1000 + n / 2) / n;
     format!("{}.{}%", permille / 10, permille % 10)
+}
+
+/// 总分是否一致：任一侧 NaN（TS 导出的 `null` 视同 NaN）仅当两侧都是 NaN 才算一致，否则按 1e-9 容差
+fn totals_match(ts: Option<f64>, rust: f64) -> bool {
+    let ts = ts.unwrap_or(f64::NAN);
+    if ts.is_nan() || rust.is_nan() {
+        return ts.is_nan() && rust.is_nan();
+    }
+    (ts - rust).abs() <= 1e-9
 }
 
 /// 与 TS 导出逐局逐人比；返回不一致描述（为空即一致）
@@ -217,13 +228,18 @@ fn compare_with_ts(results: &[GameResult], ts: &Value) -> Vec<String> {
             continue;
         }
         for (r, tr) in g.rows.iter().zip(rows) {
-            let ts_total = tr["total"].as_f64().unwrap_or(f64::NAN);
             if tr["participantId"].as_i64() != Some(r.participant_id)
-                || (ts_total - r.total).abs() > 1e-9
+                || !totals_match(tr["total"].as_f64(), r.total)
             {
                 bad.push(format!(
-                    "{} pid {}：TS 总分 {ts_total} / Rust {}",
-                    g.id, r.participant_id, r.total
+                    "{} pid {}：TS 总分 {} / Rust {}",
+                    g.id, r.participant_id, tr["total"], r.total
+                ));
+            }
+            if tr["label"].as_str() != Some(r.label.as_str()) {
+                bad.push(format!(
+                    "{} pid {}：TS 标签 {} / Rust {}",
+                    g.id, r.participant_id, tr["label"], r.label
                 ));
             }
         }
@@ -231,8 +247,125 @@ fn compare_with_ts(results: &[GameResult], ts: &Value) -> Vec<String> {
     bad
 }
 
+/// 一局两类标注的命中标记（`None` 表示该局没有这类标注）
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hits {
+    id: String,
+    key: Option<bool>,
+    blame: Option<bool>,
+}
+
+/// 命中数 / 样本数
+fn tally(hits: &[Hits]) -> ((usize, usize), (usize, usize)) {
+    let t = |f: fn(&Hits) -> Option<bool>| {
+        let v: Vec<bool> = hits.iter().filter_map(f).collect();
+        (v.iter().filter(|h| **h).count(), v.len())
+    };
+    (t(|h| h.key), t(|h| h.blame))
+}
+
+/// `--baseline` 的对比结果
+#[derive(Debug, Default)]
+struct BaselineReport {
+    /// 逐条改变（局 id + 类别 + 旧→新），不含任何个人信息
+    changes: Vec<String>,
+    /// 局集合 / 标注集合不一致的描述；非空即失败
+    structural: Vec<String>,
+    /// 合计命中数是否下降
+    dropped: bool,
+}
+
+impl BaselineReport {
+    fn failed(&self) -> bool {
+        self.dropped || !self.structural.is_empty()
+    }
+}
+
+/// 前后对比：局集合与标注集合必须相同，合计命中数不得下降
+fn baseline_compare(prev: &[Hits], cur: &[Hits]) -> BaselineReport {
+    let mut rep = BaselineReport::default();
+    let ids = |v: &[Hits]| v.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+    if ids(prev) != ids(cur) {
+        rep.structural.push(format!(
+            "局集合不同：之前 {} 局 / 现在 {} 局",
+            prev.len(),
+            cur.len()
+        ));
+        return rep;
+    }
+    for (p, c) in prev.iter().zip(cur) {
+        for (kind, a, b) in [("key", p.key, c.key), ("blame", p.blame, c.blame)] {
+            if a.is_some() != b.is_some() {
+                rep.structural
+                    .push(format!("{} {kind}：标注有无不同 {a:?} → {b:?}", p.id));
+            } else if a != b {
+                rep.changes.push(format!(
+                    "{} {kind}：{} → {}",
+                    p.id,
+                    if a == Some(true) { "命中" } else { "未中" },
+                    if b == Some(true) { "命中" } else { "未中" }
+                ));
+            }
+        }
+    }
+    let ((pk, _), (pb, _)) = tally(prev);
+    let ((ck, _), (cb, _)) = tally(cur);
+    rep.dropped = ck + cb < pk + pb;
+    rep
+}
+
+/// 从 `--out` 写出的 JSON 里读回逐局命中
+fn hits_from_json(v: &Value) -> Result<Vec<Hits>, String> {
+    v["games"]
+        .as_array()
+        .ok_or("缺少 games 数组")?
+        .iter()
+        .map(|g| {
+            Ok(Hits {
+                id: g["id"].as_str().ok_or("缺少 id")?.to_string(),
+                key: g["key"].as_bool(),
+                blame: g["blame"].as_bool(),
+            })
+        })
+        .collect()
+}
+
+/// 命令行参数
+#[derive(Debug, Default, PartialEq)]
+struct Args {
+    dir: Option<PathBuf>,
+    mode: Option<Mode>,
+    expect: Option<PathBuf>,
+    out: Option<PathBuf>,
+    baseline: Option<PathBuf>,
+}
+
+/// 解析参数；带值的开关缺值、未知形态、重复位置参数都返回 `Err`
+fn parse_args(args: Vec<String>) -> Result<Args, ()> {
+    let mut r = Args::default();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--mode" => {
+                r.mode = Some(match it.next().as_deref() {
+                    Some("sgp-inputs") => Mode::SgpInputs,
+                    Some("app") => Mode::App,
+                    _ => return Err(()),
+                })
+            }
+            "--expect" => r.expect = Some(PathBuf::from(it.next().ok_or(())?)),
+            "--out" => r.out = Some(PathBuf::from(it.next().ok_or(())?)),
+            "--baseline" => r.baseline = Some(PathBuf::from(it.next().ok_or(())?)),
+            s if s.starts_with("--") => return Err(()),
+            _ if r.dir.is_none() => r.dir = Some(PathBuf::from(a)),
+            _ => return Err(()),
+        }
+    }
+    Ok(r)
+}
+
 fn usage() -> i32 {
-    eprintln!("用法：label_agreement <ablation 目录> [--mode sgp-inputs|app] [--expect <agree-ts.json>] [--out <结果.json>]");
+    eprintln!("用法：label_agreement <ablation 目录> [--mode sgp-inputs|app] [--expect <agree-ts.json>] [--out <结果.json>] [--baseline <之前的 --out.json>]");
     2
 }
 
@@ -241,24 +374,12 @@ fn main() {
 }
 
 fn run(args: Vec<String>) -> i32 {
-    let mut dir: Option<PathBuf> = None;
-    let mut mode = Mode::SgpInputs;
-    let (mut expect, mut out): (Option<PathBuf>, Option<PathBuf>) = (None, None);
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--mode" => match it.next().as_deref() {
-                Some("sgp-inputs") => mode = Mode::SgpInputs,
-                Some("app") => mode = Mode::App,
-                _ => return usage(),
-            },
-            "--expect" => expect = it.next().map(PathBuf::from),
-            "--out" => out = it.next().map(PathBuf::from),
-            _ if dir.is_none() => dir = Some(PathBuf::from(a)),
-            _ => return usage(),
-        }
-    }
-    let Some(dir) = dir else {
+    let Ok(parsed) = parse_args(args) else {
+        return usage();
+    };
+    let mode = parsed.mode.unwrap_or(Mode::SgpInputs);
+    let (expect, out, baseline) = (parsed.expect, parsed.out, parsed.baseline);
+    let Some(dir) = parsed.dir else {
         return usage();
     };
     let labels: Vec<Label> = match std::fs::read_to_string(dir.join("labels.json"))
@@ -272,11 +393,12 @@ fn run(args: Vec<String>) -> i32 {
         }
     };
 
-    let (mut results, mut skipped, mut errors) = (Vec::new(), 0usize, 0usize);
+    let (mut results, mut errors) = (Vec::new(), 0usize);
+    let mut skipped_by_queue: std::collections::BTreeMap<i64, usize> = Default::default();
     for label in &labels {
         match evaluate(&dir, label, mode) {
-            Ok(Some(r)) => results.push(r),
-            Ok(None) => skipped += 1,
+            Ok(Ok(r)) => results.push(r),
+            Ok(Err(q)) => *skipped_by_queue.entry(q).or_default() += 1,
             Err(e) => {
                 errors += 1;
                 eprintln!("[错误] {e}");
@@ -287,11 +409,12 @@ fn run(args: Vec<String>) -> i32 {
         let vals: Vec<bool> = results.iter().filter_map(f).collect();
         (vals.iter().filter(|h| **h).count(), vals.len())
     };
+    let skipped: usize = skipped_by_queue.values().sum();
     let (key_hit, key_n) = count(|g| g.key);
     let (blame_hit, blame_n) = count(|g| g.blame);
     let (hit, n) = (key_hit + blame_hit, key_n + blame_n);
     println!(
-        "[{}] 关键 {key_hit}/{key_n}（{}）  犯罪 {blame_hit}/{blame_n}（{}）  合计 {hit}/{n} = {}  跳过非 420/440 {skipped}  失败 {errors}",
+        "[{}] 关键 {key_hit}/{key_n}（{}）  犯罪 {blame_hit}/{blame_n}（{}）  合计 {hit}/{n} = {}  跳过非 420/440 {skipped}（按 queueId {skipped_by_queue:?}）  失败 {errors}",
         if mode == Mode::App { "app" } else { "sgp-inputs" },
         pct(key_hit, key_n),
         pct(blame_hit, blame_n),
@@ -315,7 +438,7 @@ fn run(args: Vec<String>) -> i32 {
         let body = json!({
             "mode": if mode == Mode::App { "app" } else { "sgp-inputs" },
             "keyHit": key_hit, "keyN": key_n, "blameHit": blame_hit, "blameN": blame_n,
-            "skippedQueue": skipped, "games": games,
+            "skippedQueue": skipped, "skippedByQueue": skipped_by_queue, "games": games,
         });
         if let Err(e) = std::fs::write(&path, body.to_string()) {
             eprintln!("写 {} 失败: {e}", path.display());
@@ -346,6 +469,50 @@ fn run(args: Vec<String>) -> i32 {
             return 1;
         }
         println!("与 TS 导出逐局逐人一致（{} 局）", results.len());
+    }
+    if let Some(path) = baseline {
+        let prev = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
+            .and_then(|v| hits_from_json(&v));
+        let prev = match prev {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("读 {} 失败: {e}", path.display());
+                return 1;
+            }
+        };
+        let cur: Vec<Hits> = results
+            .iter()
+            .map(|g| Hits {
+                id: g.id.clone(),
+                key: g.key,
+                blame: g.blame,
+            })
+            .collect();
+        let ((pk, pkn), (pb, pbn)) = tally(&prev);
+        println!(
+            "[baseline] 之前：关键 {pk}/{pkn}  犯罪 {pb}/{pbn}  合计 {}/{}",
+            pk + pb,
+            pkn + pbn
+        );
+        println!(
+            "[baseline] 现在：关键 {key_hit}/{key_n}  犯罪 {blame_hit}/{blame_n}  合计 {hit}/{n}"
+        );
+        let rep = baseline_compare(&prev, &cur);
+        for c in &rep.changes {
+            println!("  变化 {c}");
+        }
+        for s in &rep.structural {
+            eprintln!("  [结构不同] {s}");
+        }
+        if rep.dropped {
+            eprintln!("[baseline] 合计命中数下降");
+        }
+        if rep.failed() {
+            return 1;
+        }
+        println!("[baseline] 通过（未下降，局与标注集合相同）");
     }
     0
 }
@@ -388,5 +555,102 @@ mod tests {
             v,
             json!({ "b": 1, "participants": [{ "y": 2, "z": { "k": null } }] })
         );
+    }
+
+    #[test]
+    fn should_not_treat_nan_as_match_unless_both_nan() {
+        assert!(totals_match(Some(1.0), 1.0 + 1e-10));
+        assert!(!totals_match(Some(1.0), 1.1));
+        assert!(!totals_match(Some(1.0), f64::NAN));
+        assert!(!totals_match(None, 1.0));
+        assert!(!totals_match(Some(f64::NAN), 1.0));
+        assert!(totals_match(None, f64::NAN));
+    }
+
+    #[test]
+    fn should_report_null_total_and_label_mismatch_in_compare_with_ts() {
+        let mut r = row(1, 100, f64::NAN);
+        r.label = "A".into();
+        let g = GameResult {
+            id: "g".into(),
+            key: None,
+            blame: None,
+            rows: vec![r],
+        };
+        let ok = json!({ "games": [{ "id": "g", "key": null, "blame": null,
+            "totals": [{ "participantId": 1, "total": null, "label": "A" }] }] });
+        assert!(compare_with_ts(std::slice::from_ref(&g), &ok).is_empty());
+        let null_vs_num = json!({ "games": [{ "id": "g", "key": null, "blame": null,
+            "totals": [{ "participantId": 1, "total": 3.0, "label": "A" }] }] });
+        assert_eq!(
+            compare_with_ts(std::slice::from_ref(&g), &null_vs_num).len(),
+            1
+        );
+        let bad_label = json!({ "games": [{ "id": "g", "key": null, "blame": null,
+            "totals": [{ "participantId": 1, "total": null, "label": "B" }] }] });
+        assert_eq!(compare_with_ts(&[g], &bad_label).len(), 1);
+    }
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn should_reject_flags_without_value_and_unknown_flags() {
+        assert!(parse_args(args(&["d", "--expect"])).is_err());
+        assert!(parse_args(args(&["d", "--out"])).is_err());
+        assert!(parse_args(args(&["d", "--baseline"])).is_err());
+        assert!(parse_args(args(&["d", "--mode"])).is_err());
+        assert!(parse_args(args(&["d", "--mode", "x"])).is_err());
+        assert!(parse_args(args(&["d", "--bogus"])).is_err());
+        assert!(parse_args(args(&["d", "e"])).is_err());
+        let ok = parse_args(args(&[
+            "d",
+            "--out",
+            "o",
+            "--baseline",
+            "b",
+            "--mode",
+            "app",
+        ]))
+        .unwrap();
+        assert_eq!(ok.dir, Some(PathBuf::from("d")));
+        assert_eq!(ok.out, Some(PathBuf::from("o")));
+        assert_eq!(ok.baseline, Some(PathBuf::from("b")));
+        assert_eq!(ok.mode, Some(Mode::App));
+    }
+
+    fn h(id: &str, key: Option<bool>, blame: Option<bool>) -> Hits {
+        Hits {
+            id: id.into(),
+            key,
+            blame,
+        }
+    }
+
+    #[test]
+    fn should_pass_baseline_when_equal_and_fail_when_total_drops() {
+        let prev = vec![h("a", Some(true), Some(false)), h("b", Some(true), None)];
+        let rep = baseline_compare(&prev, &prev);
+        assert!(!rep.failed() && rep.changes.is_empty());
+        // 掉一个命中
+        let drop = vec![h("a", Some(false), Some(false)), h("b", Some(true), None)];
+        let rep = baseline_compare(&prev, &drop);
+        assert!(rep.dropped && rep.failed());
+        assert_eq!(rep.changes, vec!["a key：命中 → 未中".to_string()]);
+        // 一升一降，总数不降：只列变化，不失败
+        let swap = vec![h("a", Some(false), Some(true)), h("b", Some(true), None)];
+        let rep = baseline_compare(&prev, &swap);
+        assert!(!rep.failed());
+        assert_eq!(rep.changes.len(), 2);
+    }
+
+    #[test]
+    fn should_fail_baseline_when_games_or_picks_differ() {
+        let prev = vec![h("a", Some(true), None)];
+        assert!(baseline_compare(&prev, &[h("z", Some(true), None)]).failed());
+        assert!(baseline_compare(&prev, &[]).failed());
+        assert!(baseline_compare(&prev, &[h("a", Some(true), Some(true))]).failed());
+        assert!(baseline_compare(&prev, &[h("a", None, None)]).failed());
     }
 }
