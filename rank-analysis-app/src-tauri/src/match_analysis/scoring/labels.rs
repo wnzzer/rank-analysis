@@ -1262,4 +1262,30 @@ mod tests {
         assert_eq!(label(i), "犯罪");
         assert_eq!(label_p3(i, None), "犯罪");
     }
+    /// 缚地灵两个阈值的边界：团战 ≤ P10（-1.2 含）且发育 ≥ P60（0.3 含）；胜方 / 败方都按条件判定
+    #[test]
+    fn should_pin_both_tethered_thresholds_under_p3_l1() {
+        let th = label_threshold_cell();
+        let sub = |tf: f64, g: f64| SubScores {
+            teamfight: Some(tf),
+            growth: Some(g),
+            ..SubScores::default()
+        };
+        for win in [true, false] {
+            let at = |tf: f64, g: f64| {
+                label_p3(
+                    LabelInput {
+                        win,
+                        total: 0.1,
+                        sub: sub(tf, g),
+                        ..base(&th)
+                    },
+                    None,
+                )
+            };
+            assert_eq!(at(-1.2, 0.3), "缚地灵", "win={win} 两条恰在边界");
+            assert_ne!(at(-1.19, 0.3), "缚地灵", "win={win} 团战刚超 P10");
+            assert_ne!(at(-1.2, 0.29), "缚地灵", "win={win} 发育刚低于 P60");
+        }
+    }
 }

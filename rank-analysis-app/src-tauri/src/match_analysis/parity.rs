@@ -598,7 +598,9 @@ pub struct StageValues<'a> {
 
 /// 一条分阶段登记的修复（字段含义同 [`ExpectedDiff`]；`paths` 经 [`stage_path`] 归一后逐字相等，不支持 `**`）
 ///
-/// `tag`: 给每处命中的差异分类（P3-L1 为「胜负 旧→新」），只用于报告各转换的命中人数，不参与放行
+/// - `tag`: 给每处命中的差异分类（P3-L1 为「胜负 旧→新」），只用于报告各转换的命中人数，不参与放行
+/// - `verify`: 对本阶段（R_k）全部根的逐人校验，不依赖前一阶段有没有差异；返回的差异一律是登记表外（P3-L1：每个人的标签都必须等于重算的新标签，
+///   抓「该变没变」——前后阶段标签相同就不会出现在差异里）
 #[derive(Debug, Clone)]
 pub struct StagedFix {
     pub id: &'static str,
@@ -606,6 +608,7 @@ pub struct StagedFix {
     pub queues: &'static [i64],
     pub when: fn(&StageValues<'_>) -> bool,
     pub tag: fn(&StageValues<'_>) -> Option<String>,
+    pub verify: fn(&[(&str, &Value)]) -> Vec<Diff>,
     pub ts: &'static str,
     pub rust: &'static str,
     pub reason: &'static str,
@@ -733,6 +736,29 @@ fn p3_l1_recomputed(v: &StageValues<'_>) -> Option<(&'static str, &'static str, 
         .then(|| (r.old.as_str(), r.new.as_str(), r.win))
 }
 
+/// P3-L1 逐人校验：R_k 里每个人的标签都必须等于按 R_k 自己的分数重算的新标签；不符（含无法重算）记为登记表外差异，
+/// 路径 `scores[i].label<未按新规则重算>`，`expected` 为重算值（无法重算为 null）
+fn p3_l1_verify(roots: &[(&str, &Value)]) -> Vec<Diff> {
+    let Some(scores) = root(roots, "scores").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, s) in scores.iter().enumerate() {
+        let recomputed = s["participantId"]
+            .as_i64()
+            .and_then(|pid| recompute_labels(roots, pid));
+        if recomputed.map(|r| r.new.as_str()) != s["label"].as_str() {
+            push_diff(
+                &mut out,
+                format!("scores[{i}].label<未按新规则重算>"),
+                recomputed.map_or(Value::Null, |r| Value::from(r.new.as_str())),
+                s["label"].clone(),
+            );
+        }
+    }
+    out
+}
+
 /// P3-L1 分类：`胜 尽力→碾压` / `败 被连累→甩锅`
 fn p3_l1_tag(v: &StageValues<'_>) -> Option<String> {
     let (old, new, win) = p3_l1_recomputed(v)?;
@@ -746,12 +772,13 @@ pub const STAGED_FIXES: &[StagedFix] = &[StagedFix {
     queues: &[],
     when: p3_l1_new_label,
     tag: p3_l1_tag,
+    verify: p3_l1_verify,
     ts: "labels.ts decideLabel：Carry → 尽力（胜方 ≥P80）→ 被连累（败方 ≥P70 或本队唯一最高 ≥P40）→ 被爆 → 犯罪 → 缚地灵 → 正常",
-    rust: "decide_label_p3：胜方 Carry → 碾压（对线 ≥ 同位置 P90 且 14 分钟对位经济差 ≥ +1500）→ 缚地灵（按条件）→ 正常；\
+    rust: "（谓词直接复用 decide_label_p3 重算，所以它核对的是输入、管线接线与转换清单；规则本身是否正确由 labels::tests 的 P3-L1 单测钉住，含碾压 lane P90 / gd14 ≥1500、尽力 ≥P50、缚地灵 ≤P10 且 ≥P60 的两侧边界。）decide_label_p3：胜方 Carry → 碾压（对线 ≥ 同位置 P90 且 14 分钟对位经济差 ≥ +1500）→ 缚地灵（按条件）→ 正常；\
            败方 甩锅（原被连累）→ 缚地灵（按条件，原为犯罪时保持犯罪）→ 尽力（总分 ≥ 同位置 P50）→ 原判定（被爆 / 犯罪 / 正常）",
     reason: "用户 2026-11-29 决定的新标签体系（规格「P3 附加：新标签体系」）：败方打得不错的玩家缺少正面标签，胜方尽力与 Carry 区分度低。\
              只改标签不改总分，106 条标注一致率（按总分）不受影响；大盘频率由 examples/label_freq 对规格表复现",
-    test: "labels::tests::should_*_under_p3_l1, score::tests::should_apply_p3_l1_only_when_fix_enabled, \
+    test: "labels::tests::should_*_under_p3_l1（规则本身）, labels::tests::should_pin_both_tethered_thresholds_under_p3_l1, parity::tests::should_flag_player_whose_label_failed_to_change_in_stage, score::tests::should_apply_p3_l1_only_when_fix_enabled, \
            parity::tests::should_attribute_label_changes_to_p3_l1_stage, \
            parity::tests::should_recompute_p3_l1_labels_and_reject_tampering, \
            parity::tests::should_allow_only_listed_p3_l1_transitions",
@@ -841,6 +868,7 @@ fn stage_report(
             }
         }
     }
+    diffs.extend((fix.verify)(&a_roots));
     StageReport {
         id: fix.id,
         diffs,
@@ -2869,7 +2897,10 @@ mod tests {
                     bad.scores[i]["label"] = Value::from(wrong);
                     assert_eq!(
                         unreg(&r0, &bad),
-                        vec![format!("scores[{i}].label")],
+                        vec![
+                            format!("scores[{i}].label"),
+                            format!("scores[{i}].label<未按新规则重算>")
+                        ],
                         "{i}: 新标签篡改为 {wrong}（{old}→{new}）"
                     );
                 }
@@ -2943,6 +2974,37 @@ mod tests {
         assert!(!p3_l1_transition_allowed("正常", "甩锅", false));
     }
 
+    /// I1：该变没变的人也要被抓到——把一名 R_L1 里已改标签的人退回 R₀ 的旧标签（不产生任何差异），
+    /// 逐人重算校验必须把他报成登记表外
+    #[test]
+    fn should_flag_player_whose_label_failed_to_change_in_stage() {
+        let r0 = regression_a_roots(0);
+        let r1 = regression_a_roots(1);
+        let changed: Vec<usize> = (0..r1.scores.as_array().unwrap().len())
+            .filter(|&i| r0.scores[i]["label"] != r1.scores[i]["label"])
+            .collect();
+        assert!(!changed.is_empty(), "回归局 A 应有改标签的人");
+        for i in changed {
+            let mut stale = r1.clone();
+            stale.scores[i]["label"] = r0.scores[i]["label"].clone();
+            let report = stage_report(&STAGED_FIXES[0], 420, &r0, &stale);
+            assert!(
+                report
+                    .diffs
+                    .iter()
+                    .all(|d| d.registered.is_some() || d.path.contains("未按新规则重算")),
+                "没有别的登记表外差异"
+            );
+            let bad: Vec<&str> = report
+                .diffs
+                .iter()
+                .filter(|d| d.registered.is_none())
+                .map(|d| d.path.as_str())
+                .collect();
+            assert_eq!(bad, vec![format!("scores[{i}].label<未按新规则重算>")]);
+        }
+    }
+
     /// 阶段里出现登记路径以外的变化（这里伪造一处总分变化）必须报为登记表外
     #[test]
     fn should_flag_stage_change_outside_registered_paths() {
@@ -2957,7 +3019,11 @@ mod tests {
             .filter(|d| d.registered.is_none())
             .map(|d| d.path.as_str())
             .collect();
-        assert_eq!(stray, vec!["scores[0].total"]);
+        // 总分被改后，该人按新分数重算的标签与 R_k 里的标签也对不上（逐人校验），同样登记表外
+        assert_eq!(
+            stray,
+            vec!["scores[0].total", "scores[0].label<未按新规则重算>"]
+        );
     }
 
     /// 入库黄金只覆盖 3 种转换；这里把一名非 Carry 的胜方改成「对线极高 + 14 分钟 +2000」，

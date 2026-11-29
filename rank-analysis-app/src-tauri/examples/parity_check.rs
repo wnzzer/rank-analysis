@@ -86,7 +86,13 @@ fn record(by_path: &mut BTreeMap<String, PathStat>, game: &str, d: &Diff) {
 
 /// 阶段差异：键加「<编号> 阶段」前缀，与 TS 对 R₀ 的差异分开汇总
 fn record_stage(by_path: &mut BTreeMap<String, PathStat>, game: &str, stage: &str, d: &Diff) {
-    let key = format!("<{stage} 阶段> {}", normalize_path(&d.path));
+    // 登记外的差异单独成行，不与同路径的登记内差异混在一起（否则行的「登记」状态取决于谁先出现）
+    let unreg = if d.registered.is_none() {
+        " 〔登记外〕"
+    } else {
+        ""
+    };
+    let key = format!("<{stage} 阶段> {}{unreg}", normalize_path(&d.path));
     let entry = by_path.entry(key).or_insert_with(|| PathStat {
         count: 0,
         registered: d.registered,
@@ -136,7 +142,8 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
     }
 
     let mut by_path: BTreeMap<String, PathStat> = BTreeMap::new();
-    let (mut clean, mut errors) = (0usize, entry_errors);
+    // clean：R₀ 与 TS 零差异且各阶段零差异；r0_clean：只看 R₀ 与 TS
+    let (mut clean, mut r0_clean, mut errors) = (0usize, 0usize, entry_errors);
     let (mut p2_games, mut p2_cards) = (0usize, 0usize);
     let (mut p3_games, mut p3_players) = (0usize, 0usize);
     let mut old_version = 0usize;
@@ -155,7 +162,10 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
         match report {
             Ok(r) => {
                 if r.diffs.is_empty() {
-                    clean += 1;
+                    r0_clean += 1;
+                    if r.stages.iter().all(|s| s.diffs.is_empty()) {
+                        clean += 1;
+                    }
                 }
                 if let Some(n) = r.timeline_cards {
                     p2_games += 1;
@@ -199,7 +209,7 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
         .map(|s| s.count)
         .sum();
     println!(
-        "对拍 {} 局：完全一致 {clean}，解析失败 {errors}；登记内差异 {registered}，登记外差异 {unregistered}",
+        "对拍 {} 局：完全一致（R₀ 与各阶段都零差异）{clean}，仅 R₀ 与 TS 零差异 {r0_clean}（含阶段有差异的），解析失败 {errors}；登记内差异 {registered}，登记外差异 {unregistered}",
         files.len()
     );
     println!("时间线卡片对拍 {p2_games} 局，共 {p2_cards} 张");

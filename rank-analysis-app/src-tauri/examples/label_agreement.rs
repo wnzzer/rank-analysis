@@ -366,6 +366,20 @@ fn parse_fixes(s: &str) -> Option<Fixes> {
     Some(f)
 }
 
+/// 本次实际使用的开关：默认 `Fixes::ALL`（生产）；`--expect` 是 TS 对拍模式，只能用 `none`——
+/// 未给 `--fixes` 时取 `none`，显式给了非 `none` 的值则报错（退出码 2），免得拿修复后的标签去和 TS 比
+fn resolve_fixes(expect: bool, fixes: Option<Fixes>) -> Result<Fixes, String> {
+    match (expect, fixes) {
+        (false, f) => Ok(f.unwrap_or(Fixes::ALL)),
+        (true, None) => Ok(Fixes::NONE),
+        (true, Some(f)) if f == Fixes::NONE => Ok(f),
+        (true, Some(f)) => Err(format!(
+            "--expect 是 TS 对拍模式，只能搭配 --fixes none（或不给 --fixes）；收到 --fixes {}",
+            fixes_name(f)
+        )),
+    }
+}
+
 /// 开关的稳定名字（写进 `--out` 的 `fixes`，供 `--baseline` 判断两次开关是否相同）：打开的编号用逗号连接，全关为 `none`
 fn fixes_name(f: Fixes) -> String {
     let mut ids = Vec::new();
@@ -412,6 +426,9 @@ fn baseline_precheck(
             return Some(format!(
                 "基线与本次的 fixes 相同（{f}），这是自比自，拒绝通过"
             ))
+        }
+        Some(f) if parse_fixes(f).is_none() => {
+            return Some(format!("基线的 fixes 值无法识别（{f}）"));
         }
         Some(_) => {}
     }
@@ -498,7 +515,13 @@ fn run(args: Vec<String>) -> i32 {
         return usage();
     };
     let mode = parsed.mode.unwrap_or(Mode::SgpInputs);
-    let fixes = parsed.fixes.unwrap_or(Fixes::ALL);
+    let fixes = match resolve_fixes(parsed.expect.is_some(), parsed.fixes) {
+        Ok(f) => f,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
     let (expect, out, baseline) = (parsed.expect, parsed.out, parsed.baseline);
     let Some(dir) = parsed.dir else {
         return usage();
@@ -835,9 +858,10 @@ mod tests {
     fn should_parse_fix_lists() {
         assert_eq!(parse_fixes("none"), Some(Fixes::NONE));
         assert_eq!(parse_fixes("all"), Some(Fixes::ALL));
-        assert_eq!(parse_fixes("l1"), Some(Fixes { p3_l1: true }));
-        assert_eq!(parse_fixes("p3-l1"), Some(Fixes { p3_l1: true }));
-        assert_eq!(parse_fixes("l1,p3-l1"), Some(Fixes { p3_l1: true }));
+        // 逐字段核对（不拿 ALL 比，T5 加字段后仍成立）
+        for text in ["l1", "p3-l1", "l1,p3-l1"] {
+            assert!(parse_fixes(text).unwrap().p3_l1, "{text}");
+        }
         assert_eq!(parse_fixes("p9-x"), None);
         assert_eq!(parse_fixes(""), None);
         assert_eq!(parse_fixes("none,l1"), None, "none / all 不与编号混用");
@@ -853,13 +877,34 @@ mod tests {
             Some(Fixes::NONE)
         );
         assert_eq!(
-            parse_args(args(&["d", "--fixes", "l1"])).unwrap().fixes,
-            Some(Fixes::ALL)
+            parse_args(args(&["d", "--fixes", "l1"]))
+                .unwrap()
+                .fixes
+                .map(|f| f.p3_l1),
+            Some(true)
         );
         assert_eq!(parse_args(args(&["d"])).unwrap().fixes, None);
         assert!(parse_args(args(&["d", "--fixes"])).is_err());
         assert!(parse_args(args(&["d", "--fixes", "bogus"])).is_err());
         assert!(parse_args(args(&["d", "--fixes", "f2"])).is_err());
+    }
+
+    /// I3：`--expect` 是 TS 对拍模式
+    #[test]
+    fn should_force_none_fixes_in_expect_mode() {
+        assert_eq!(resolve_fixes(true, None), Ok(Fixes::NONE));
+        assert_eq!(resolve_fixes(true, Some(Fixes::NONE)), Ok(Fixes::NONE));
+        assert!(resolve_fixes(true, Some(Fixes::ALL)).is_err());
+        assert!(resolve_fixes(true, parse_fixes("l1")).is_err());
+        assert_eq!(resolve_fixes(false, None), Ok(Fixes::ALL));
+        assert_eq!(resolve_fixes(false, Some(Fixes::NONE)), Ok(Fixes::NONE));
+    }
+
+    /// I3：`--expect --fixes l1` 经 `run` 退出码 2（在读任何数据前就拒绝）
+    #[test]
+    fn should_exit_2_for_expect_with_non_none_fixes() {
+        let code = run(args(&["d", "--expect", "e", "--fixes", "l1"]));
+        assert_eq!(code, 2);
     }
 
     #[test]
@@ -883,5 +928,9 @@ mod tests {
         assert!(pre(Some("none"), "none").is_some());
         assert!(pre(Some("p3-l1"), "p3-l1").is_some());
         assert!(pre(None, "p3-l1").is_some());
+        // M5：基线 fixes 值必须是已知名字
+        assert!(pre(Some("bogus"), "p3-l1").is_some());
+        assert!(pre(Some("p3-l1,f9"), "none").is_some());
+        assert!(pre(Some(""), "none").is_some());
     }
 }
