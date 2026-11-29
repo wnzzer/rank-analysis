@@ -1,10 +1,10 @@
 //! # 对拍：预期差异登记表与黄金比对（只给 `examples/parity_check.rs` 与测试用，子项目 2 随 TS 一起删）
 //!
-//! 黄金文件由 `scripts/parity/golden.eval.ts` 用现有 TS 生成：
-//! `{ version, kind: "lcu", name, input: { game, slim, championNames, spellNames, spellFallback },
-//! expected: { snapshot, remappedTimeline, timelineCards, teamContext, cardSelection } }`。
-//! v1 只有 `snapshot` / `remappedTimeline`；v2（P2）追加后三个键，由生成器在 P1-F1 / P1-F4 修复垫片下产出，
-//! 所以 P1 修复在卡片层不需要登记项；卡片层自己的修复登记为 `P2-Fn`。两种版本都接受，v1 只比 P1 部分。
+//! 黄金文件由 `scripts/parity/golden.eval.ts`（`kind: "lcu"`）与 `sgpGolden.eval.ts`（`kind: "sgp"`）用现有 TS 生成。
+//! LCU 黄金：`{ version, kind, name, input: { game, slim, championNames, spellNames, spellFallback }, expected: { snapshot, remappedTimeline, timelineCards, teamContext, cardSelection, deaths, metrics, scores } }`；
+//! v1 只有 `snapshot` / `remappedTimeline`，v2（P2）追加卡片三段，v3（P3）追加 `deaths` / `metrics` / `scores`；
+//! 追加段由生成器在 P1-F1 / P1-F4 修复垫片下产出，所以 P1 修复在卡片层与评分层不需要登记项。三种版本都接受，各自只比到该版本有的段。
+//! SGP 评分黄金（只有 v3）：`{ input: { summary, slim }, expected: { deaths, metrics, scores } }`，口径是基线管线的 `toScoringInputs`。
 //! 唯一的比对前预处理是 P2-F1（摘掉 TS 给 remap 失配玩家出的全 0 视野卡，见 [`strip_p2_f1_cards`]）。
 //!
 //! 比对规则：数值 |差| ≤ [`NUM_TOLERANCE`]；字符串 / 布尔完全一致；数组等长且逐项按序比较；
@@ -15,7 +15,11 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{json, Value};
 
-use super::input::{from_lcu, LcuGame, NameTable};
+use super::input::{from_lcu, LcuGame, NameTable, SgpSummary};
+use super::scoring::baseline::DEFAULT_SCORING_DATA;
+use super::scoring::score::{
+    score_players, score_snapshot, scoring_inputs_from_summary, ScoringContext, LANED_QUEUES,
+};
 use super::snapshot::build_snapshot;
 use super::timeline::geometry::fmt_time;
 use super::timeline::{
@@ -23,12 +27,14 @@ use super::timeline::{
 };
 use crate::lcu::api::timeline::SlimTimeline;
 
-/// 黄金格式版本（与 `scripts/parity/golden.eval.ts` 的 `GOLDEN_VERSION` 同步）
-pub const GOLDEN_VERSION: u64 = 2;
+/// 黄金格式版本（与 `scripts/parity/golden.eval.ts` / `sgpGolden.eval.ts` 的 `GOLDEN_VERSION` 同步）
+pub const GOLDEN_VERSION: u64 = 3;
 /// 仍接受的最低版本：v1 黄金只比 P1 部分
 pub const MIN_GOLDEN_VERSION: u64 = 1;
 /// v2 黄金 `expected` 里 P2 追加的三个键（缺一即报错）
 pub const P2_KEYS: [&str; 3] = ["timelineCards", "teamContext", "cardSelection"];
+/// v3 黄金 `expected` 里 P3 追加的三个键（缺一即报错；SGP 黄金只有这三个）
+pub const P3_KEYS: [&str; 3] = ["deaths", "metrics", "scores"];
 /// 数值对拍容差（绝对差）
 pub const NUM_TOLERANCE: f64 = 1e-9;
 
@@ -594,11 +600,13 @@ pub struct Diff {
 /// 一局的比对结果
 ///
 /// - `timeline_cards`: v2 黄金里比对过的 TS 卡片张数；v1 黄金或 TS 无卡片（`null`）时为 `None`
+/// - `scores`: v3 黄金里比对过的 TS 评分人数；v1 / v2 黄金为 `None`
 #[derive(Debug, Clone, PartialEq)]
 pub struct GoldenReport {
     pub name: String,
     pub diffs: Vec<Diff>,
     pub timeline_cards: Option<usize>,
+    pub scores: Option<usize>,
 }
 
 impl GoldenReport {
@@ -782,16 +790,10 @@ fn parse_name_map(label: &str, v: &Value) -> Result<HashMap<i64, String>, String
         .collect()
 }
 
-/// 对一份黄金跑 Rust 并比对：`from_lcu` → `build_snapshot` 对 `expected.snapshot`，
-/// `MatchInput.timeline`（Rust remap 结果）对 `expected.remappedTimeline`；
-/// v2 起再用 `build_snapshot_timeline` 对 `expected.timelineCards` / `teamContext` / `cardSelection`
-/// （Rust 返回 `None` 时三者都按 `null` 比）。
-/// 名称表完全取自黄金（`championNames` / `spellNames` / `spellFallback`），不用 Rust 内置表；
-/// `me_puuid` 取输入里的战绩查询对象（[`LcuGame::queried_puuid`]，即 app 调用方将传入的值），
-/// 不看 TS 结果，所以 isMe 的任何分歧都会以登记表外差异暴露。
+/// 对一份黄金跑 Rust 并比对，按 `kind` 分派到 [`check_lcu_golden`] / [`check_sgp_golden`]。
 ///
 /// # 错误
-/// 版本不在 [`MIN_GOLDEN_VERSION`]..=[`GOLDEN_VERSION`]、kind 不是 `lcu`、v2 缺 [`P2_KEYS`] 之一、输入解析失败
+/// 版本不在 [`MIN_GOLDEN_VERSION`]..=[`GOLDEN_VERSION`]、kind 未知、缺该版本应有的键、输入解析失败
 pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
     let name = golden["name"].as_str().unwrap_or("?").to_string();
     let version = golden["version"].as_u64().unwrap_or(0);
@@ -800,14 +802,38 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
             "{name}: 黄金版本 {version} 不在 {MIN_GOLDEN_VERSION}..={GOLDEN_VERSION} 内，请重新生成"
         ));
     }
-    if golden["kind"] != "lcu" {
-        return Err(format!("{name}: 不支持的 kind {}", golden["kind"]));
+    match golden["kind"].as_str() {
+        Some("lcu") => check_lcu_golden(golden, name, version),
+        Some("sgp") => check_sgp_golden(golden, name, version),
+        _ => Err(format!("{name}: 不支持的 kind {}", golden["kind"])),
     }
+}
+
+/// `expected` 缺 `keys` 中任一键即报错
+fn require_keys(expected: &Value, keys: &[&str], name: &str, version: u64) -> Result<(), String> {
+    match keys.iter().find(|k| expected.get(**k).is_none()) {
+        Some(key) => Err(format!("{name}: v{version} 黄金缺 expected.{key}")),
+        None => Ok(()),
+    }
+}
+
+/// 序列化 Rust 产物；失败信息带黄金名与产物名
+fn to_json<T: serde::Serialize>(name: &str, what: &str, v: &T) -> Result<Value, String> {
+    serde_json::to_value(v).map_err(|e| format!("{name}: {what}序列化失败: {e}"))
+}
+
+/// LCU 黄金：`from_lcu` → `build_snapshot` 对 `expected.snapshot`，`MatchInput.timeline`（Rust remap 结果）对
+/// `expected.remappedTimeline`；v2 起用 `build_snapshot_timeline` 对卡片三段（Rust 返回 `None` 时三者按 `null` 比）；
+/// v3 起再对 `deaths` / `metrics`（同上按 `null` 比）与 `scores`（[`score_snapshot`]，入库基准）。
+/// 名称表完全取自黄金（`championNames` / `spellNames` / `spellFallback`）；`me_puuid` 取输入里的战绩查询对象
+/// （[`LcuGame::queried_puuid`]），不看 TS 结果，所以 isMe 的任何分歧都会以登记表外差异暴露。
+fn check_lcu_golden(golden: &Value, name: String, version: u64) -> Result<GoldenReport, String> {
     let expected = &golden["expected"];
     if version >= 2 {
-        if let Some(key) = P2_KEYS.iter().find(|k| expected.get(**k).is_none()) {
-            return Err(format!("{name}: v{version} 黄金缺 expected.{key}"));
-        }
+        require_keys(expected, &P2_KEYS, &name, version)?;
+    }
+    if version >= 3 {
+        require_keys(expected, &P3_KEYS, &name, version)?;
     }
     let input = &golden["input"];
     let game: LcuGame = serde_json::from_value(input["game"].clone())
@@ -826,10 +852,8 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
 
     let match_input = from_lcu(&game, slim.as_ref(), &names, game.queried_puuid());
     let snap = build_snapshot(&match_input);
-    let snapshot =
-        serde_json::to_value(&snap).map_err(|e| format!("{name}: 快照序列化失败: {e}"))?;
-    let remapped = serde_json::to_value(&match_input.timeline)
-        .map_err(|e| format!("{name}: 时间线序列化失败: {e}"))?;
+    let snapshot = to_json(&name, "快照", &snap)?;
+    let remapped = to_json(&name, "时间线", &match_input.timeline)?;
 
     // TS 侧的 P1 根，供谓词要求两侧一致
     let expected_p1_roots = [
@@ -845,18 +869,19 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
         &mut diffs,
     );
 
-    // P2（v2 起）：卡片、队伍上下文、选卡；Rust 无卡片时三者都是 null，对应 TS 的 null
+    // 时间线段（卡片 / 队伍上下文 / 阵亡归责 / 指标）只算一次，P2 与 P3 共用
+    let snap_tl = build_snapshot_timeline(&match_input, &snap);
+
+    // P2（v2 起）：卡片、队伍上下文、选卡；Rust 无时间线段时三者都是 null，对应 TS 的 null
     let (mut cards, mut team_context, mut selection) = (Value::Null, Value::Null, Value::Null);
     // TS 卡片（经 P2-F1 预处理后）：谓词按下标对照同一张卡
     let mut expected_cards = Value::Null;
     let mut timeline_cards = None;
     if version >= 2 {
-        if let Some(t) = build_snapshot_timeline(&match_input, &snap) {
+        if let Some(t) = &snap_tl {
             let pids: Vec<i64> = snap.players.iter().map(|p| p.participant_id).collect();
-            cards = serde_json::to_value(&t.cards)
-                .map_err(|e| format!("{name}: 卡片序列化失败: {e}"))?;
-            team_context = serde_json::to_value(&t.team_context)
-                .map_err(|e| format!("{name}: 队伍上下文序列化失败: {e}"))?;
+            cards = to_json(&name, "卡片", &t.cards)?;
+            team_context = to_json(&name, "队伍上下文", &t.team_context)?;
             selection = card_selection_value(&t.cards, &pids);
         }
         timeline_cards = expected["timelineCards"].as_array().map(Vec::len);
@@ -883,12 +908,31 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
         diff_json("cardSelection", &expected_selection, &selection, &mut diffs);
     }
 
+    // P3（v3 起）：阵亡归责、时间线指标（无时间线段时为 null）、评分（恒为数组）
+    let (mut deaths, mut metrics, mut scores) = (Value::Null, Value::Null, Value::Null);
+    let mut scores_compared = None;
+    if version >= 3 {
+        if let Some(t) = &snap_tl {
+            deaths = to_json(&name, "阵亡归责", &t.deaths)?;
+            metrics = to_json(&name, "时间线指标", &t.metrics)?;
+        }
+        let rust_scores = score_snapshot(&snap, snap_tl.as_ref(), &DEFAULT_SCORING_DATA);
+        scores = to_json(&name, "评分", &rust_scores)?;
+        scores_compared = expected["scores"].as_array().map(Vec::len);
+        diff_json("deaths", &expected["deaths"], &deaths, &mut diffs);
+        diff_json("metrics", &expected["metrics"], &metrics, &mut diffs);
+        diff_json("scores", &expected["scores"], &scores, &mut diffs);
+    }
+
     let roots = [
         ("snapshot", &snapshot),
         ("remappedTimeline", &remapped),
         ("timelineCards", &cards),
         ("teamContext", &team_context),
         ("cardSelection", &selection),
+        ("deaths", &deaths),
+        ("metrics", &metrics),
+        ("scores", &scores),
     ];
     for d in &mut diffs {
         let values = DiffValues {
@@ -906,6 +950,60 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
         name,
         diffs,
         timeline_cards,
+        scores: scores_compared,
+    })
+}
+
+/// SGP 评分黄金（只有 v3）：`input.summary` + `input.slim` 经 [`scoring_inputs_from_summary`] 打分
+/// （入库基准，`hasLanes` 按 [`LANED_QUEUES`]），对 `deaths` / `metrics` / `scores`；登记表按 SUMMARY 的队列查
+fn check_sgp_golden(golden: &Value, name: String, version: u64) -> Result<GoldenReport, String> {
+    if version < 3 {
+        return Err(format!("{name}: sgp 黄金至少 v3（实际 v{version}）"));
+    }
+    let expected = &golden["expected"];
+    require_keys(expected, &P3_KEYS, &name, version)?;
+    let summary: SgpSummary = serde_json::from_value(golden["input"]["summary"].clone())
+        .map_err(|e| format!("{name}: input.summary 解析失败: {e}"))?;
+    let slim: Option<SlimTimeline> = serde_json::from_value(golden["input"]["slim"].clone())
+        .map_err(|e| format!("{name}: input.slim 解析失败: {e}"))?;
+    let s = scoring_inputs_from_summary(&summary, slim.as_ref());
+    let ctx = ScoringContext {
+        queue_id: summary.queue_id,
+        has_lanes: LANED_QUEUES.contains(&summary.queue_id),
+    };
+    let deaths = to_json(&name, "阵亡归责", &s.deaths)?;
+    let metrics = to_json(&name, "时间线指标", &s.metrics)?;
+    let scores = to_json(
+        &name,
+        "评分",
+        &score_players(&s.inputs, ctx, &DEFAULT_SCORING_DATA),
+    )?;
+    let mut diffs = Vec::new();
+    diff_json("deaths", &expected["deaths"], &deaths, &mut diffs);
+    diff_json("metrics", &expected["metrics"], &metrics, &mut diffs);
+    diff_json("scores", &expected["scores"], &scores, &mut diffs);
+    let roots = [
+        ("deaths", &deaths),
+        ("metrics", &metrics),
+        ("scores", &scores),
+    ];
+    for d in &mut diffs {
+        let values = DiffValues {
+            expected: &d.expected,
+            actual: &d.actual,
+            actual_parent: parent_of(&roots, &d.path),
+            cards: None,
+            expected_roots: &[],
+            actual_roots: &roots,
+        };
+        d.registered =
+            find_expected_in(EXPECTED_DIFFS, &d.path, summary.queue_id, &values).map(|e| e.id);
+    }
+    Ok(GoldenReport {
+        name,
+        diffs,
+        timeline_cards: None,
+        scores: expected["scores"].as_array().map(Vec::len),
     })
 }
 
@@ -932,6 +1030,15 @@ mod tests {
     /// 改成名册里没有的值，其帧被丢、事件记成 0，TS 实生成（P2-F1）
     const GOLDEN_A_REMAP_MISS: &str =
         include_str!("../../tests/fixtures/parity/regression-a-remap-miss.golden.json");
+    /// 由回归局 A 合成的 SGP 评分黄金（SUMMARY 取 LCU 终局字段、分路取 TS 快照分路，slim 取 remap 后时间线），TS 实生成
+    const GOLDEN_A_SGP: &str =
+        include_str!("../../tests/fixtures/parity/regression-a-sgp.golden.json");
+    /// 回归局 A 去掉时间线（slim: null）的 LCU 黄金，覆盖无时间线评分分支（`|notl` 阈值、P20 罪行截断、deaths/timeline 为 None），TS 实生成
+    const GOLDEN_A_NOTL: &str =
+        include_str!("../../tests/fixtures/parity/regression-a-notl.golden.json");
+    /// 回归局 A 的无时间线 SGP 评分黄金（slim: null），TS 实生成
+    const GOLDEN_A_SGP_NOTL: &str =
+        include_str!("../../tests/fixtures/parity/regression-a-sgp-notl.golden.json");
 
     fn diffs(expected: Value, actual: Value) -> Vec<Diff> {
         let mut out = Vec::new();
@@ -2005,5 +2112,178 @@ mod tests {
     fn should_reject_unknown_golden_version() {
         let err = check_golden(&json!({ "version": 99, "kind": "lcu", "name": "x" })).unwrap_err();
         assert!(err.contains("版本"), "{err}");
+    }
+
+    /// 每份入库黄金都比了评分（10 人），P3 三个根一处差异都没有，且都有阵亡归责可比
+    #[test]
+    fn should_compare_scores_in_every_committed_golden() {
+        for text in [
+            GOLDEN_A,
+            GOLDEN_B,
+            GOLDEN_A_Q400,
+            GOLDEN_A_NAMES,
+            GOLDEN_A_APP_NAMES,
+            GOLDEN_A_REMAP_MISS,
+            GOLDEN_A_SGP,
+            GOLDEN_A_NOTL,
+            GOLDEN_A_SGP_NOTL,
+        ] {
+            let golden: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(golden["version"], Value::from(GOLDEN_VERSION));
+            let report = check_golden(&golden).unwrap();
+            assert_eq!(report.scores, Some(10), "{}", report.name);
+            let p3: Vec<&Diff> = report
+                .diffs
+                .iter()
+                .filter(|d| P3_KEYS.iter().any(|k| d.path.starts_with(k)))
+                .collect();
+            assert!(p3.is_empty(), "{} 的 P3 段有差异：{p3:?}", report.name);
+            if report.name.ends_with("-notl") {
+                // 无时间线黄金：deaths / metrics 为 null，评分走 `|notl` 分支
+                assert!(golden["expected"]["deaths"].is_null(), "{}", report.name);
+                assert!(golden["expected"]["metrics"].is_null(), "{}", report.name);
+            } else {
+                assert!(
+                    golden["expected"]["deaths"]
+                        .as_array()
+                        .is_some_and(|d| !d.is_empty()),
+                    "{} 没有阵亡归责",
+                    report.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn should_detect_score_mutations() {
+        let paths = mutated_paths(|e| {
+            let t = &mut e["scores"][0]["total"];
+            *t = Value::from(t.as_f64().unwrap() + 0.01);
+        });
+        assert_eq!(paths, vec!["scores[0].total"]);
+        let paths = mutated_paths(|e| {
+            e["scores"][3]["label"] = Value::from("不存在的标签");
+        });
+        assert_eq!(paths, vec!["scores[3].label"]);
+        let paths = mutated_paths(|e| {
+            e["scores"][2]["band"] = Value::from("P0~P10");
+        });
+        assert_eq!(paths, vec!["scores[2].band"]);
+        // TS 省略的 contributions 键与 Rust 的 null 等价；删掉一个有值的键则必须报出
+        let paths = mutated_paths(|e| {
+            e["scores"][0]["contributions"]
+                .as_object_mut()
+                .unwrap()
+                .remove("teamfight");
+        });
+        assert_eq!(paths, vec!["scores[0].contributions.teamfight"]);
+        let paths = mutated_paths(|e| {
+            e["scores"][1]["mitigation"]["reasons"]
+                .as_array_mut()
+                .unwrap()
+                .push(Value::from("多出来的理由"));
+        });
+        assert_eq!(paths, vec!["scores[1].mitigation.reasons.length"]);
+    }
+
+    #[test]
+    fn should_detect_death_and_metric_mutations() {
+        let paths = mutated_paths(|e| {
+            e["deaths"][0]["kind"] = Value::from("不存在的类型");
+        });
+        assert_eq!(paths, vec!["deaths[0].kind"]);
+        let paths = mutated_paths(|e| {
+            e["deaths"].as_array_mut().unwrap().pop();
+        });
+        assert_eq!(paths, vec!["deaths.length"]);
+        let paths = mutated_paths(|e| {
+            let g = &mut e["metrics"]["4"]["fightAbsenceRate"];
+            *g = Value::from(g.as_f64().unwrap_or(0.0) + 0.5);
+        });
+        assert_eq!(paths, vec!["metrics.4.fightAbsenceRate"]);
+        let paths = mutated_paths(|e| {
+            e["scores"][0]["deaths"] = Value::Null;
+        });
+        assert_eq!(paths, vec!["scores[0].deaths"]);
+    }
+
+    /// v2 黄金（无 P3 段）只比 P1 / P2，结果与 P2 期间一致
+    #[test]
+    fn should_check_only_p1_p2_sections_of_v2_golden() {
+        let mut golden: Value = serde_json::from_str(GOLDEN_A).unwrap();
+        golden["version"] = Value::from(2);
+        for key in P3_KEYS {
+            golden["expected"].as_object_mut().unwrap().remove(key);
+        }
+        let report = check_golden(&golden).unwrap();
+        assert_eq!(report.scores, None);
+        assert!(report.timeline_cards.is_some());
+        assert_eq!(report.unregistered().count(), 0);
+        assert_eq!(report.diffs.len(), 16, "回归局 A 只有 P1-F3×16");
+    }
+
+    #[test]
+    fn should_reject_v3_golden_missing_p3_section() {
+        for key in P3_KEYS {
+            let mut golden: Value = serde_json::from_str(GOLDEN_A).unwrap();
+            golden["expected"].as_object_mut().unwrap().remove(key);
+            let err = check_golden(&golden).unwrap_err();
+            assert!(err.contains(key), "{err}");
+        }
+    }
+
+    #[test]
+    fn should_match_ts_golden_regression_a_sgp() {
+        assert_registered_exactly(GOLDEN_A_SGP, &[]);
+    }
+
+    #[test]
+    fn should_detect_sgp_score_mutation_and_reject_old_sgp_golden() {
+        let mut golden: Value = serde_json::from_str(GOLDEN_A_SGP).unwrap();
+        golden["expected"]["scores"][5]["label"] = Value::from("不存在的标签");
+        let report = check_golden(&golden).unwrap();
+        let paths: Vec<&str> = report.unregistered().map(|d| d.path.as_str()).collect();
+        assert_eq!(paths, vec!["scores[5].label"]);
+        golden["version"] = Value::from(2);
+        let err = check_golden(&golden).unwrap_err();
+        assert!(err.contains("sgp"), "{err}");
+    }
+
+    #[test]
+    fn should_match_ts_golden_regression_a_notl() {
+        assert_registered_exactly(GOLDEN_A_NOTL, &[("P1-F3", 16)]);
+    }
+
+    #[test]
+    fn should_match_ts_golden_regression_a_sgp_notl() {
+        assert_registered_exactly(GOLDEN_A_SGP_NOTL, &[]);
+    }
+
+    /// 无时间线黄金确实走了无时间线分支：输入没有时间线，评分与有时间线的回归局 A 不同（阈值 `|notl`、罪行截断）
+    #[test]
+    fn should_score_notl_goldens_with_no_timeline_branch() {
+        let tl: Value = serde_json::from_str(GOLDEN_A).unwrap();
+        let tl_sgp: Value = serde_json::from_str(GOLDEN_A_SGP).unwrap();
+        for (text, base) in [(GOLDEN_A_NOTL, &tl), (GOLDEN_A_SGP_NOTL, &tl_sgp)] {
+            let notl: Value = serde_json::from_str(text).unwrap();
+            assert!(notl["input"]["slim"].is_null(), "{}", notl["name"]);
+            let a = notl["expected"]["scores"].as_array().unwrap();
+            let b = base["expected"]["scores"].as_array().unwrap();
+            assert_eq!(a.len(), b.len());
+            let changed = a
+                .iter()
+                .zip(b)
+                .filter(|(x, y)| x["total"] != y["total"] || x["label"] != y["label"])
+                .count();
+            assert!(changed > 0, "{} 的评分与有时间线版完全相同", notl["name"]);
+        }
+    }
+
+    /// 两条装配同源（回归局 A、分路相同）：阵亡归责只看时间线与名册分路，SGP 黄金与 LCU 黄金的 deaths 逐条一致
+    #[test]
+    fn should_attribute_same_deaths_on_lcu_and_sgp_paths_of_regression_a() {
+        let lcu: Value = serde_json::from_str(GOLDEN_A).unwrap();
+        let sgp: Value = serde_json::from_str(GOLDEN_A_SGP).unwrap();
+        assert_eq!(lcu["expected"]["deaths"], sgp["expected"]["deaths"]);
     }
 }

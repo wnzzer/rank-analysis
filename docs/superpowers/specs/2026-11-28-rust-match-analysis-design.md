@@ -127,7 +127,9 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 | P2 | `timeline/` 全部 | 卡片全文、队伍上下文 |
 | P3 | `scoring/` 全部 | 分数、标签、阵亡归责、时间线指标 |
 
-每期合并后：Rust 代码与测试全绿、线上行为不变。P3 合并即子项目 1 完成。实施计划按期分别编写，P1 合并后再写 P2 的计划，以吸收前一期的经验。
+P3 拆成两步合并：**P3a**（纯评分移植，对拍零差异，即当前分支）与 **P3b**（P3-L1 新标签体系 + P2-F2 重做并重新登记）。子项目 1 随 P3b 合并才算完成。
+
+每期合并后：Rust 代码与测试全绿、线上行为不变。子项目 1 随 P3b 合并完成（见上）。实施计划按期分别编写，P1 合并后再写 P2 的计划，以吸收前一期的经验。
 
 ## 已登记差异
 
@@ -135,7 +137,7 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 
 | 编号 | 字段路径 | 队列 / 取值谓词 | TS 行为 | Rust 行为 | 影响评分 | 测试 |
 |---|---|---|---|---|---|---|
-| P1-F1 | `modeContext.{kind,description,hasLanes,championAssignment}`；`players[*]` 与 `teams[*].players[*]` 的 `teamPosition` / `vsLaneOpponent` | 仅 400 | 400 不在 `RANKED_QUEUE_IDS`，兜底成大乱斗：无分路、无对位差值 | 400 归入有分路的排位类，分路走选秀槽位 | 是，标注复测：P3 | `mode::should_classify_400_as_ranked_with_lanes`、`snapshot::should_assign_slot_positions_for_normal_draft_400`、`parity::should_match_ts_golden_regression_a_queue_400` |
+| P1-F1 | `modeContext.{kind,description,hasLanes,championAssignment}`；`players[*]` 与 `teams[*].players[*]` 的 `teamPosition` / `vsLaneOpponent` | 仅 400 | 400 不在 `RANKED_QUEUE_IDS`，兜底成大乱斗：无分路、无对位差值 | 400 归入有分路的排位类，分路走选秀槽位 | 是，标注复测：P3（**复测空转**：106 条标注里 0 局是 400，对一致率的影响未测得；按用户 P1 决定接受） | `mode::should_classify_400_as_ranked_with_lanes`、`snapshot::should_assign_slot_positions_for_normal_draft_400`、`parity::should_match_ts_golden_regression_a_queue_400` |
 | P1-F3 | `players[*].controlWardsPlaced`、`teams[*].players[*].controlWardsPlaced` | 全部；TS 为 0 或 null，Rust 为数字且等于同一玩家 Rust 的 `visionWardsBought` | 读已废弃的 `sightWardsBoughtInGame`（恒为 0） | 读 `visionWardsBoughtInGame`（真眼购买数） | 否（评分的真眼指标取自时间线） | `snapshot::should_read_control_wards_from_vision_wards_bought`、`parity::should_require_control_wards_to_match_rust_vision_wards_bought`、`parity::should_flag_control_ward_mutation_outside_predicate`、`parity::should_match_ts_golden_regression_{a,b,a_queue_400,a_missing_names}` |
 | P1-F4 | `players[*].name`、`teams[*].players[*].name` 及两处 `vsLaneOpponent.opponentName` | 全部；TS 为 `g#` / `g#undefined` 时 Rust 须恰为 g；TS 以 `#` / `undefined#` 开头时 Rust 不含 `#`、`undefined`（`undefined` 只按整段匹配） | 拼 `gameName#tagLine`：原始 LCU 缺字段时出现 `undefined`，app 路径空串时出现 `丙#` / `#9` / `#`；缺 `player` 时抛错 | `gameName#tagLine` → `gameName` → `summonerName` → `未知玩家`；整条身份缺失时仍为 `玩家<pid>`；本人键用同一规则 | 否 | `input::should_build_display_name_with_fallbacks`、`input::should_name_missing_player_and_missing_identity`、`input::should_mark_me_when_tag_line_missing`、`parity::should_accept_only_rule_shaped_display_name_fallbacks`、`parity::should_match_ts_golden_regression_a_missing_names`、`parity::should_match_ts_golden_regression_a_app_blank_names` |
 | P2-F1 | 整张卡 `timelineCards[*]`（比对前预处理产生） | 全部；TS 卡为视野卡（kind `vision`、单一主体、minute 0、weight 0.5），主体在名册里、在 remap 后时间线任何帧里都没出现，文本恰为该玩家的全 0 视野卡，且 Rust 无此卡 | 名册里每人一张视野卡，remap 失配（puuid 对不上，帧被丢、事件记成 0）的玩家也出一张全 0 卡 | 帧里一次都没出现的玩家不出视野卡 | 否 | `vision::should_skip_vision_card_for_player_without_frames`、`parity::should_match_ts_golden_regression_a_remap_miss`、`parity::should_strip_only_all_zero_vision_card_of_unmapped_player`、`parity::should_flag_vision_card_kept_for_unmapped_player`、`parity::should_renumber_vision_cards_and_selection_after_strip`、`parity::should_fail_loudly_on_non_contiguous_vision_ids` |
@@ -150,6 +152,8 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 - **P2-F3 可达性**：LCU 路径的 remap 会丢掉对不上名册的帧玩家，入库黄金、本人 50 局均 0 处命中；SGP 路径不 remap，SUMMARY 缺人时可能出现。**因此 P2-F3 只可能出现在 SGP 来源的时间线上；而卡片层目前没有 SGP 对拍（SGP 冒烟只查快照），其覆盖只有谓词测试与单元测试。**
 - **TS 疑似问题 4 / 6 / 7 不修（用户 2026-11-29 决定）**：4——Rust `NameTable` 从不返回空名，TS 的空英雄名分支在 Rust 不可达；6——只影响合成测试名，真实数据不触发；7——精简时间线已丢 `LEVEL_UP` 事件、帧为分钟粒度，没有更准的等级来源，NORMAL 加点次数本就约等于英雄等级。
 - **P2 对拍口径（修复垫片，2026-11-29）**：黄金升到 v2，`expected` 追加 `timelineCards` / `teamContext` / `cardSelection`。这三段由 TS 生成器在两个修复垫片下产出：P1-F1 用 `vi.mock` 把 `classifyMode(400, 非 CHERRY)` 换成 `classifyMode(420, …)`；P1-F4 因 `buildDisplayName` 是模块私有函数而 mock 不到，改为重建 `CardInput`（先断言与 `snapshot.timeline` 逐字节相同）后把名册名字换成 F4 规则重算。`expected.snapshot` 仍是纯 TS，P1 登记项与各黄金的钉住计数不变；垫片本身不给卡片层引入登记项；卡片层只有上条的 P2-Fn，其余差异都是移植错误。`parity.rs` 同时接受 v1（只比 P1 部分）与 v2。
+- **P3 对拍口径（2026-11-29）**：LCU 黄金升到 v3，`expected` 追加 `deaths` / `metrics` / `scores`，取自 F1 垫片打开的快照（`snapshot.timeline.deaths` / `.metrics` 与 `scoreSnapshot`，入库基准）；F4 只改名字、评分不读名字，不需要垫片。新增 SGP 评分黄金（`kind: "sgp"`，`scripts/parity/sgpGolden.eval.ts`），口径是基线管线 `toScoringInputs`，Rust 对应 `scoring::score::scoring_inputs_from_summary`；入库一份由回归局 A 合成的 `regression-a-sgp`，基准语料抽 300 局只在本机跑。P3 纯移植不新增登记项，各黄金的钉住计数不变。`selectVerdicts` 已移植（`score::select_verdicts`），但不进 `MatchAnalysis` 与黄金。
+- **P3 标注评测（2026-11-29）**：`examples/label_agreement` 在 106 条标注上逐人复现 TS 总分与命中（`sgp-inputs` 模式，关键 45/92 + 犯罪 51/96 = 96/188，51.1%）；`app` 模式（`from_sgp` + `analyze`）同为 96/188 = 51.1%，两条装配的差异（待办 (b)）在这 106 条标注上没有改变命中。参与评测的 106 条全为 420 / 440（另有 1 条 450 不在评测口径内、被跳过），P1-F1 只影响 400，对一致率的影响为 0 局。
 
 ### 子项目 2 待办 / 待用户决定
 
@@ -166,6 +170,8 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 
   **P2 已落实（2026-11-29）**：卡片层用垫片（见「已登记差异」的「P2 对拍口径」）；死亡卡文本含玩家名，F4 同样走垫片。P3 的分数 / 标签黄金沿用同一机制，F1 影响评分的标注复测仍在 P3 执行。
 - **(b) SGP 两条路径的装配不一致**：TS 基线 `scripts/baseline/corpus.ts#toScoringInputs` 直接用原始 `teamPosition`、不做推断，`mapId` 写死，名字为空；Rust 的 `from_sgp` + `build_snapshot` 会解析分路，并优先取 `summary.map_id`。SGP 冒烟只检查有真值分路的玩家。P3 / 子项目 3 要么让 `toScoringInputs` 输出真正的 SGP 对拍目标，要么把这处差异登记并附标注复测数据。
+
+  **P3 进展（2026-11-29）**：Rust 侧有了 `toScoringInputs` 的镜像（`scoring_inputs_from_summary`）与 SGP 评分黄金，SGP 评分层可逐局对拍；`from_sgp` + `build_snapshot` 这条装配仍未对拍，`label_agreement --mode app` 给出它在 106 条标注上的一致率作对照。子项目 3 仍须二选一：基线管线改走 `from_sgp` + `analyze`（并以标注复测验收），或保留 `toScoringInputs` 口径。
 - **(c) app 路径字段丢失风险（F3 待办的推广）**：app 的 `Stats` 里没有的任何 `LcuStats` 字段，经往返后都会变成 0 / None；个人语料两侧都有同一个洞，对拍看不出来。子项目 2 要加测试，确认每个 `LcuStats` 键都能在 `Game` 序列化后保留，或改成 command 直接读原始 LCU JSON。
 - **(d) 【P3 必做】P2-F2「最近队友排除已阵亡队友」推迟到 P3（2026-11-29 审查撤回）**：P2 曾按「阵亡前 30 秒内被击杀即视为阵亡」修过 `nearest_ally_distance`，审查发现三处问题后撤回，卡片层恢复与 TS 逐字节一致：① 登记谓词放行任意距离增大，有漏判空洞；② TS `deathAttribution` 先判 `isolated`（最近队友 > 2000）再判 `collapse`，排除阵亡队友会把团灭阵亡（collapse，责任 0.3）翻成 isolated（责任 1.0），归责变差；③ 固定 30 秒两头都错（前期复活约 10–16 秒，后期 40–60 秒以上）。依据：时间线无复活事件，阵亡玩家的帧坐标停在倒地处（本人 50 局：阵亡后首帧 55% 仍在倒地点 300 码内，仅 11% 已在己方基地，37% 之后再没出现在基地），「下一帧出现在泉水」推不出复活。P3 重做方案：
   - 阵亡区间 `[t_kill, t_kill + respawn(level, 游戏时间)]`，等级取帧 `level`；复活常数须按当前版本核实后再用；
@@ -173,7 +179,9 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
   - 卡片文本改为「最近存活队友约 N 码（K 名队友已先倒）」这类写法，让模型看得到队友先倒；
   - 用区间内的插眼 / 击杀 / 助攻事件校验区间（区间内有本人主动事件即说明已复活，估算有误）；
   - 106 条标注复测，队内一致率不低于现状，并作为 P3 登记项（影响评分）。
-- **P3 前性能项**：`js_to_fixed` 每次调用要格式化约 1100 个字符，在基线规模使用前需要加快速路径。
+- **P3 前性能项**：`js_to_fixed` 每次调用要格式化约 1100 个字符，在基线规模使用前需要加快速路径。P3 评分路径（归责、指标、打分）不调用 `js_to_fixed`，本项仍是子项目 3 在基线规模使用前的前置。
+- **【子项目 2 清理】删前端内置基线**：切到 Rust 评分后，删掉前端 `src/services/ai/shared/scoring/data.ts` 对 `src/data/baseline/*.json` 的 import，避免约 0.5MB 数据在前端与 Rust 里各打包一份。
+- **【子项目 3 性能项】** `lookup_stats` 的 key 字符串分配、`tl.clone()`：基线规模使用前需要优化。
 - **SGP 宽容度**：非 Option 字段出现显式 `null` 会让整行被拒收，子项目 3 前需要做宽容处理。
 
 ## P3 附加：新标签体系（用户 2026-11-29 决定）
@@ -194,9 +202,10 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 **败方**
 
 1. **甩锅**：即原「被连累」改名，判定不变（总分 ≥ P70，或本队唯一最高且 ≥ P40）
-2. **尽力**：总分 ≥ 同位置 P50，但不够「甩锅」
-3. **被爆 / 犯罪 / 缚地灵**：判定与顺序沿用现状
-4. **正常**
+2. **缚地灵**：判定沿用现状（团战 ≤ P10 且发育 ≥ P60）；**排在「尽力」之前**，负面信号不被总分盖掉（用户 2026-11-29 决定）
+3. **尽力**：总分 ≥ 同位置 P50，但不够「甩锅」
+4. **被爆 / 犯罪**：判定与顺序沿用现状
+5. **正常**
 
 ### 大盘频率（2026-11-29，3000 局排位，有时间线；脚本 `scratchpad/labels2/zzLabelFreq.eval.ts`）
 
@@ -212,7 +221,11 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 
 - P3 先把 TS `labels.ts` 原样移植并对拍零差异，再以登记项 **P3-L1** 落地新规则。谓词必须同时满足：
   - Rust 新标签能由 Rust 自身的分数按上面规则重算得出（逐人一致）；
-  - TS 旧标签 → Rust 新标签只允许以下对应：被连累→甩锅；胜方尽力→碾压 / 正常；败方正常→尽力；其余标签必须相同。
+  - TS 旧标签 → Rust 新标签只允许以下对应（其余必须相同）：
+    - 被连累 → 甩锅
+    - 胜方：尽力 → 碾压 / 正常；正常 / 缚地灵 / 被爆 → 碾压；被爆 → 正常（胜方不再有「被爆」）
+    - 败方：正常 / 被爆 → 尽力（败方「缚地灵」排在「尽力」之前，不会转成尽力）
+    每条转换仍须与 Rust 分数重算结果一致；落地时报告各转换命中人数。
 - 新标签不改总分：106 条标注的队内一致率（按总分）不受影响；「犯罪」规则未变，最犯罪口径不变。
 - 类型：新增「甩锅」「碾压」，取消「被连累」（保留为只读旧名，用于解析存量快照）；「尽力」仅败方。
 

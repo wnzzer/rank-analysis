@@ -1,4 +1,4 @@
-//! 整局黄金对拍：逐局比较 Rust `build_snapshot`（v2 起含时间线卡片 / 队伍上下文 / 选卡）与 TS 黄金输出（子项目 2 删除）。
+//! 整局黄金对拍：逐局比较 Rust 产物与 TS 黄金输出（LCU 黄金 v2 起含时间线卡片 / 队伍上下文 / 选卡，v3 起含阵亡归责 / 指标 / 评分；SGP 评分黄金只比评分层；子项目 2 删除）。
 //!
 //! 用法（在 src-tauri/ 下）：
 //!   cargo run --example parity_check -- <黄金目录>
@@ -118,6 +118,7 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
     let mut by_path: BTreeMap<String, PathStat> = BTreeMap::new();
     let (mut clean, mut errors) = (0usize, entry_errors);
     let (mut p2_games, mut p2_cards) = (0usize, 0usize);
+    let (mut p3_games, mut p3_players) = (0usize, 0usize);
     let mut old_version = 0usize;
     for file in &files {
         let report = std::fs::read_to_string(file)
@@ -137,6 +138,10 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
                 if let Some(n) = r.timeline_cards {
                     p2_games += 1;
                     p2_cards += n;
+                }
+                if let Some(n) = r.scores {
+                    p3_games += 1;
+                    p3_players += n;
                 }
                 for d in &r.diffs {
                     record(&mut by_path, &r.name, d);
@@ -164,6 +169,7 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
         files.len()
     );
     println!("时间线卡片对拍 {p2_games} 局，共 {p2_cards} 张");
+    println!("评分对拍 {p3_games} 局，共 {p3_players} 人");
     for (path, s) in &by_path {
         println!(
             "  [{}] {path} ×{}  例：{}",
@@ -173,7 +179,7 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
         );
     }
     if old_version > 0 {
-        println!("旧版本黄金 {old_version} 份（只比到 P1，卡片层未对拍）");
+        println!("旧版本黄金 {old_version} 份（只比到该版本有的段）");
     }
     golden_exit_code(unregistered, errors, old_version, allow_old)
 }

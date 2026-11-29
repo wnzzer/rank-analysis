@@ -2,10 +2,12 @@
  * Rust 对局分析对拍 · TS 黄金输出生成（临时脚本，子项目 2 删除）。
  *
  * 读 PARITY_IN 下每局输入，跑现有 TS，写 PARITY_OUT/<名>.golden.json：
- *   { version: 2, kind: 'lcu', name, input: { game, slim, championNames, spellNames, spellFallback },
- *     expected: { snapshot, remappedTimeline, timelineCards, teamContext, cardSelection } }
+ *   { version: 3, kind: 'lcu', name, input: { game, slim, championNames, spellNames, spellFallback },
+ *     expected: { snapshot, remappedTimeline, timelineCards, teamContext, cardSelection, deaths, metrics, scores } }
  * - snapshot：P1 子集（去掉 timeline 与 players[].recentProfile），纯 TS、不带任何垫片
  * - timelineCards / teamContext / cardSelection（P2）：带 P1 已批准修复的垫片（见下），无时间线卡片时为 null
+ * - deaths / metrics / scores（P3）：F1 垫片打开的快照的 timeline.deaths / timeline.metrics 与 scoreSnapshot（入库基准）；
+ *   无时间线段时 deaths / metrics 为 null，scores 恒为数组。F4 只改名字，评分不读名字，不需要垫片
  *
  * 修复垫片（spec「已登记差异」里用户批准的 P1 修复，让 TS 期望值在卡片层已体现修复，登记项留在叶子字段）：
  * - P1-F1：vi.mock modeContext，开关 globalThis.__parityShimF1 打开时 queueId 400（非 CHERRY）按 420 分类；
@@ -15,7 +17,8 @@
  *
  * 输入（PARITY_IN）：
  * - 默认：除 champions.json 与 *.golden.json 外的 *.json，每个 { game, slim }（回归 fixture、dump_parity_corpus 导出）
- * - PARITY_FROM=golden：只读 *.golden.json，取其 input.game / input.slim（入库派生黄金的再生成）
+ * - PARITY_FROM=golden：只读 kind 为 lcu 的 *.golden.json，取其 input.game / input.slim（入库派生黄金的再生成；sgp 黄金由 sgpGolden.eval.ts 负责）
+ * - PARITY_NULL_SLIM=1：把每局 slim 置 null 并给名字加 -notl 后缀（无时间线评分分支黄金，如 regression-a-notl）
  * 英雄名：PARITY_IN/champions.json（[{ value, label }]）存在时用它，否则合成「测试英雄<id>」。
  *
  * 用法（在 rank-analysis-app/ 下）：
@@ -68,9 +71,13 @@ import {
 import { buildPuuidMap, remapTimeline } from '@renderer/services/ai/shared/timeline/remap'
 import type { SlimTimeline } from '@renderer/services/ai/shared/timeline/types'
 import type { Game } from '@renderer/types/domain/match'
+import { scoreSnapshot } from '@renderer/services/ai/shared/scoring/match'
+import type { AttributedDeath } from '@renderer/services/ai/shared/scoring/deathAttribution'
+import type { TimelineMetricValues } from '@renderer/services/ai/shared/scoring/metrics'
+import type { PlayerScore } from '@renderer/services/ai/shared/scoring/scorePlayers'
 
 /** 黄金格式版本；改格式时同步改 Rust `match_analysis::parity::GOLDEN_VERSION` */
-const GOLDEN_VERSION = 2
+const GOLDEN_VERSION = 3
 /** 不对拍的玩家字段：recentProfile 只在 AI 提示词路径传 profileMap 时有值 */
 const OUT_OF_SCOPE_PLAYER_KEYS = new Set(['recentProfile'])
 
@@ -170,6 +177,30 @@ function f4Names(game: Game): Map<number, string> {
 }
 
 /**
+ * P3 期望值：快照时间线段里的阵亡归责 / 时间线指标，以及整局打分（入库基准与阈值）
+ * @property deaths / metrics - TS snapshot.timeline 为 undefined 时为 null
+ */
+interface P3Expected {
+  deaths: AttributedDeath[] | null
+  metrics: Record<number, TimelineMetricValues> | null
+  scores: PlayerScore[]
+}
+
+/**
+ * P3 段（经 JSON 往返：undefined 键消失、-0 变 0）
+ * @param s - buildMatchSnapshot 的结果（生成黄金时传 F1 垫片打开的那份）
+ */
+function p3Expected(s: MatchSnapshot): P3Expected {
+  return JSON.parse(
+    JSON.stringify({
+      deaths: s.timeline?.deaths ?? null,
+      metrics: s.timeline?.metrics ?? null,
+      scores: scoreSnapshot(s)
+    })
+  ) as P3Expected
+}
+
+/**
  * P2 段：用开关打开的快照重建 CardInput（守卫：与 snapshot.timeline 逐字节相同），换 F4 名后重算
  * @param game - LCU 对局
  * @param remapped - remap 后的时间线
@@ -236,16 +267,24 @@ describe('parity golden', () => {
       .sort()
     let written = 0
     let cardCount = 0
+    let scoreCount = 0
+    let skippedNonLcu = 0
     const failed: string[] = []
     for (const file of files) {
-      const name = file.replace(fromGolden ? /\.golden\.json$/ : /\.json$/, '')
+      const nullSlim = process.env.PARITY_NULL_SLIM === '1'
+      const name =
+        file.replace(fromGolden ? /\.golden\.json$/ : /\.json$/, '') + (nullSlim ? '-notl' : '')
       try {
         const raw = JSON.parse(fs.readFileSync(path.join(inDir, file), 'utf8'))
+        if (fromGolden && raw.kind !== 'lcu') {
+          skippedNonLcu++
+          continue
+        }
         const { game, slim } = (fromGolden ? raw.input : raw) as {
           game: Game
           slim?: SlimTimeline | null
         }
-        const remapped = slim ? remapTimeline(slim, buildPuuidMap(game)) : null
+        const remapped = slim && !nullSlim ? remapTimeline(slim, buildPuuidMap(game)) : null
         setShimF1(false)
         const snapshot = buildMatchSnapshot(game, undefined, remapped)
         let shimmed: MatchSnapshot
@@ -268,20 +307,25 @@ describe('parity golden', () => {
         ) {
           throw new Error('F1 垫片改动了非 400 局的时间线卡片或队伍上下文')
         }
+        const p3 = p3Expected(shimmed)
+        if (game.queueId !== 400 && JSON.stringify(p3) !== JSON.stringify(p3Expected(snapshot))) {
+          throw new Error('F1 垫片改动了非 400 局的阵亡归责、时间线指标或评分')
+        }
         const p2 = p2Expected(game, remapped, shimmed)
         cardCount += p2.timelineCards?.length ?? 0
+        scoreCount += p3.scores.length
         const golden = {
           version: GOLDEN_VERSION,
           kind: 'lcu',
           name,
           input: {
             game,
-            slim: slim ?? null,
+            slim: nullSlim ? null : (slim ?? null),
             championNames: championNames(game),
             spellNames: SPELL_NAMES,
             spellFallback: SPELL_FALLBACK_NAME
           },
-          expected: { snapshot: p1Subset(snapshot), remappedTimeline: remapped, ...p2 }
+          expected: { snapshot: p1Subset(snapshot), remappedTimeline: remapped, ...p2, ...p3 }
         }
         fs.writeFileSync(path.join(outDir, `${name}.golden.json`), JSON.stringify(golden))
         written++
@@ -290,8 +334,9 @@ describe('parity golden', () => {
       }
     }
     console.log(
-      `写出 ${written} 份黄金（时间线卡片共 ${cardCount} 张），失败 ${failed.length}${failed.length ? '：' + failed.join('；') : ''}`
+      `写出 ${written} 份黄金（时间线卡片共 ${cardCount} 张，评分共 ${scoreCount} 人），失败 ${failed.length}${failed.length ? '：' + failed.join('；') : ''}`
     )
+    if (skippedNonLcu > 0) console.log(`跳过 ${skippedNonLcu} 份非 lcu 黄金`)
     expect(failed).toEqual([])
     expect(written).toBeGreaterThan(0)
   })
