@@ -58,6 +58,7 @@ pub struct ExpectedDiff {
 /// - `expected` / `actual`: 该字段的 TS 值 / Rust 值
 /// - `actual_parent`: Rust 输出里该字段所在的对象（如同一名玩家），供谓词对照兄弟字段；取不到为 `None`
 /// - `cards`: 差异落在 `timelineCards[i].…` 之下时，TS（经 P2-F1 预处理）与 Rust 的第 i 张卡，供谓词对照整张卡；其他路径为 `None`
+/// - `expected_roots`: TS 侧同名比对根（黄金 `expected.snapshot` / `expected.remappedTimeline`），供谓词要求两侧一致；自建表测试可传空切片
 /// - `actual_roots`: Rust 侧各比对根（`snapshot` / `remappedTimeline` / …，后者与 TS 逐字段对拍过），供需要整局上下文（名册、帧）的谓词查；自建表测试可传空切片
 #[derive(Debug, Clone, Copy)]
 pub struct DiffValues<'a> {
@@ -65,6 +66,7 @@ pub struct DiffValues<'a> {
     pub actual: &'a Value,
     pub actual_parent: Option<&'a Value>,
     pub cards: Option<(&'a Value, &'a Value)>,
+    pub expected_roots: &'a [(&'a str, &'a Value)],
     pub actual_roots: &'a [(&'a str, &'a Value)],
 }
 
@@ -131,10 +133,33 @@ fn f4_display_name_fallback(v: &DiffValues<'_>) -> bool {
 /// 视野卡分桶宽度（毫秒），同 `timeline::vision` 的 `BUCKET_MS`
 const VISION_BUCKET_MS: f64 = 600000.0;
 
+/// 一侧（TS 或 Rust）的 `snapshot` 名册里有 `pid`、且 `remappedTimeline` 的任何帧里都没有它时，
+/// 返回 (该玩家英雄名, 末帧时间戳；无帧为 0)；否则（含缺根、缺字段）为 `None`
+fn unmapped_player_context(roots: &[(&str, &Value)], pid: i64) -> Option<(String, f64)> {
+    let player = root(roots, "snapshot")?["players"]
+        .as_array()?
+        .iter()
+        .find(|p| p["participantId"].as_i64() == Some(pid))?;
+    let frames = root(roots, "remappedTimeline")?["frames"].as_array()?;
+    let has_pid = |f: &Value| {
+        f["players"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| p["participantId"].as_i64() == Some(pid)))
+    };
+    if frames.iter().any(has_pid) {
+        return None;
+    }
+    let last_ts = frames
+        .last()
+        .and_then(|f| f["timestamp"].as_f64())
+        .unwrap_or(0.0);
+    Some((player["champion"].as_str()?.to_string(), last_ts))
+}
+
 /// P2-F1 谓词：差异是「TS 有、Rust 无」的一整张卡（Rust 侧为 `null`，由 [`strip_p2_f1_cards`] 产生），且
 ///
 /// - 卡是视野卡：kind `vision`、subjects 恰为一名玩家、minute 0、weight 0.5
-/// - 该玩家在 Rust 快照名册里，且在 remap 后时间线的任何帧里都没出现（remap 失配）
+/// - TS 与 Rust 两侧（各自的快照名册与 remap 后时间线）都认定该玩家在名册里、在任何帧里都没出现（remap 失配），且两侧英雄名与末帧时间一致
 /// - 文本恰为该玩家的全 0 视野卡（英雄名取名册、分桶数按末帧时间与 TS 同式重算）
 fn p2_f1_vision_card_of_unmapped_player(v: &DiffValues<'_>) -> bool {
     let card = v.expected;
@@ -152,38 +177,21 @@ fn p2_f1_vision_card_of_unmapped_player(v: &DiffValues<'_>) -> bool {
     else {
         return false;
     };
-    let (Some(snapshot), Some(tl)) = (
-        root(v.actual_roots, "snapshot"),
-        root(v.actual_roots, "remappedTimeline"),
+    // TS 与 Rust 两侧都须认定「名册里有、帧里没有」，且英雄名、末帧时间一致
+    let (Some(ts_side), Some(rust_side)) = (
+        unmapped_player_context(v.expected_roots, pid),
+        unmapped_player_context(v.actual_roots, pid),
     ) else {
         return false;
     };
-    let Some(player) = snapshot["players"]
-        .as_array()
-        .and_then(|ps| ps.iter().find(|p| p["participantId"].as_i64() == Some(pid)))
-    else {
-        return false;
-    };
-    let Some(frames) = tl["frames"].as_array() else {
-        return false;
-    };
-    let has_pid = |f: &Value| {
-        f["players"]
-            .as_array()
-            .is_some_and(|ps| ps.iter().any(|p| p["participantId"].as_i64() == Some(pid)))
-    };
-    if frames.iter().any(has_pid) {
+    if ts_side != rust_side {
         return false;
     }
-    let last_ts = frames
-        .last()
-        .and_then(|f| f["timestamp"].as_f64())
-        .unwrap_or(0.0);
+    let (champion, last_ts) = rust_side;
     let buckets = 1_i64.max((last_ts / VISION_BUCKET_MS).ceil() as i64);
     let zeros: Vec<String> = (0..buckets)
         .map(|i| format!("{}-{}分钟 插眼0 排眼0", i * 10, (i + 1) * 10))
         .collect();
-    let champion = player["champion"].as_str().unwrap_or_default();
     card["text"].as_str() == Some(format!("{champion} 视野｜{}｜真眼 0", zeros.join("｜")).as_str())
 }
 
@@ -196,6 +204,7 @@ fn p2_f1_vision_card_of_unmapped_player(v: &DiffValues<'_>) -> bool {
 fn strip_p2_f1_cards(
     cards: &mut Value,
     selection: &mut Value,
+    expected_roots: &[(&str, &Value)],
     actual_roots: &[(&str, &Value)],
 ) -> Vec<Diff> {
     let Some(list) = cards.as_array_mut() else {
@@ -209,6 +218,7 @@ fn strip_p2_f1_cards(
             actual: &Value::Null,
             actual_parent: None,
             cards: None,
+            expected_roots,
             actual_roots,
         };
         if p2_f1_vision_card_of_unmapped_player(&values) {
@@ -798,6 +808,11 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
     let remapped = serde_json::to_value(&match_input.timeline)
         .map_err(|e| format!("{name}: 时间线序列化失败: {e}"))?;
 
+    // TS 侧的 P1 根，供谓词要求两侧一致
+    let expected_p1_roots = [
+        ("snapshot", &expected["snapshot"]),
+        ("remappedTimeline", &expected["remappedTimeline"]),
+    ];
     let mut diffs = Vec::new();
     diff_json("snapshot", &expected["snapshot"], &snapshot, &mut diffs);
     diff_json(
@@ -829,6 +844,7 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
         diffs.extend(strip_p2_f1_cards(
             &mut expected_cards,
             &mut expected_selection,
+            &expected_p1_roots,
             &p1_roots,
         ));
         diff_json("timelineCards", &expected_cards, &cards, &mut diffs);
@@ -854,6 +870,7 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
             actual: &d.actual,
             actual_parent: parent_of(&roots, &d.path),
             cards: card_pair(&expected_cards, &cards, &d.path),
+            expected_roots: &expected_p1_roots,
             actual_roots: &roots,
         };
         d.registered =
@@ -990,6 +1007,7 @@ mod tests {
             actual,
             actual_parent: None,
             cards: None,
+            expected_roots: &[],
             actual_roots: &[],
         }
     }
@@ -1071,6 +1089,7 @@ mod tests {
             actual: &a,
             actual_parent: parent.as_ref(),
             cards: None,
+            expected_roots: &[],
             actual_roots: &[],
         };
         find_expected_in(EXPECTED_DIFFS, path, 420, &values).map(|d| d.id)
@@ -1437,6 +1456,7 @@ mod tests {
                 actual: &rust["text"],
                 actual_parent: Some(rust),
                 cards: Some((ts, rust)),
+                expected_roots: roots,
                 actual_roots: roots,
             };
             find_expected_in(EXPECTED_DIFFS, path, 420, &values).map(|d| d.id)
@@ -1656,6 +1676,7 @@ mod tests {
                 actual,
                 actual_parent: None,
                 cards: None,
+                expected_roots: &roots,
                 actual_roots: &roots,
             })
         };
@@ -1684,8 +1705,34 @@ mod tests {
             actual: &Value::Null,
             actual_parent: None,
             cards: None,
+            expected_roots: &[],
             actual_roots: &[],
         }));
+        // 只有一侧认定失配也不放行：另一侧帧里有 pid 7、或缺这一侧的上下文
+        let mut seen = tl.clone();
+        let first = seen["frames"][0]["players"][0].clone();
+        let mut p7 = first;
+        p7["participantId"] = Value::from(7);
+        seen["frames"][0]["players"]
+            .as_array_mut()
+            .unwrap()
+            .push(p7);
+        let with_pid7 = [("snapshot", &snapshot), ("remappedTimeline", &seen)];
+        for (ts_roots, rust_roots) in [
+            (&roots[..], &with_pid7[..]),
+            (&with_pid7[..], &roots[..]),
+            (&roots[..], &[][..]),
+            (&[][..], &roots[..]),
+        ] {
+            assert!(!p2_f1_vision_card_of_unmapped_player(&DiffValues {
+                expected: &card,
+                actual: &Value::Null,
+                actual_parent: None,
+                cards: None,
+                expected_roots: ts_roots,
+                actual_roots: rust_roots,
+            }));
+        }
     }
 
     /// TS 卡不满足 P2-F1 谓词时不摘：Rust 少的那张卡照常以登记表外的长度差暴露
@@ -1714,11 +1761,8 @@ mod tests {
         );
         let mut cards = g["expected"]["timelineCards"].clone();
         let mut selection = g["expected"]["cardSelection"].clone();
-        let removed = strip_p2_f1_cards(
-            &mut cards,
-            &mut selection,
-            &[("snapshot", snapshot), ("remappedTimeline", tl)],
-        );
+        let roots = [("snapshot", snapshot), ("remappedTimeline", tl)];
+        let removed = strip_p2_f1_cards(&mut cards, &mut selection, &roots, &roots);
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].expected["id"], "V7");
         let vision: Vec<(&str, i64)> = cards
@@ -1767,14 +1811,11 @@ mod tests {
         let g: Value = serde_json::from_str(GOLDEN_A).unwrap();
         let mut cards = g["expected"]["timelineCards"].clone();
         let mut selection = g["expected"]["cardSelection"].clone();
-        let removed = strip_p2_f1_cards(
-            &mut cards,
-            &mut selection,
-            &[
-                ("snapshot", &g["expected"]["snapshot"]),
-                ("remappedTimeline", &g["expected"]["remappedTimeline"]),
-            ],
-        );
+        let roots = [
+            ("snapshot", &g["expected"]["snapshot"]),
+            ("remappedTimeline", &g["expected"]["remappedTimeline"]),
+        ];
+        let removed = strip_p2_f1_cards(&mut cards, &mut selection, &roots, &roots);
         assert!(removed.is_empty());
         assert_eq!(cards, g["expected"]["timelineCards"]);
         assert_eq!(selection, g["expected"]["cardSelection"]);
