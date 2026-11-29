@@ -542,7 +542,9 @@ pub const EXPECTED_DIFFS: &[ExpectedDiff] = &[ExpectedDiff {
     test: "timeline::vision::tests::should_skip_vision_card_for_player_without_frames, \
            parity::tests::should_match_ts_golden_regression_a_remap_miss, \
            parity::tests::should_strip_only_all_zero_vision_card_of_unmapped_player, \
-           parity::tests::should_flag_vision_card_kept_for_unmapped_player",
+           parity::tests::should_flag_vision_card_kept_for_unmapped_player, \
+           parity::tests::should_renumber_vision_cards_and_selection_after_strip, \
+           parity::tests::should_fail_loudly_on_non_contiguous_vision_ids",
     affects_score: false,
 }, ExpectedDiff {
     id: "P2-F3",

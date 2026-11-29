@@ -2,14 +2,15 @@
 //!
 //! 用法（在 src-tauri/ 下）：
 //!   cargo run --example parity_check -- <黄金目录>
-//!       比对目录下全部 *.golden.json；按归一化字段路径汇总差异
+//!       比对目录下全部 *.golden.json；按归一化字段路径汇总差异。
+//!       加 `--allow-old` 才允许目录里有旧版本（< GOLDEN_VERSION）黄金；旧版本黄金只比到 P1，默认视为失败
 //!   cargo run --example parity_check -- --sgp-smoke <games.jsonl> [局数，默认 300]
 //!       SGP 适配层自洽冒烟（TS 无 SGP 快照路径，无黄金可比）：人数一致、有分路队列的
 //!       快照分路等于 SUMMARY 真值
 //!
 //! 退出码：
 //! - 0：全部通过
-//! - 1：黄金目录模式下有登记表外差异、单个黄金文件读取 / 解析 / 比对失败、目录项读取失败；
+//! - 1：黄金目录模式下有旧版本黄金（未传 `--allow-old`）、有登记表外差异、单个黄金文件读取 / 解析 / 比对失败、目录项读取失败；
 //!   SGP 冒烟模式下有违例、坏行或 0 局
 //! - 2：用法错误；读黄金目录失败；目录下没有 *.golden.json；SGP 冒烟读 games.jsonl 失败
 
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use rank_analysis_lib::match_analysis::input::{from_sgp, NameTable, SgpSummary};
 use rank_analysis_lib::match_analysis::parity::{
-    check_golden, is_sensitive_path, normalize_path, Diff,
+    check_golden, is_sensitive_path, normalize_path, Diff, GOLDEN_VERSION,
 };
 use rank_analysis_lib::match_analysis::position::TeamPosition;
 use rank_analysis_lib::match_analysis::snapshot::build_snapshot;
@@ -26,6 +27,8 @@ use serde_json::Value;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let allow_old = args.iter().any(|a| a == "--allow-old");
+    let args: Vec<String> = args.into_iter().filter(|a| a != "--allow-old").collect();
     let code = match args.first().map(String::as_str) {
         Some("--sgp-smoke") => match args.get(1) {
             Some(file) => {
@@ -34,14 +37,14 @@ fn main() {
             }
             None => usage(),
         },
-        Some(dir) => golden_dir(Path::new(dir)),
+        Some(dir) => golden_dir(Path::new(dir), allow_old),
         None => usage(),
     };
     std::process::exit(code);
 }
 
 fn usage() -> i32 {
-    eprintln!("用法：parity_check <黄金目录> | parity_check --sgp-smoke <games.jsonl> [局数]");
+    eprintln!("用法：parity_check <黄金目录> [--allow-old] | parity_check --sgp-smoke <games.jsonl> [局数]");
     2
 }
 
@@ -81,7 +84,7 @@ fn record(by_path: &mut BTreeMap<String, PathStat>, game: &str, d: &Diff) {
     entry.count += 1;
 }
 
-fn golden_dir(dir: &Path) -> i32 {
+fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut entry_errors = 0usize;
     match std::fs::read_dir(dir) {
@@ -115,11 +118,17 @@ fn golden_dir(dir: &Path) -> i32 {
     let mut by_path: BTreeMap<String, PathStat> = BTreeMap::new();
     let (mut clean, mut errors) = (0usize, entry_errors);
     let (mut p2_games, mut p2_cards) = (0usize, 0usize);
+    let mut old_version = 0usize;
     for file in &files {
         let report = std::fs::read_to_string(file)
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()))
-            .and_then(|v| check_golden(&v));
+            .and_then(|v| {
+                if is_old_golden(&v) {
+                    old_version += 1;
+                }
+                check_golden(&v)
+            });
         match report {
             Ok(r) => {
                 if r.diffs.is_empty() {
@@ -163,10 +172,49 @@ fn golden_dir(dir: &Path) -> i32 {
             s.example
         );
     }
-    if unregistered > 0 || errors > 0 {
+    if old_version > 0 {
+        println!("旧版本黄金 {old_version} 份（只比到 P1，卡片层未对拍）");
+    }
+    golden_exit_code(unregistered, errors, old_version, allow_old)
+}
+
+/// 黄金文件的 `version` 低于 [`GOLDEN_VERSION`]（缺失按 0 算，`check_golden` 另行报错）
+fn is_old_golden(golden: &Value) -> bool {
+    golden["version"].as_u64().unwrap_or(0) < GOLDEN_VERSION
+}
+
+/// 黄金目录模式退出码：有登记外差异 / 解析失败 / （未 `--allow-old` 时的）旧版本黄金则为 1
+fn golden_exit_code(
+    unregistered: usize,
+    errors: usize,
+    old_version: usize,
+    allow_old: bool,
+) -> i32 {
+    if unregistered > 0 || errors > 0 || (old_version > 0 && !allow_old) {
         1
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn should_fail_on_old_goldens_unless_allowed() {
+        assert_eq!(golden_exit_code(0, 0, 0, false), 0);
+        assert_eq!(golden_exit_code(0, 0, 3, false), 1);
+        assert_eq!(golden_exit_code(0, 0, 3, true), 0);
+        assert_eq!(golden_exit_code(1, 0, 3, true), 1);
+        assert_eq!(golden_exit_code(0, 1, 0, true), 1);
+    }
+
+    #[test]
+    fn should_detect_old_golden_version() {
+        assert!(is_old_golden(&json!({"version": GOLDEN_VERSION - 1})));
+        assert!(!is_old_golden(&json!({"version": GOLDEN_VERSION})));
     }
 }
 

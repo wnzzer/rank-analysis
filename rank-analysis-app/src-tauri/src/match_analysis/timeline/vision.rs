@@ -19,8 +19,10 @@ fn bump(buckets: &mut [i64], b: i64) {
 
 /// 生成视野卡（TS `buildVisionCards`）：名册里每人一张，weight 固定 0.5。
 ///
-/// 登记差异 P2-F1：名册里在任何帧都没出现的玩家（remap 失配，其事件也被记成 0）不出卡；
-/// TS 会给这种玩家出一张全 0 的视野卡，模型会把它当成「全场没插眼」
+/// 登记差异 P2-F1：名册里在任何帧都没出现、且没有任何插眼 / 排眼事件的玩家不出卡
+/// （LCU remap 失配时事件被记成 id 0，计数必为 0）；
+/// TS 会给这种玩家出一张全 0 的视野卡，模型会把它当成「全场没插眼」。
+/// 帧里缺席但有插眼事件的玩家仍出卡（数据是真的）
 pub fn build_vision_cards(input: &CardInput) -> Vec<CardDraft> {
     if !input.has_lanes {
         return Vec::new();
@@ -33,9 +35,20 @@ pub fn build_vision_cards(input: &CardInput) -> Vec<CardDraft> {
             .iter()
             .any(|f| f.players.iter().any(|p| p.participant_id == pid))
     };
+    let has_ward_events = |pid: i64| {
+        tl.events.iter().any(|e| match e {
+            SlimEvent::WardPlaced {
+                creator_id,
+                ward_type,
+                ..
+            } => *creator_id == pid && ward_type != "UNDEFINED",
+            SlimEvent::WardKill { killer_id, .. } => *killer_id == pid,
+            _ => false,
+        })
+    };
     roster
         .iter()
-        .filter(|me| in_frames(me.participant_id))
+        .filter(|me| in_frames(me.participant_id) || has_ward_events(me.participant_id))
         .map(|me| {
             let mut placed = vec![0_i64; buckets as usize];
             let mut killed = vec![0_i64; buckets as usize];
@@ -146,5 +159,33 @@ mod tests {
         let others: Vec<&CardDraft> = full.iter().filter(|c| c.subjects[0] != 3).collect();
         assert_eq!(cards.iter().collect::<Vec<_>>(), others);
         assert_eq!(cards.len(), 9);
+    }
+
+    /// 帧里缺席但有插眼事件的玩家仍出卡（只有「缺席且计数全 0」才摘）
+    #[test]
+    fn should_keep_vision_card_for_absent_player_with_ward_events() {
+        let without_3 = |timestamp: i64| SlimFrame {
+            timestamp,
+            players: frame(timestamp, vec![])
+                .players
+                .into_iter()
+                .filter(|p| p.participant_id != 3)
+                .collect(),
+        };
+        let ev = SlimEvent::WardPlaced {
+            timestamp: 100000,
+            creator_id: 3,
+            ward_type: "YELLOW_TRINKET".to_string(),
+        };
+        let cards = build_vision_cards(&input(timeline(
+            vec![without_3(0), without_3(1200000)],
+            vec![ev],
+        )));
+        let c = cards
+            .iter()
+            .find(|c| c.subjects[0] == 3)
+            .expect("有事件仍出卡");
+        assert!(c.text.contains("插眼1"), "{}", c.text);
+        assert_eq!(cards.len(), 10);
     }
 }

@@ -173,6 +173,10 @@ pub fn js_int_string(x: f64) -> String {
 /// JS `Array.prototype.sort` 比较器的返回值 → `Ordering`：负为 Less、正为 Greater、0 与 NaN 为 Equal。
 ///
 /// TS 写法 `a - b || c - d` 对应 `js_sort_order(a - b).then_with(|| js_sort_order(c - d))`。
+///
+/// # 警告
+/// 把 NaN 当 Equal 只有在 NaN 仅来自「等价键之间的 Inf−Inf」时才构成合法的全序预序。
+/// Rust 1.81 起 `sort_by` 遇到非全序比较器可能 panic，调用方不得喂入任意 NaN。
 pub fn js_sort_order(diff: f64) -> std::cmp::Ordering {
     diff.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
 }
