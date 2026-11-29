@@ -742,6 +742,41 @@ mod tests {
         assert_eq!(out[0].responsibility, 0.6);
     }
 
+    /// 5 打 1：gap = 5 - 1 + 1 = 5，落在系数表最后一项（0.5），不越界
+    #[test]
+    fn should_scale_5v1_to_floor_factor_of_half() {
+        let out = deaths_of(
+            vec![frame(19 * MIN, vec![]), frame(21 * MIN, vec![])],
+            vec![kill(20 * MIN, 1, 6, &[7, 8, 9, 10], 1000, 10000)],
+        );
+        assert_eq!(out[0].kind, DeathKind::Isolated);
+        assert_eq!((out[0].enemies, out[0].allies), (5, 1));
+        assert_eq!(out[0].responsibility, 0.5);
+        assert_eq!(
+            OUTNUMBERED_FACTOR[OUTNUMBERED_FACTOR.len() - 1],
+            out[0].responsibility
+        );
+    }
+
+    /// 打野的分路区域 = 己方野区：蓝方打野在蓝方野区被敌方中单抓 = Ganked；在红方野区被杀不算
+    #[test]
+    fn should_use_own_jungle_as_lane_area_for_jungler() {
+        let own = deaths_of(
+            vec![frame(6 * MIN, vec![])],
+            vec![kill(6 * MIN, 2, 8, &[], 3500, 7000)],
+        );
+        assert_eq!(own[0].kind, DeathKind::Ganked);
+        let enemy_jungle = deaths_of(
+            vec![frame(6 * MIN, vec![])],
+            vec![kill(6 * MIN, 2, 8, &[], 10000, 7000)],
+        );
+        assert_ne!(enemy_jungle[0].kind, DeathKind::Ganked);
+        let r = crate::match_analysis::timeline::test_helpers::roster();
+        let jg = r.iter().find(|p| p.participant_id == 2).unwrap();
+        assert!(in_own_lane_area(jg, 3500.0, 7000.0, 11));
+        assert!(!in_own_lane_area(jg, 10000.0, 7000.0, 11));
+    }
+
     #[test]
     fn should_not_count_tower_as_enemy() {
         let out = deaths_of(
