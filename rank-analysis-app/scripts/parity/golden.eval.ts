@@ -1,17 +1,26 @@
 /**
  * Rust 对局分析对拍 · TS 黄金输出生成（临时脚本，子项目 2 删除）。
  *
- * 读 PARITY_IN 下每个 `{ game, slim }` JSON（回归 fixture 或 dump_parity_corpus 导出，champions.json 除外），
- * 跑现有 TS：remapTimeline(slim, buildPuuidMap(game)) → buildMatchSnapshot(game, undefined, remapped)，
- * 写 PARITY_OUT/<文件名>.golden.json：
- *   { version, kind: 'lcu', name, input: { game, slim, championNames, spellNames, spellFallback }, expected: { snapshot, remappedTimeline } }
- * snapshot 只含 P1 子集：去掉 timeline（P2/P3）与 players[].recentProfile（不在子项目 1）。
+ * 读 PARITY_IN 下每局输入，跑现有 TS，写 PARITY_OUT/<名>.golden.json：
+ *   { version: 2, kind: 'lcu', name, input: { game, slim, championNames, spellNames, spellFallback },
+ *     expected: { snapshot, remappedTimeline, timelineCards, teamContext, cardSelection } }
+ * - snapshot：P1 子集（去掉 timeline 与 players[].recentProfile），纯 TS、不带任何垫片
+ * - timelineCards / teamContext / cardSelection（P2）：带 P1 已批准修复的垫片（见下），无时间线卡片时为 null
+ *
+ * 修复垫片（spec「已登记差异」里用户批准的 P1 修复，让 TS 期望值在卡片层已体现修复，登记项留在叶子字段）：
+ * - P1-F1：vi.mock modeContext，开关 globalThis.__parityShimF1 打开时 queueId 400（非 CHERRY）按 420 分类；
+ *   每局跑两次 buildMatchSnapshot，关闭时的结果给 snapshot，打开时的结果给 P2 段
+ * - P1-F4：TS 拼名的 buildDisplayName 是 snapshot.ts 私有函数，mock 不到；改为用开关打开的快照重建 CardInput，
+ *   先断言重建结果与 snapshot.timeline 逐字节相同，再把名册 name 换成 F4 规则重算卡片
+ *
+ * 输入（PARITY_IN）：
+ * - 默认：除 champions.json 与 *.golden.json 外的 *.json，每个 { game, slim }（回归 fixture、dump_parity_corpus 导出）
+ * - PARITY_FROM=golden：只读 *.golden.json，取其 input.game / input.slim（入库派生黄金的再生成）
+ * 英雄名：PARITY_IN/champions.json（[{ value, label }]）存在时用它，否则合成「测试英雄<id>」。
  *
  * 用法（在 rank-analysis-app/ 下）：
- *   PARITY_IN=<输入目录> PARITY_OUT=<输出目录> \
+ *   PARITY_IN=<输入目录> PARITY_OUT=<输出目录> [PARITY_FROM=golden] \
  *     npx vitest run --config scripts/parity/vitest.parity.config.ts scripts/parity/golden.eval.ts
- *
- * 英雄名：PARITY_IN/champions.json（[{ value, label }]）存在时用它，否则合成「测试英雄<id>」。
  */
 import { describe, it, expect, vi } from 'vitest'
 import fs from 'node:fs'
@@ -30,19 +39,55 @@ vi.mock('@tauri-apps/api/core', async () => {
   return { invoke: async (cmd: string) => (cmd === 'get_champion_options' ? list : null) }
 })
 
+// P1-F1 垫片：Rust classify_mode 把 400 并入排位类（RANKED_QUEUE_IDS 加 400）；排位类上下文不含 queueId，
+// 故 classifyMode(420, m) 与 Rust classify_mode(400, m) 逐字段相同。CHERRY 分支两边都先于排位判断，排除。
+vi.mock('@renderer/services/ai/shared/modeContext', async importOriginal => {
+  const actual = await importOriginal<typeof import('@renderer/services/ai/shared/modeContext')>()
+  return {
+    ...actual,
+    classifyMode: (queueId: number, gameMode: string) =>
+      (globalThis as { __parityShimF1?: boolean }).__parityShimF1 === true &&
+      queueId === 400 &&
+      gameMode !== 'CHERRY'
+        ? actual.classifyMode(420, gameMode)
+        : actual.classifyMode(queueId, gameMode)
+  }
+})
+
 import { getChampionName, loadChampionNames } from '@renderer/services/ai/champion-names'
 import { buildMatchSnapshot, type MatchSnapshot } from '@renderer/services/ai/shared/snapshot'
 import { SPELL_FALLBACK_NAME, SPELL_NAMES } from '@renderer/services/ai/shared/summonerSpells'
+import {
+  buildTeamContext,
+  buildTimelineCards,
+  selectCards,
+  type CardInput,
+  type PlayerTeamContext,
+  type TimelineCard
+} from '@renderer/services/ai/shared/timeline'
 import { buildPuuidMap, remapTimeline } from '@renderer/services/ai/shared/timeline/remap'
 import type { SlimTimeline } from '@renderer/services/ai/shared/timeline/types'
 import type { Game } from '@renderer/types/domain/match'
 
 /** 黄金格式版本；改格式时同步改 Rust `match_analysis::parity::GOLDEN_VERSION` */
-const GOLDEN_VERSION = 1
+const GOLDEN_VERSION = 2
 /** 不对拍的玩家字段：recentProfile 只在 AI 提示词路径传 profileMap 时有值 */
 const OUT_OF_SCOPE_PLAYER_KEYS = new Set(['recentProfile'])
 
 type SnapshotPlayer = MatchSnapshot['players'][number]
+
+/**
+ * P2 期望值；三者同时为 null 表示 TS snapshot.timeline 为 undefined（无时间线或卡片为空）
+ * @property cardSelection - overview / players[pid] 为 selectCards 结果的 id
+ */
+interface P2Expected {
+  timelineCards: TimelineCard[] | null
+  teamContext: Record<number, PlayerTeamContext> | null
+  cardSelection: {
+    overview: string[]
+    players: Record<string, string[]>
+  } | null
+}
 
 /** 去掉不在范围内的玩家字段 */
 function playerSubset(p: SnapshotPlayer): Record<string, unknown> {
@@ -69,22 +114,106 @@ function p1Subset(s: MatchSnapshot): unknown {
   )
 }
 
-/** 快照参与者的英雄 ID（与 snapshot.ts#getParticipants 同口径） */
-function championIds(game: Game): number[] {
-  const ps = game.gameDetail?.participants?.length
-    ? game.gameDetail.participants
-    : game.participants
-  return ps.map(p => p.championId)
+/** 快照参与者（与 snapshot.ts#getParticipants 同口径） */
+function participantsOf(game: Game): Game['participants'] {
+  return game.gameDetail?.participants?.length ? game.gameDetail.participants : game.participants
+}
+
+/** 快照身份（与 snapshot.ts#getParticipantIdentities 同口径） */
+function identitiesOf(game: Game): Game['participantIdentities'] {
+  return game.gameDetail?.participantIdentities?.length
+    ? game.gameDetail.participantIdentities
+    : game.participantIdentities
 }
 
 /** 本局英雄名；落到 `英雄<id>` 占位的不写，让 Rust 走同一兜底 */
 function championNames(game: Game): Record<string, string> {
   const out: Record<string, string> = {}
-  for (const id of championIds(game)) {
+  for (const { championId: id } of participantsOf(game)) {
     const name = getChampionName(id)
     if (name !== `英雄${id}`) out[String(id)] = name
   }
   return out
+}
+
+/** 打开 / 关闭 P1-F1 垫片 */
+function setShimF1(on: boolean): void {
+  ;(globalThis as { __parityShimF1?: boolean }).__parityShimF1 = on
+}
+
+/**
+ * P1-F4 显示名规则（Rust input.rs#player_display_name 的 TS 镜像）：空串视同缺失，
+ * gameName#tagLine → gameName → summonerName → 未知玩家
+ */
+function f4Name(
+  player:
+    { gameName?: string | null; tagLine?: string | null; summonerName?: string | null } | undefined
+): string {
+  const present = (v: string | null | undefined) =>
+    typeof v === 'string' && v !== '' ? v : undefined
+  const gameName = present(player?.gameName)
+  const tagLine = present(player?.tagLine)
+  if (gameName && tagLine) return `${gameName}#${tagLine}`
+  if (gameName) return gameName
+  return present(player?.summonerName) ?? '未知玩家'
+}
+
+/** participantId → F4 显示名；身份匹配同 snapshot.ts（identities[pid-1] ?? identities[index]），缺整条身份为 玩家<pid> */
+function f4Names(game: Game): Map<number, string> {
+  const ids = identitiesOf(game)
+  return new Map(
+    participantsOf(game).map((p, index) => {
+      const identity = ids[p.participantId - 1] ?? ids[index]
+      return [p.participantId, identity ? f4Name(identity.player) : `玩家${p.participantId}`]
+    })
+  )
+}
+
+/**
+ * P2 段：用开关打开的快照重建 CardInput（守卫：与 snapshot.timeline 逐字节相同），换 F4 名后重算
+ * @param game - LCU 对局
+ * @param remapped - remap 后的时间线
+ * @param shimmed - F1 垫片打开时的 buildMatchSnapshot 结果
+ */
+function p2Expected(game: Game, remapped: SlimTimeline | null, shimmed: MatchSnapshot): P2Expected {
+  if (!remapped || !shimmed.timeline) {
+    return { timelineCards: null, teamContext: null, cardSelection: null }
+  }
+  const base: CardInput = {
+    tl: remapped,
+    roster: shimmed.players,
+    hasLanes: shimmed.modeContext.hasLanes,
+    hasItemBuild: shimmed.modeContext.hasItemBuild,
+    mapId: shimmed.mapId
+  }
+  if (JSON.stringify(buildTimelineCards(base)) !== JSON.stringify(shimmed.timeline.cards)) {
+    throw new Error('重建的 CardInput 算出的卡片与 buildMatchSnapshot 内部不一致')
+  }
+  if (JSON.stringify(buildTeamContext(base)) !== JSON.stringify(shimmed.timeline.teamContext)) {
+    throw new Error('重建的 CardInput 算出的 teamContext 与 buildMatchSnapshot 内部不一致')
+  }
+  const names = f4Names(game)
+  const input: CardInput = {
+    ...base,
+    roster: shimmed.players.map(p => ({ ...p, name: names.get(p.participantId) ?? p.name }))
+  }
+  const cards = buildTimelineCards(input)
+  const pids = input.roster.map(p => p.participantId)
+  return JSON.parse(
+    JSON.stringify({
+      timelineCards: cards,
+      teamContext: buildTeamContext(input),
+      cardSelection: {
+        overview: selectCards(cards, { mode: 'overview' }).map(c => c.id),
+        players: Object.fromEntries(
+          pids.map(pid => [
+            String(pid),
+            selectCards(cards, { mode: 'player', participantId: pid }).map(c => c.id)
+          ])
+        )
+      }
+    })
+  ) as P2Expected
 }
 
 describe('parity golden', () => {
@@ -93,24 +222,54 @@ describe('parity golden', () => {
     expect(process.env.PARITY_OUT, '需设 PARITY_OUT').toBeTruthy()
     const inDir = path.resolve(process.env.PARITY_IN as string)
     const outDir = path.resolve(process.env.PARITY_OUT as string)
+    const fromGolden = process.env.PARITY_FROM === 'golden'
     await loadChampionNames()
     fs.mkdirSync(outDir, { recursive: true })
 
     const files = fs
       .readdirSync(inDir)
-      .filter(f => f.endsWith('.json') && f !== 'champions.json' && !f.endsWith('.golden.json'))
+      .filter(f =>
+        fromGolden
+          ? f.endsWith('.golden.json')
+          : f.endsWith('.json') && f !== 'champions.json' && !f.endsWith('.golden.json')
+      )
       .sort()
     let written = 0
+    let cardCount = 0
     const failed: string[] = []
     for (const file of files) {
-      const name = file.replace(/\.json$/, '')
+      const name = file.replace(fromGolden ? /\.golden\.json$/ : /\.json$/, '')
       try {
-        const { game, slim } = JSON.parse(fs.readFileSync(path.join(inDir, file), 'utf8')) as {
+        const raw = JSON.parse(fs.readFileSync(path.join(inDir, file), 'utf8'))
+        const { game, slim } = (fromGolden ? raw.input : raw) as {
           game: Game
           slim?: SlimTimeline | null
         }
         const remapped = slim ? remapTimeline(slim, buildPuuidMap(game)) : null
+        setShimF1(false)
         const snapshot = buildMatchSnapshot(game, undefined, remapped)
+        let shimmed: MatchSnapshot
+        setShimF1(true)
+        try {
+          shimmed = buildMatchSnapshot(game, undefined, remapped)
+        } finally {
+          setShimF1(false)
+        }
+        if (
+          game.queueId !== 400 &&
+          JSON.stringify(p1Subset(shimmed)) !== JSON.stringify(p1Subset(snapshot))
+        ) {
+          throw new Error('F1 垫片改动了非 400 局的快照')
+        }
+        if (
+          game.queueId !== 400 &&
+          JSON.stringify([shimmed.timeline?.cards, shimmed.timeline?.teamContext]) !==
+            JSON.stringify([snapshot.timeline?.cards, snapshot.timeline?.teamContext])
+        ) {
+          throw new Error('F1 垫片改动了非 400 局的时间线卡片或队伍上下文')
+        }
+        const p2 = p2Expected(game, remapped, shimmed)
+        cardCount += p2.timelineCards?.length ?? 0
         const golden = {
           version: GOLDEN_VERSION,
           kind: 'lcu',
@@ -122,7 +281,7 @@ describe('parity golden', () => {
             spellNames: SPELL_NAMES,
             spellFallback: SPELL_FALLBACK_NAME
           },
-          expected: { snapshot: p1Subset(snapshot), remappedTimeline: remapped }
+          expected: { snapshot: p1Subset(snapshot), remappedTimeline: remapped, ...p2 }
         }
         fs.writeFileSync(path.join(outDir, `${name}.golden.json`), JSON.stringify(golden))
         written++
@@ -131,7 +290,7 @@ describe('parity golden', () => {
       }
     }
     console.log(
-      `写出 ${written} 份黄金，失败 ${failed.length}${failed.length ? '：' + failed.join('；') : ''}`
+      `写出 ${written} 份黄金（时间线卡片共 ${cardCount} 张），失败 ${failed.length}${failed.length ? '：' + failed.join('；') : ''}`
     )
     expect(failed).toEqual([])
     expect(written).toBeGreaterThan(0)

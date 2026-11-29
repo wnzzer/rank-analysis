@@ -3,7 +3,7 @@
 //! P1 对外入口 [`build_snapshot`]。序列化字段名与 TS 一致（camelCase），与
 //! `scripts/parity/golden.eval.ts` 的 P1 子集逐字段对拍：
 //! - 在内：gameId / queueName / queueId / gameMode / mapId / durationSeconds / modeContext / teams / players
-//! - 延后：`timeline`（卡片与队伍上下文 P2；阵亡归责与时间线指标 P3）
+//! - 另算：`timeline` 的卡片与队伍上下文由 `timeline::build_snapshot_timeline`（P2）给出；阵亡归责与时间线指标 P3
 //! - 不在本子项目：`players[].recentProfile`（仅 AI 提示词路径传 profileMap 时有值）
 
 use std::collections::HashMap;
