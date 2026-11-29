@@ -70,6 +70,7 @@ pub fn losses_after_death(tl: &SlimTimeline, victim_team_id: i64, ms: i64) -> Ve
 }
 
 /// 阵亡后同一窗口内己方拿到的资源 / 建筑数（TS `gainsAfterDeath`：己方拿的大型野怪、对面被推的建筑）。
+/// 与 `losses_after_death` 按事件类型互补，但不构成划分：`killer_team_id` 既非己方也非对方（中立 / 未知）的大型野怪，对 losses 记一次、对 gains 不记（同 TS）
 /// 用于 P3 识别「被多人包抄、队友趁机换资源」；卡片层自己不用
 pub fn gains_after_death(tl: &SlimTimeline, victim_team_id: i64, ms: i64) -> usize {
     let mut n = 0;
@@ -229,7 +230,7 @@ mod tests {
             .collect()
     }
 
-    /// 一次击杀；bounty 不参与卡片计算，固定 0
+    /// 一次击杀；bounty 不参与卡片计算，取 TS 夹具值 300
     fn kill(
         killer_id: i64,
         victim_id: i64,
@@ -245,7 +246,7 @@ mod tests {
             assisting: assisting.to_vec(),
             x,
             y,
-            bounty: 0,
+            bounty: 300,
             shutdown_bounty,
             damage_received,
         }
@@ -383,7 +384,7 @@ mod tests {
         );
     }
 
-    /// Rust 新增（P3 依赖）：gains / losses 同窗口 (ms, ms+60000]，口径互补
+    /// Rust 新增（P3 依赖）：gains / losses 同窗口 (ms, ms+60000]，按事件类型互补（非划分，见 `gains_after_death` 文档）
     #[test]
     fn should_count_gains_and_losses_in_the_same_window() {
         let elite =
@@ -427,5 +428,34 @@ mod tests {
             losses_after_death(&tl, 100, 30000),
             vec!["大龙".to_string(), "中路水晶".to_string()]
         );
+    }
+
+    /// Rust 新增（P3 依赖）：窗口上界闭、下界开；中立 killer_team_id 的野怪只计 losses
+    #[test]
+    fn should_use_closed_upper_and_open_lower_window_bounds() {
+        let elite = |timestamp: i64, killer_team_id: i64| SlimEvent::EliteMonsterKill {
+            timestamp,
+            killer_id: 1,
+            killer_team_id,
+            monster_type: "DRAGON".to_string(),
+            monster_sub_type: String::new(),
+            x: 0,
+            y: 0,
+        };
+        // 恰在 ms + 60000：窗口内
+        let tl = timeline(vec![], vec![elite(90000, 100), elite(90000, 200)]);
+        assert_eq!(gains_after_death(&tl, 100, 30000), 1);
+        assert_eq!(
+            losses_after_death(&tl, 100, 30000),
+            vec!["小龙".to_string()]
+        );
+        // 恰在 ms：窗口外
+        let tl = timeline(vec![], vec![elite(30000, 100), elite(30000, 200)]);
+        assert_eq!(gains_after_death(&tl, 100, 30000), 0);
+        assert!(losses_after_death(&tl, 100, 30000).is_empty());
+        // 中立 / 未知队伍：losses 记、gains 不记
+        let tl = timeline(vec![], vec![elite(40000, 0)]);
+        assert_eq!(gains_after_death(&tl, 100, 30000), 0);
+        assert_eq!(losses_after_death(&tl, 100, 30000).len(), 1);
     }
 }

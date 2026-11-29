@@ -326,4 +326,80 @@ mod tests {
         assert_eq!((fights[0].start, fights[0].end), (100000, 110000));
         assert_eq!((fights[0].x, fights[0].y), (5007.0, 10471.0));
     }
+
+    /// 全员远离 (0,0)，仅 `near` 指定的玩家站到给定坐标
+    fn far_frames(near: &[(i64, i64, i64)]) -> Vec<SlimFrame> {
+        [60000, 120000]
+            .into_iter()
+            .map(|t| {
+                let mut ps: Vec<_> = (1..=10).map(|p| at(p, 14000, 14000)).collect();
+                for &(pid, x, y) in near {
+                    ps[(pid - 1) as usize] = at(pid, x, y);
+                }
+                frame(t, ps)
+            })
+            .collect()
+    }
+
+    fn kill_at(timestamp: i64, victim_id: i64, x: i64, y: i64) -> SlimEvent {
+        SlimEvent::ChampionKill {
+            timestamp,
+            killer_id: 1,
+            victim_id,
+            assisting: vec![],
+            x,
+            y,
+            bounty: 300,
+            shutdown_bounty: 0,
+            damage_received: vec![],
+        }
+    }
+
+    /// Rust 新增（P3 依赖）：相邻击杀恰隔 20000ms 不拆链
+    #[test]
+    fn should_not_split_when_kill_gap_is_exactly_chain_gap() {
+        let fights = cluster_fights(&input(timeline(
+            frames(),
+            vec![
+                kill_at(100000, 6, 0, 0),
+                kill_at(120000, 7, 0, 0),
+                kill_at(140000, 8, 0, 0),
+            ],
+        )));
+        assert_eq!(fights.len(), 1);
+        assert_eq!(fights[0].kills.len(), 3);
+    }
+
+    /// Rust 新增（P3 依赖）：击杀距质心恰 2500 不拆（(1500,2000) 偏移，hypot 恰为 2500）
+    #[test]
+    fn should_not_split_when_centroid_distance_is_exactly_fight_radius() {
+        let fights = cluster_fights(&input(timeline(
+            frames(),
+            vec![
+                kill_at(100000, 6, 0, 0),
+                kill_at(105000, 7, 0, 0),
+                kill_at(110000, 8, 1500, 2000),
+            ],
+        )));
+        assert_eq!(fights.len(), 1);
+        assert_eq!(fights[0].kills.len(), 3);
+    }
+
+    /// Rust 新增（P3 依赖）：距质心恰 2500 的名册玩家算参战；略远（约 2500.4）算缺席
+    #[test]
+    fn should_count_a_roster_player_exactly_at_fight_radius_as_present() {
+        let i = input(timeline(
+            far_frames(&[(3, 1500, 2000), (4, 1501, 2000)]),
+            vec![
+                kill_at(100000, 6, 0, 0),
+                kill_at(105000, 7, 0, 0),
+                kill_at(110000, 8, 0, 0),
+            ],
+        ));
+        let fights = cluster_fights(&i);
+        assert_eq!(fights.len(), 1);
+        let present = fight_presence(&i, &fights[0]);
+        assert!(present.contains(&3), "{present:?}");
+        assert!(!present.contains(&4), "{present:?}");
+    }
 }
