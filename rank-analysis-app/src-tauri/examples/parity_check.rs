@@ -64,35 +64,43 @@ fn short(v: &Value) -> String {
     }
 }
 
+/// 汇总行的键后缀：按登记号（或登记外）分行，同一路径上登记内与登记外的差异绝不合并
+///
+/// 行的 `registered` 取首个差异；若不分行，一局登记内的差异会把后续同路径的登记外差异
+/// 一并算作登记内，CLI 就会误报通过
+fn row_suffix(d: &Diff) -> String {
+    match d.registered {
+        Some(id) => format!(" [{id}]"),
+        None => " 〔登记外〕".to_string(),
+    }
+}
+
 fn record(by_path: &mut BTreeMap<String, PathStat>, game: &str, d: &Diff) {
-    let entry = by_path
-        .entry(normalize_path(&d.path))
-        .or_insert_with(|| PathStat {
-            count: 0,
-            registered: d.registered,
-            example: if is_sensitive_path(&d.path) {
-                format!("{game} {} TS=<redacted> Rust=<redacted>", d.path)
-            } else {
-                format!(
-                    "{game} {} TS={} Rust={}",
-                    d.path,
-                    short(&d.expected),
-                    short(&d.actual)
-                )
-            },
-        });
+    let key = format!("{}{}", normalize_path(&d.path), row_suffix(d));
+    let entry = by_path.entry(key).or_insert_with(|| PathStat {
+        count: 0,
+        registered: d.registered,
+        example: if is_sensitive_path(&d.path) {
+            format!("{game} {} TS=<redacted> Rust=<redacted>", d.path)
+        } else {
+            format!(
+                "{game} {} TS={} Rust={}",
+                d.path,
+                short(&d.expected),
+                short(&d.actual)
+            )
+        },
+    });
     entry.count += 1;
 }
 
 /// 阶段差异：键加「<编号> 阶段」前缀，与 TS 对 R₀ 的差异分开汇总
 fn record_stage(by_path: &mut BTreeMap<String, PathStat>, game: &str, stage: &str, d: &Diff) {
-    // 登记外的差异单独成行，不与同路径的登记内差异混在一起（否则行的「登记」状态取决于谁先出现）
-    let unreg = if d.registered.is_none() {
-        " 〔登记外〕"
-    } else {
-        ""
-    };
-    let key = format!("<{stage} 阶段> {}{unreg}", normalize_path(&d.path));
+    let key = format!(
+        "<{stage} 阶段> {}{}",
+        normalize_path(&d.path),
+        row_suffix(d)
+    );
     let entry = by_path.entry(key).or_insert_with(|| PathStat {
         count: 0,
         registered: d.registered,
@@ -263,6 +271,32 @@ mod tests {
         assert_eq!(golden_exit_code(0, 0, 3, true), 0);
         assert_eq!(golden_exit_code(1, 0, 3, true), 1);
         assert_eq!(golden_exit_code(0, 1, 0, true), 1);
+    }
+
+    #[test]
+    fn should_not_merge_unregistered_diff_into_registered_row_on_same_path() {
+        let diff = |registered| Diff {
+            path: "snapshot.players[3].teamPosition".to_string(),
+            expected: json!("TOP"),
+            actual: json!("MIDDLE"),
+            registered,
+        };
+        for stage in [None, Some("P3-L1")] {
+            let mut by_path = BTreeMap::new();
+            for d in [diff(Some("P1-F1")), diff(None)] {
+                match stage {
+                    None => record(&mut by_path, "g", &d),
+                    Some(st) => record_stage(&mut by_path, "g", st, &d),
+                }
+            }
+            let unregistered: usize = by_path
+                .values()
+                .filter(|s| s.registered.is_none())
+                .map(|s| s.count)
+                .sum();
+            assert_eq!(by_path.len(), 2, "登记内与登记外必须分两行");
+            assert_eq!(unregistered, 1);
+        }
     }
 
     #[test]

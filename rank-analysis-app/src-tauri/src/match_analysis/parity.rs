@@ -739,10 +739,17 @@ fn p3_l1_recomputed(v: &StageValues<'_>) -> Option<(&'static str, &'static str, 
 /// P3-L1 逐人校验：R_k 里每个人的标签都必须等于按 R_k 自己的分数重算的新标签；不符（含无法重算）记为登记表外差异，
 /// 路径 `scores[i].label<未按新规则重算>`，`expected` 为重算值（无法重算为 null）
 fn p3_l1_verify(roots: &[(&str, &Value)]) -> Vec<Diff> {
-    let Some(scores) = root(roots, "scores").and_then(Value::as_array) else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
+    // v3 黄金恒有 scores 数组；缺失时不能静默放过逐人校验
+    let Some(scores) = root(roots, "scores").and_then(Value::as_array) else {
+        push_diff(
+            &mut out,
+            "scores<未按新规则重算>".to_string(),
+            Value::from("array"),
+            Value::Null,
+        );
+        return out;
+    };
     for (i, s) in scores.iter().enumerate() {
         let recomputed = s["participantId"]
             .as_i64()
