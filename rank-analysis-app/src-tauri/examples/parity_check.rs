@@ -1,4 +1,4 @@
-//! 整局黄金对拍：逐局比较 Rust `build_snapshot` 与 TS 黄金输出（子项目 2 删除）。
+//! 整局黄金对拍：逐局比较 Rust `build_snapshot`（v2 起含时间线卡片 / 队伍上下文 / 选卡）与 TS 黄金输出（子项目 2 删除）。
 //!
 //! 用法（在 src-tauri/ 下）：
 //!   cargo run --example parity_check -- <黄金目录>
@@ -114,6 +114,7 @@ fn golden_dir(dir: &Path) -> i32 {
 
     let mut by_path: BTreeMap<String, PathStat> = BTreeMap::new();
     let (mut clean, mut errors) = (0usize, entry_errors);
+    let (mut p2_games, mut p2_cards) = (0usize, 0usize);
     for file in &files {
         let report = std::fs::read_to_string(file)
             .map_err(|e| e.to_string())
@@ -123,6 +124,10 @@ fn golden_dir(dir: &Path) -> i32 {
             Ok(r) => {
                 if r.diffs.is_empty() {
                     clean += 1;
+                }
+                if let Some(n) = r.timeline_cards {
+                    p2_games += 1;
+                    p2_cards += n;
                 }
                 for d in &r.diffs {
                     record(&mut by_path, &r.name, d);
@@ -149,6 +154,7 @@ fn golden_dir(dir: &Path) -> i32 {
         "对拍 {} 局：完全一致 {clean}，解析失败 {errors}；登记内差异 {registered}，登记外差异 {unregistered}",
         files.len()
     );
+    println!("时间线卡片对拍 {p2_games} 局，共 {p2_cards} 张");
     for (path, s) in &by_path {
         println!(
             "  [{}] {path} ×{}  例：{}",

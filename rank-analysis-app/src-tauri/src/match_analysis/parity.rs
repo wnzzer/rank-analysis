@@ -2,7 +2,9 @@
 //!
 //! 黄金文件由 `scripts/parity/golden.eval.ts` 用现有 TS 生成：
 //! `{ version, kind: "lcu", name, input: { game, slim, championNames, spellNames, spellFallback },
-//! expected: { snapshot, remappedTimeline } }`。
+//! expected: { snapshot, remappedTimeline, timelineCards, teamContext, cardSelection } }`。
+//! v1 只有 `snapshot` / `remappedTimeline`；v2（P2）追加后三个键，由生成器在 P1-F1 / P1-F4 修复垫片下产出，
+//! 所以卡片层不需要登记项。两种版本都接受，v1 只比 P1 部分。
 //!
 //! 比对规则：数值 |差| ≤ [`NUM_TOLERANCE`]；字符串 / 布尔完全一致；数组等长且逐项按序比较；
 //! 对象取键并集、缺键视同 `null`（TS `JSON.stringify` 会丢掉 undefined 字段）。
@@ -10,14 +12,19 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::input::{from_lcu, LcuGame, NameTable};
 use super::snapshot::build_snapshot;
+use super::timeline::{build_snapshot_timeline, select_cards, ReviewMode, TimelineCard};
 use crate::lcu::api::timeline::SlimTimeline;
 
 /// 黄金格式版本（与 `scripts/parity/golden.eval.ts` 的 `GOLDEN_VERSION` 同步）
-pub const GOLDEN_VERSION: u64 = 1;
+pub const GOLDEN_VERSION: u64 = 2;
+/// 仍接受的最低版本：v1 黄金只比 P1 部分
+pub const MIN_GOLDEN_VERSION: u64 = 1;
+/// v2 黄金 `expected` 里 P2 追加的三个键（缺一即报错）
+pub const P2_KEYS: [&str; 3] = ["timelineCards", "teamContext", "cardSelection"];
 /// 数值对拍容差（绝对差）
 pub const NUM_TOLERANCE: f64 = 1e-9;
 
@@ -194,14 +201,18 @@ pub const EXPECTED_DIFFS: &[ExpectedDiff] = &[ExpectedDiff {
 
 /// 差异示例里该路径的取值是否含个人信息（名字 / puuid），须脱敏后再打印
 ///
-/// 命中规则：路径以 `.name` / `.opponentName` 结尾，或最后一段（去掉下标）含 `Name` / `puuid`（不分大小写）
+/// 命中规则：路径以 `.name` / `.opponentName` 结尾，或最后一段（去掉下标）含 `Name` / `puuid`（不分大小写）；
+/// 或在 `timelineCards` 下且取值可能含卡片文本（死亡卡写玩家名）：`timelineCards` 本身、`.text`、以 `]` 结尾的整元素
 pub fn is_sensitive_path(path: &str) -> bool {
     let last = path.rsplit('.').next().unwrap_or(path);
     let last = last.split('[').next().unwrap_or(last).to_lowercase();
+    let card_text = path.starts_with("timelineCards")
+        && (path == "timelineCards" || path.ends_with(".text") || path.ends_with(']'));
     path.ends_with(".name")
         || path.ends_with(".opponentName")
         || last.contains("name")
         || last.contains("puuid")
+        || card_text
 }
 
 /// 一处差异；`registered` 为命中的登记编号
@@ -214,10 +225,13 @@ pub struct Diff {
 }
 
 /// 一局的比对结果
+///
+/// - `timeline_cards`: v2 黄金里比对过的 TS 卡片张数；v1 黄金或 TS 无卡片（`null`）时为 `None`
 #[derive(Debug, Clone, PartialEq)]
 pub struct GoldenReport {
     pub name: String,
     pub diffs: Vec<Diff>,
+    pub timeline_cards: Option<usize>,
 }
 
 impl GoldenReport {
@@ -369,6 +383,23 @@ pub fn diff_json(path: &str, expected: &Value, actual: &Value, out: &mut Vec<Dif
     }
 }
 
+/// v2 `expected.cardSelection` 的 Rust 侧：整局选卡 id、每名玩家的单人选卡 id（键为 pid 字符串）
+fn card_selection_value(cards: &[TimelineCard], pids: &[i64]) -> Value {
+    let ids =
+        |list: Vec<&TimelineCard>| -> Value { list.into_iter().map(|c| c.id.clone()).collect() };
+    let mut players = serde_json::Map::new();
+    for &pid in pids {
+        players.insert(
+            pid.to_string(),
+            ids(select_cards(cards, ReviewMode::Player, Some(pid))),
+        );
+    }
+    json!({
+        "overview": ids(select_cards(cards, ReviewMode::Overview, None)),
+        "players": players,
+    })
+}
+
 /// `{ "<id>": "<名>" }` → id→名表（英雄名与技能名同形）
 fn parse_name_map(label: &str, v: &Value) -> Result<HashMap<i64, String>, String> {
     let Some(map) = v.as_object() else {
@@ -385,23 +416,31 @@ fn parse_name_map(label: &str, v: &Value) -> Result<HashMap<i64, String>, String
 }
 
 /// 对一份黄金跑 Rust 并比对：`from_lcu` → `build_snapshot` 对 `expected.snapshot`，
-/// `MatchInput.timeline`（Rust remap 结果）对 `expected.remappedTimeline`。
+/// `MatchInput.timeline`（Rust remap 结果）对 `expected.remappedTimeline`；
+/// v2 起再用 `build_snapshot_timeline` 对 `expected.timelineCards` / `teamContext` / `cardSelection`
+/// （Rust 返回 `None` 时三者都按 `null` 比）。
 /// 名称表完全取自黄金（`championNames` / `spellNames` / `spellFallback`），不用 Rust 内置表；
 /// `me_puuid` 取输入里的战绩查询对象（[`LcuGame::queried_puuid`]，即 app 调用方将传入的值），
 /// 不看 TS 结果，所以 isMe 的任何分歧都会以登记表外差异暴露。
 ///
 /// # 错误
-/// 版本不符、kind 不是 `lcu`、输入解析失败
+/// 版本不在 [`MIN_GOLDEN_VERSION`]..=[`GOLDEN_VERSION`]、kind 不是 `lcu`、v2 缺 [`P2_KEYS`] 之一、输入解析失败
 pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
     let name = golden["name"].as_str().unwrap_or("?").to_string();
     let version = golden["version"].as_u64().unwrap_or(0);
-    if version != GOLDEN_VERSION {
+    if !(MIN_GOLDEN_VERSION..=GOLDEN_VERSION).contains(&version) {
         return Err(format!(
-            "{name}: 黄金版本 {version} ≠ {GOLDEN_VERSION}，请重新生成"
+            "{name}: 黄金版本 {version} 不在 {MIN_GOLDEN_VERSION}..={GOLDEN_VERSION} 内，请重新生成"
         ));
     }
     if golden["kind"] != "lcu" {
         return Err(format!("{name}: 不支持的 kind {}", golden["kind"]));
+    }
+    let expected = &golden["expected"];
+    if version >= 2 {
+        if let Some(key) = P2_KEYS.iter().find(|k| expected.get(**k).is_none()) {
+            return Err(format!("{name}: v{version} 黄金缺 expected.{key}"));
+        }
     }
     let input = &golden["input"];
     let game: LcuGame = serde_json::from_value(input["game"].clone())
@@ -419,25 +458,61 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
     );
 
     let match_input = from_lcu(&game, slim.as_ref(), &names, game.queried_puuid());
-    let snapshot = serde_json::to_value(build_snapshot(&match_input))
-        .map_err(|e| format!("{name}: 快照序列化失败: {e}"))?;
+    let snap = build_snapshot(&match_input);
+    let snapshot =
+        serde_json::to_value(&snap).map_err(|e| format!("{name}: 快照序列化失败: {e}"))?;
     let remapped = serde_json::to_value(&match_input.timeline)
         .map_err(|e| format!("{name}: 时间线序列化失败: {e}"))?;
 
     let mut diffs = Vec::new();
-    diff_json(
-        "snapshot",
-        &golden["expected"]["snapshot"],
-        &snapshot,
-        &mut diffs,
-    );
+    diff_json("snapshot", &expected["snapshot"], &snapshot, &mut diffs);
     diff_json(
         "remappedTimeline",
-        &golden["expected"]["remappedTimeline"],
+        &expected["remappedTimeline"],
         &remapped,
         &mut diffs,
     );
-    let roots = [("snapshot", &snapshot), ("remappedTimeline", &remapped)];
+
+    // P2（v2 起）：卡片、队伍上下文、选卡；Rust 无卡片时三者都是 null，对应 TS 的 null
+    let (mut cards, mut team_context, mut selection) = (Value::Null, Value::Null, Value::Null);
+    let mut timeline_cards = None;
+    if version >= 2 {
+        if let Some(t) = build_snapshot_timeline(&match_input, &snap) {
+            let pids: Vec<i64> = snap.players.iter().map(|p| p.participant_id).collect();
+            cards = serde_json::to_value(&t.cards)
+                .map_err(|e| format!("{name}: 卡片序列化失败: {e}"))?;
+            team_context = serde_json::to_value(&t.team_context)
+                .map_err(|e| format!("{name}: 队伍上下文序列化失败: {e}"))?;
+            selection = card_selection_value(&t.cards, &pids);
+        }
+        timeline_cards = expected["timelineCards"].as_array().map(Vec::len);
+        diff_json(
+            "timelineCards",
+            &expected["timelineCards"],
+            &cards,
+            &mut diffs,
+        );
+        diff_json(
+            "teamContext",
+            &expected["teamContext"],
+            &team_context,
+            &mut diffs,
+        );
+        diff_json(
+            "cardSelection",
+            &expected["cardSelection"],
+            &selection,
+            &mut diffs,
+        );
+    }
+
+    let roots = [
+        ("snapshot", &snapshot),
+        ("remappedTimeline", &remapped),
+        ("timelineCards", &cards),
+        ("teamContext", &team_context),
+        ("cardSelection", &selection),
+    ];
     for d in &mut diffs {
         let values = DiffValues {
             expected: &d.expected,
@@ -447,7 +522,11 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
         d.registered =
             find_expected_in(EXPECTED_DIFFS, &d.path, game.queue_id, &values).map(|e| e.id);
     }
-    Ok(GoldenReport { name, diffs })
+    Ok(GoldenReport {
+        name,
+        diffs,
+        timeline_cards,
+    })
 }
 
 #[cfg(test)]
@@ -899,6 +978,244 @@ mod tests {
                 arr.push(first);
             });
             assert_eq!(paths, vec![format!("snapshot.{key}.length")]);
+        }
+    }
+
+    /// v2 黄金 A 的 TS 卡片
+    fn golden_a_cards() -> Vec<Value> {
+        let g: Value = serde_json::from_str(GOLDEN_A).unwrap();
+        g["expected"]["timelineCards"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn should_redact_card_text_paths() {
+        for p in [
+            "timelineCards[3].text",
+            "timelineCards[3]",
+            "timelineCards",
+            "timelineCards[0].numbers[2]",
+        ] {
+            assert!(is_sensitive_path(p), "{p} 应脱敏");
+        }
+        for p in [
+            "timelineCards.length",
+            "timelineCards[3].minute",
+            "timelineCards[3].id",
+            "teamContext.4.deaths",
+            "cardSelection.players.4[0]",
+        ] {
+            assert!(!is_sensitive_path(p), "{p} 不应脱敏");
+        }
+    }
+
+    #[test]
+    fn should_detect_card_text_mutation() {
+        let paths = mutated_paths(|e| {
+            e["timelineCards"][0]["text"] = Value::from("篡改后的卡片");
+        });
+        assert_eq!(paths, vec!["timelineCards[0].text"]);
+    }
+
+    #[test]
+    fn should_detect_dropped_card() {
+        let paths = mutated_paths(|e| {
+            e["timelineCards"].as_array_mut().unwrap().pop();
+        });
+        assert_eq!(paths, vec!["timelineCards.length"]);
+    }
+
+    #[test]
+    fn should_detect_reordered_cards() {
+        let paths = mutated_paths(|e| {
+            e["timelineCards"].as_array_mut().unwrap().swap(0, 1);
+        });
+        assert!(
+            paths.contains(&"timelineCards[0].id".to_string()),
+            "{paths:?}"
+        );
+        assert!(
+            paths.contains(&"timelineCards[1].id".to_string()),
+            "{paths:?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .all(|p| p.starts_with("timelineCards[0].") || p.starts_with("timelineCards[1].")),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn should_detect_card_number_and_minute_mutations() {
+        let k = golden_a_cards()
+            .iter()
+            .position(|c| !c["numbers"].as_array().unwrap().is_empty())
+            .expect("A 至少一张卡片带数字");
+        let paths = mutated_paths(|e| {
+            let n = &mut e["timelineCards"][k]["numbers"][0];
+            *n = Value::from(n.as_f64().unwrap() + 1.0);
+        });
+        assert_eq!(paths, vec![format!("timelineCards[{k}].numbers[0]")]);
+        let paths = mutated_paths(|e| {
+            let m = &mut e["timelineCards"][0]["minute"];
+            *m = Value::from(m.as_f64().unwrap() + 1e-6);
+        });
+        assert_eq!(paths, vec!["timelineCards[0].minute"]);
+        // 容差内的浮点噪声不报
+        let paths = mutated_paths(|e| {
+            let m = &mut e["timelineCards"][0]["minute"];
+            *m = Value::from(m.as_f64().unwrap() + 1e-12);
+        });
+        assert!(paths.is_empty(), "{paths:?}");
+    }
+
+    #[test]
+    fn should_detect_team_context_mutations() {
+        let paths = mutated_paths(|e| {
+            let d = &mut e["teamContext"]["4"]["deathsAfterTeammatesDown"];
+            *d = Value::from(d.as_i64().unwrap() + 1);
+        });
+        assert_eq!(paths, vec!["teamContext.4.deathsAfterTeammatesDown"]);
+        let paths = mutated_paths(|e| {
+            e["teamContext"]["4"]["laneGoldDiff14"] = Value::Null;
+        });
+        assert_eq!(paths, vec!["teamContext.4.laneGoldDiff14"]);
+    }
+
+    #[test]
+    fn should_detect_card_selection_mutations() {
+        let paths = mutated_paths(|e| {
+            e["cardSelection"]["overview"].as_array_mut().unwrap().pop();
+        });
+        assert_eq!(paths, vec!["cardSelection.overview.length"]);
+        let paths = mutated_paths(|e| {
+            e["cardSelection"]["players"]["4"][0] = Value::from("X99");
+        });
+        assert_eq!(paths, vec!["cardSelection.players.4[0]"]);
+    }
+
+    #[test]
+    fn should_detect_nulled_timeline_cards() {
+        let paths = mutated_paths(|e| {
+            e["timelineCards"] = Value::Null;
+        });
+        assert_eq!(paths, vec!["timelineCards"]);
+    }
+
+    /// v1 黄金（无 P2 段）只比 P1 两个根，结果与 P1 期间一致
+    #[test]
+    fn should_check_only_p1_sections_of_v1_golden() {
+        let mut golden: Value = serde_json::from_str(GOLDEN_A).unwrap();
+        golden["version"] = Value::from(1);
+        let expected = golden["expected"].as_object_mut().unwrap();
+        for key in P2_KEYS {
+            expected.remove(key);
+        }
+        let report = check_golden(&golden).unwrap();
+        assert_eq!(report.timeline_cards, None);
+        assert_eq!(report.unregistered().count(), 0);
+        assert_eq!(report.diffs.len(), 16, "回归局 A 只有 P1-F3×16");
+    }
+
+    #[test]
+    fn should_reject_v2_golden_missing_p2_section() {
+        for key in P2_KEYS {
+            let mut golden: Value = serde_json::from_str(GOLDEN_A).unwrap();
+            golden["expected"].as_object_mut().unwrap().remove(key);
+            let err = check_golden(&golden).unwrap_err();
+            assert!(err.contains(key), "{err}");
+        }
+        let err = check_golden(&json!({ "version": 0, "kind": "lcu", "name": "x" })).unwrap_err();
+        assert!(err.contains("版本"), "{err}");
+    }
+
+    #[test]
+    fn should_compare_timeline_cards_in_every_committed_golden() {
+        for text in [
+            GOLDEN_A,
+            GOLDEN_B,
+            GOLDEN_A_Q400,
+            GOLDEN_A_NAMES,
+            GOLDEN_A_APP_NAMES,
+        ] {
+            let golden: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(golden["version"], Value::from(GOLDEN_VERSION));
+            let report = check_golden(&golden).unwrap();
+            let n = golden["expected"]["timelineCards"].as_array().map(Vec::len);
+            assert!(n.unwrap_or(0) > 0, "{} 没有时间线卡片", report.name);
+            assert_eq!(report.timeline_cards, n, "{}", report.name);
+            assert!(
+                report.diffs.iter().all(|d| d.path.starts_with("snapshot.")),
+                "{} 的 P2 段有差异：{:?}",
+                report.name,
+                report
+                    .diffs
+                    .iter()
+                    .filter(|d| !d.path.starts_with("snapshot."))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// F1 垫片：TS 黄金的 400 局已有对线卡与视野卡（不带垫片时 TS 按大乱斗处理、没有这两类），且 Rust 逐张一致
+    #[test]
+    fn should_reach_lane_and_vision_cards_in_queue_400_via_f1_shim() {
+        let golden: Value = serde_json::from_str(GOLDEN_A_Q400).unwrap();
+        let kinds: BTreeSet<&str> = golden["expected"]["timelineCards"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["kind"].as_str())
+            .collect();
+        assert!(
+            kinds.contains("lane") && kinds.contains("vision"),
+            "{kinds:?}"
+        );
+        assert_eq!(
+            golden["expected"]["snapshot"]["modeContext"]["hasLanes"],
+            Value::Bool(false)
+        );
+        let report = check_golden(&golden).unwrap();
+        assert_eq!(report.unregistered().count(), 0);
+    }
+
+    /// F4 垫片：缺名黄金的死亡卡里，名字已是 F4 规则的结果（与 Rust 快照名一致）
+    #[test]
+    fn should_carry_f4_names_into_death_cards() {
+        for text in [GOLDEN_A_NAMES, GOLDEN_A_APP_NAMES] {
+            let golden: Value = serde_json::from_str(text).unwrap();
+            let deaths: Vec<(i64, &str)> = golden["expected"]["timelineCards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["kind"] == "death")
+                .map(|c| {
+                    (
+                        c["subjects"][0].as_i64().unwrap(),
+                        c["text"].as_str().unwrap(),
+                    )
+                })
+                .collect();
+            for (pid, shown) in [(3, "(玩家3)"), (7, "(旧召唤师名)"), (8, "(未知玩家)")]
+            {
+                let mine: Vec<&str> = deaths
+                    .iter()
+                    .filter(|(p, _)| *p == pid)
+                    .map(|(_, t)| *t)
+                    .collect();
+                assert!(
+                    !mine.is_empty(),
+                    "{} 里 pid {pid} 没有死亡卡",
+                    golden["name"]
+                );
+                for t in mine {
+                    assert!(
+                        t.contains(shown) && !t.contains('#') && !t.contains("undefined"),
+                        "{} pid {pid}: {t}",
+                        golden["name"]
+                    );
+                }
+            }
         }
     }
 

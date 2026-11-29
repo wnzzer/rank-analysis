@@ -261,6 +261,13 @@ describe('parity golden', () => {
         ) {
           throw new Error('F1 垫片改动了非 400 局的快照')
         }
+        if (
+          game.queueId !== 400 &&
+          JSON.stringify([shimmed.timeline?.cards, shimmed.timeline?.teamContext]) !==
+            JSON.stringify([snapshot.timeline?.cards, snapshot.timeline?.teamContext])
+        ) {
+          throw new Error('F1 垫片改动了非 400 局的时间线卡片或队伍上下文')
+        }
         const p2 = p2Expected(game, remapped, shimmed)
         cardCount += p2.timelineCards?.length ?? 0
         const golden = {
