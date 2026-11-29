@@ -20,6 +20,8 @@ use super::position::TeamPosition;
 use super::snapshot::SnapshotPlayer;
 use crate::lcu::api::timeline::SlimTimeline;
 
+pub mod death;
+pub mod fight;
 pub mod geometry;
 pub mod labels;
 pub mod lane;
