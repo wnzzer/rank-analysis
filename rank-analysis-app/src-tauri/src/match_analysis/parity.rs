@@ -198,59 +198,81 @@ fn p2_f1_vision_card_of_unmapped_player(v: &DiffValues<'_>) -> bool {
 /// P2-F1 比对前预处理：从 TS 卡片里摘掉满足 [`p2_f1_vision_card_of_unmapped_player`] 的卡，
 /// 每张记一处差异（路径 `timelineCards[<TS 原下标>]`、Rust 侧 `null`，随后照常经登记表判定）。
 ///
-/// 有卡被摘时，按 TS 编号规则（每类按排序后次序 `V<n>`，摘卡不改变其余卡的先后）把剩余视野卡重编号，
-/// 并对 TS `cardSelection` 做同样的改名、删掉被摘卡的 id。只摘卡、不改其余卡的任何字段；
-/// 若 TS 选卡在没有这张卡时本该不同（重编号推不出的变化），会照常以登记表外差异暴露
+/// 有卡被摘时，先断言 TS 视野卡 id 按数组顺序恰为 `V1..Vn`（TS 编号规则：每类按排序后次序编号），
+/// 再把每张剩余视野卡 `Vk` 改成 `V(k - 它之前被摘掉的视野卡数)`，并对 TS `cardSelection` 做同样的改名、删掉被摘卡的 id。
+/// 只摘卡、不改其余卡的任何字段；若 TS 选卡在没有这张卡时本该不同（改名推不出的变化），会照常以登记表外差异暴露
+///
+/// # 错误
+/// 有卡要摘、但 TS 视野卡 id 不是按序连续的 `V1..Vn`（无法安全重编号）
 fn strip_p2_f1_cards(
     cards: &mut Value,
     selection: &mut Value,
     expected_roots: &[(&str, &Value)],
     actual_roots: &[(&str, &Value)],
-) -> Vec<Diff> {
+) -> Result<Vec<Diff>, String> {
     let Some(list) = cards.as_array_mut() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    let original = std::mem::take(list);
+    let strip: Vec<bool> = original
+        .iter()
+        .map(|card| {
+            p2_f1_vision_card_of_unmapped_player(&DiffValues {
+                expected: card,
+                actual: &Value::Null,
+                actual_parent: None,
+                cards: None,
+                expected_roots,
+                actual_roots,
+            })
+        })
+        .collect();
+    if !strip.contains(&true) {
+        *list = original;
+        return Ok(Vec::new());
+    }
+    let vision_ids: Vec<Option<&str>> = original
+        .iter()
+        .filter(|c| c["kind"] == "vision")
+        .map(|c| c["id"].as_str())
+        .collect();
+    let contiguous = vision_ids
+        .iter()
+        .enumerate()
+        .all(|(i, id)| *id == Some(format!("V{}", i + 1).as_str()));
+    if !contiguous {
+        return Err(format!(
+            "P2-F1 摘卡前 TS 视野卡 id 不是按序连续的 V1..V{}：{vision_ids:?}",
+            vision_ids.len()
+        ));
+    }
     let mut removed: Vec<Diff> = Vec::new();
-    let mut kept: Vec<Value> = Vec::new();
-    for (i, card) in std::mem::take(list).into_iter().enumerate() {
-        let values = DiffValues {
-            expected: &card,
-            actual: &Value::Null,
-            actual_parent: None,
-            cards: None,
-            expected_roots,
-            actual_roots,
-        };
-        if p2_f1_vision_card_of_unmapped_player(&values) {
+    let mut removed_ids: BTreeSet<String> = BTreeSet::new();
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    let (mut k, mut shift) = (0usize, 0usize);
+    for (i, (mut card, strip)) in original.into_iter().zip(strip).enumerate() {
+        let is_vision = card["kind"] == "vision";
+        if is_vision {
+            k += 1;
+        }
+        if strip {
+            removed_ids.insert(format!("V{k}"));
+            shift += 1;
             removed.push(Diff {
                 path: format!("timelineCards[{i}]"),
                 expected: card,
                 actual: Value::Null,
                 registered: None,
             });
-        } else {
-            kept.push(card);
+            continue;
         }
-    }
-    if removed.is_empty() {
-        *list = kept;
-        return removed;
-    }
-    let removed_ids: BTreeSet<String> = removed
-        .iter()
-        .filter_map(|d| d.expected["id"].as_str().map(str::to_string))
-        .collect();
-    let mut renamed: HashMap<String, String> = HashMap::new();
-    let mut n = 0;
-    for card in kept.iter_mut().filter(|c| c["kind"] == "vision") {
-        n += 1;
-        let new_id = format!("V{n}");
-        if let Some(old) = card["id"].as_str() {
-            renamed.insert(old.to_string(), new_id.clone());
+        if is_vision && shift > 0 {
+            let new_id = format!("V{}", k - shift);
+            renamed.insert(format!("V{k}"), new_id.clone());
+            card["id"] = Value::from(new_id);
         }
-        card["id"] = Value::from(new_id);
+        list.push(card);
     }
-    *list = kept;
     let rewrite = |ids: &mut Value| {
         if let Some(arr) = ids.as_array_mut() {
             *arr = std::mem::take(arr)
@@ -263,14 +285,13 @@ fn strip_p2_f1_cards(
                 .collect();
         }
     };
-    if !selection.is_object() {
-        return removed;
+    if selection.is_object() {
+        rewrite(&mut selection["overview"]);
+        if let Some(players) = selection.get_mut("players").and_then(Value::as_object_mut) {
+            players.values_mut().for_each(rewrite);
+        }
     }
-    rewrite(&mut selection["overview"]);
-    if let Some(players) = selection.get_mut("players").and_then(Value::as_object_mut) {
-        players.values_mut().for_each(rewrite);
-    }
-    removed
+    Ok(removed)
 }
 
 /// 卡片的 `numbers` 是否恰为其 `text` 的 [`extract_numbers`]（数字由文本派生，文本差异核过后数字差异随之可解释）
@@ -841,12 +862,15 @@ pub fn check_golden(golden: &Value) -> Result<GoldenReport, String> {
         expected_cards = expected["timelineCards"].clone();
         let mut expected_selection = expected["cardSelection"].clone();
         let p1_roots = [("snapshot", &snapshot), ("remappedTimeline", &remapped)];
-        diffs.extend(strip_p2_f1_cards(
-            &mut expected_cards,
-            &mut expected_selection,
-            &expected_p1_roots,
-            &p1_roots,
-        ));
+        diffs.extend(
+            strip_p2_f1_cards(
+                &mut expected_cards,
+                &mut expected_selection,
+                &expected_p1_roots,
+                &p1_roots,
+            )
+            .map_err(|e| format!("{name}: {e}"))?,
+        );
         diff_json("timelineCards", &expected_cards, &cards, &mut diffs);
         diff_json(
             "teamContext",
@@ -1735,6 +1759,24 @@ mod tests {
         }
     }
 
+    /// 要摘卡但 TS 视野卡 id 不是按序连续的 V1..Vn 时，比对直接报错，不猜编号
+    #[test]
+    fn should_fail_loudly_on_non_contiguous_vision_ids() {
+        for (k, id) in [(9, "V99"), (1, "V3")] {
+            let mut golden: Value = serde_json::from_str(GOLDEN_A_REMAP_MISS).unwrap();
+            let card = golden["expected"]["timelineCards"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .filter(|c| c["kind"] == "vision")
+                .nth(k)
+                .unwrap();
+            card["id"] = Value::from(id);
+            let err = check_golden(&golden).unwrap_err();
+            assert!(err.contains("V1..V10"), "{err}");
+        }
+    }
+
     /// TS 卡不满足 P2-F1 谓词时不摘：Rust 少的那张卡照常以登记表外的长度差暴露
     #[test]
     fn should_flag_vision_card_kept_for_unmapped_player() {
@@ -1762,7 +1804,7 @@ mod tests {
         let mut cards = g["expected"]["timelineCards"].clone();
         let mut selection = g["expected"]["cardSelection"].clone();
         let roots = [("snapshot", snapshot), ("remappedTimeline", tl)];
-        let removed = strip_p2_f1_cards(&mut cards, &mut selection, &roots, &roots);
+        let removed = strip_p2_f1_cards(&mut cards, &mut selection, &roots, &roots).unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].expected["id"], "V7");
         let vision: Vec<(&str, i64)> = cards
@@ -1815,7 +1857,7 @@ mod tests {
             ("snapshot", &g["expected"]["snapshot"]),
             ("remappedTimeline", &g["expected"]["remappedTimeline"]),
         ];
-        let removed = strip_p2_f1_cards(&mut cards, &mut selection, &roots, &roots);
+        let removed = strip_p2_f1_cards(&mut cards, &mut selection, &roots, &roots).unwrap();
         assert!(removed.is_empty());
         assert_eq!(cards, g["expected"]["timelineCards"]);
         assert_eq!(selection, g["expected"]["cardSelection"]);
