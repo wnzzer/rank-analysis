@@ -15,6 +15,7 @@
  * - PARITY_SGP_FROM_LCU=<LCU 黄金文件>：由其 input.game 的终局字段拼 SUMMARY（分路取 expected.snapshot 的 TS 分路）、
  *   expected.remappedTimeline 作 slim；名 = <LCU 黄金名>-sgp（入库匿名回归局专用）
  * - PARITY_FROM=golden + PARITY_IN=<目录>：只读其中 kind 为 sgp 的 *.golden.json，按 input 重新生成
+ * - PARITY_NULL_SLIM=1：与 PARITY_SGP_FROM_LCU 合用，slim 置 null、名字加 -notl 后缀（无时间线评分分支黄金，如 regression-a-sgp-notl）
  *
  * 用法（在 rank-analysis-app/ 下）：
  *   PARITY_SGP_RAW=scripts/baseline/raw PARITY_OUT=<输出目录> \
@@ -237,6 +238,9 @@ describe('sgp parity golden', () => {
       inputs = fromSgpGoldens(path.resolve(process.env.PARITY_IN as string))
     } else if (process.env.PARITY_SGP_FROM_LCU) {
       inputs = [fromLcuGolden(path.resolve(process.env.PARITY_SGP_FROM_LCU))]
+      if (process.env.PARITY_NULL_SLIM === '1') {
+        inputs = inputs.map(i => ({ ...i, name: `${i.name}-notl`, slim: null }))
+      }
     } else {
       expect(
         process.env.PARITY_SGP_RAW,

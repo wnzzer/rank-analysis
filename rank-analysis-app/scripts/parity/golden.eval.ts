@@ -18,6 +18,7 @@
  * 输入（PARITY_IN）：
  * - 默认：除 champions.json 与 *.golden.json 外的 *.json，每个 { game, slim }（回归 fixture、dump_parity_corpus 导出）
  * - PARITY_FROM=golden：只读 kind 为 lcu 的 *.golden.json，取其 input.game / input.slim（入库派生黄金的再生成；sgp 黄金由 sgpGolden.eval.ts 负责）
+ * - PARITY_NULL_SLIM=1：把每局 slim 置 null 并给名字加 -notl 后缀（无时间线评分分支黄金，如 regression-a-notl）
  * 英雄名：PARITY_IN/champions.json（[{ value, label }]）存在时用它，否则合成「测试英雄<id>」。
  *
  * 用法（在 rank-analysis-app/ 下）：
@@ -270,7 +271,9 @@ describe('parity golden', () => {
     let skippedNonLcu = 0
     const failed: string[] = []
     for (const file of files) {
-      const name = file.replace(fromGolden ? /\.golden\.json$/ : /\.json$/, '')
+      const nullSlim = process.env.PARITY_NULL_SLIM === '1'
+      const name =
+        file.replace(fromGolden ? /\.golden\.json$/ : /\.json$/, '') + (nullSlim ? '-notl' : '')
       try {
         const raw = JSON.parse(fs.readFileSync(path.join(inDir, file), 'utf8'))
         if (fromGolden && raw.kind !== 'lcu') {
@@ -281,7 +284,7 @@ describe('parity golden', () => {
           game: Game
           slim?: SlimTimeline | null
         }
-        const remapped = slim ? remapTimeline(slim, buildPuuidMap(game)) : null
+        const remapped = slim && !nullSlim ? remapTimeline(slim, buildPuuidMap(game)) : null
         setShimF1(false)
         const snapshot = buildMatchSnapshot(game, undefined, remapped)
         let shimmed: MatchSnapshot
@@ -317,7 +320,7 @@ describe('parity golden', () => {
           name,
           input: {
             game,
-            slim: slim ?? null,
+            slim: nullSlim ? null : (slim ?? null),
             championNames: championNames(game),
             spellNames: SPELL_NAMES,
             spellFallback: SPELL_FALLBACK_NAME

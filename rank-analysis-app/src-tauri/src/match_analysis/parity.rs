@@ -1033,6 +1033,12 @@ mod tests {
     /// 由回归局 A 合成的 SGP 评分黄金（SUMMARY 取 LCU 终局字段、分路取 TS 快照分路，slim 取 remap 后时间线），TS 实生成
     const GOLDEN_A_SGP: &str =
         include_str!("../../tests/fixtures/parity/regression-a-sgp.golden.json");
+    /// 回归局 A 去掉时间线（slim: null）的 LCU 黄金，覆盖无时间线评分分支（`|notl` 阈值、P20 罪行截断、deaths/timeline 为 None），TS 实生成
+    const GOLDEN_A_NOTL: &str =
+        include_str!("../../tests/fixtures/parity/regression-a-notl.golden.json");
+    /// 回归局 A 的无时间线 SGP 评分黄金（slim: null），TS 实生成
+    const GOLDEN_A_SGP_NOTL: &str =
+        include_str!("../../tests/fixtures/parity/regression-a-sgp-notl.golden.json");
 
     fn diffs(expected: Value, actual: Value) -> Vec<Diff> {
         let mut out = Vec::new();
@@ -2119,6 +2125,8 @@ mod tests {
             GOLDEN_A_APP_NAMES,
             GOLDEN_A_REMAP_MISS,
             GOLDEN_A_SGP,
+            GOLDEN_A_NOTL,
+            GOLDEN_A_SGP_NOTL,
         ] {
             let golden: Value = serde_json::from_str(text).unwrap();
             assert_eq!(golden["version"], Value::from(GOLDEN_VERSION));
@@ -2130,13 +2138,19 @@ mod tests {
                 .filter(|d| P3_KEYS.iter().any(|k| d.path.starts_with(k)))
                 .collect();
             assert!(p3.is_empty(), "{} 的 P3 段有差异：{p3:?}", report.name);
-            assert!(
-                golden["expected"]["deaths"]
-                    .as_array()
-                    .is_some_and(|d| !d.is_empty()),
-                "{} 没有阵亡归责",
-                report.name
-            );
+            if report.name.ends_with("-notl") {
+                // 无时间线黄金：deaths / metrics 为 null，评分走 `|notl` 分支
+                assert!(golden["expected"]["deaths"].is_null(), "{}", report.name);
+                assert!(golden["expected"]["metrics"].is_null(), "{}", report.name);
+            } else {
+                assert!(
+                    golden["expected"]["deaths"]
+                        .as_array()
+                        .is_some_and(|d| !d.is_empty()),
+                    "{} 没有阵亡归责",
+                    report.name
+                );
+            }
         }
     }
 
@@ -2233,6 +2247,36 @@ mod tests {
         golden["version"] = Value::from(2);
         let err = check_golden(&golden).unwrap_err();
         assert!(err.contains("sgp"), "{err}");
+    }
+
+    #[test]
+    fn should_match_ts_golden_regression_a_notl() {
+        assert_registered_exactly(GOLDEN_A_NOTL, &[("P1-F3", 16)]);
+    }
+
+    #[test]
+    fn should_match_ts_golden_regression_a_sgp_notl() {
+        assert_registered_exactly(GOLDEN_A_SGP_NOTL, &[]);
+    }
+
+    /// 无时间线黄金确实走了无时间线分支：输入没有时间线，评分与有时间线的回归局 A 不同（阈值 `|notl`、罪行截断）
+    #[test]
+    fn should_score_notl_goldens_with_no_timeline_branch() {
+        let tl: Value = serde_json::from_str(GOLDEN_A).unwrap();
+        let tl_sgp: Value = serde_json::from_str(GOLDEN_A_SGP).unwrap();
+        for (text, base) in [(GOLDEN_A_NOTL, &tl), (GOLDEN_A_SGP_NOTL, &tl_sgp)] {
+            let notl: Value = serde_json::from_str(text).unwrap();
+            assert!(notl["input"]["slim"].is_null(), "{}", notl["name"]);
+            let a = notl["expected"]["scores"].as_array().unwrap();
+            let b = base["expected"]["scores"].as_array().unwrap();
+            assert_eq!(a.len(), b.len());
+            let changed = a
+                .iter()
+                .zip(b)
+                .filter(|(x, y)| x["total"] != y["total"] || x["label"] != y["label"])
+                .count();
+            assert!(changed > 0, "{} 的评分与有时间线版完全相同", notl["name"]);
+        }
     }
 
     /// 两条装配同源（回归局 A、分路相同）：阵亡归责只看时间线与名册分路，SGP 黄金与 LCU 黄金的 deaths 逐条一致
