@@ -955,7 +955,7 @@ pub const STAGED_FIXES: &[StagedFix] = &[StagedFix {
     test: "labels::tests::should_*_under_p3_l1（规则本身）, labels::tests::should_pin_both_tethered_thresholds_under_p3_l1, parity::tests::should_flag_player_whose_label_failed_to_change_in_stage, score::tests::should_apply_p3_l1_only_when_fix_enabled, \
            parity::tests::should_attribute_label_changes_to_p3_l1_stage, \
            parity::tests::should_recompute_p3_l1_labels_and_reject_tampering, \
-           parity::tests::should_allow_only_listed_p3_l1_transitions",
+           parity::tests::should_allow_only_listed_p3_l1_transitions, \n           parity::tests::should_accept_dominant_only_when_recomputed_from_lane_and_gold_diff, \n           parity::tests::should_not_absorb_wrong_p3_l1_labels_in_stage_report, \n           examples/label_freq（含 should_mirror_parity_transition_whitelist）",
     affects_score: true,
 }, StagedFix {
     id: "P2-F2",

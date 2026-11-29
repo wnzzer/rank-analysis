@@ -95,6 +95,10 @@ jobs:
       - name: Run unit tests
         run: cargo test
 
+      # examples/ 里的单测（对拍、标注一致率、频率、复活核实工具）不在 cargo test 默认范围内
+      - name: Run example tests
+        run: cargo test --examples
+
   security-audit:
     name: Security Audit
     runs-on: ubuntu-latest
