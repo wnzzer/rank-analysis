@@ -316,6 +316,8 @@ pub fn scoring_inputs_from_summary(g: &SgpSummary, slim: Option<&SlimTimeline>) 
         has_lanes,
         has_item_build: true,
         map_id: if has_lanes { 11 } else { 12 },
+        // 只有卡片层读开关（P2-F2 死亡卡文本），这里只算阵亡归责与指标，不受影响
+        fixes: Fixes::ALL,
     });
     let deaths = card_input.as_ref().map(attribute_deaths);
     let metrics = match (&card_input, &deaths) {

@@ -5,13 +5,13 @@
 //! 被跳过的局按 queueId 计数输出。
 //!
 //! 用法（在 src-tauri/ 下）：
-//!   cargo run --release --example label_agreement -- <ablation 目录> [--mode sgp-inputs|app] [--fixes none|l1|all] [--expect <agree-ts.json>] [--out <结果.json>] [--baseline <之前的 --out.json>]
+//!   cargo run --release --example label_agreement -- <ablation 目录> [--mode sgp-inputs|app] [--fixes none|l1|f2|all] [--expect <agree-ts.json>] [--out <结果.json>] [--baseline <之前的 --out.json>]
 //!
 //! - `sgp-inputs`（默认）：打分输入走 `scoring_inputs_from_summary`（TS `toScoringInputs` 的镜像），与 TS 评测同口径
 //! - `app`：走 `from_sgp` + `analyze`（Rust 生产装配：分路解析、地图取 SUMMARY），只作对照
-//! - `--fixes`：修复开关，`none`（= TS 纯行为）、`all`（默认，生产）或逗号分隔的编号（`l1` / `p3-l1`）；`f2` / `p2-f2` 要到 P3b T5 才有开关，现在按未知值拒绝（退出码 2）
+//! - `--fixes`：修复开关，`none`（= TS 纯行为）、`all`（默认，生产）或逗号分隔的编号（`l1` / `p3-l1`、`f2` / `p2-f2`）；未知编号退出码 2
 //! - `--expect`：与 TS 导出逐局逐人比总分（|差| ≤ 1e-9，NaN/null 仅在两侧都是 NaN 时算一致）、标签与命中标记
-//! - `--baseline`：读之前的 `--out` 文件前后对比，合计命中数下降或局 / 标注集合不同则退出码 1；基线与本次的 mode 不同、或 `fixes` 相同 / 缺失也退出码 1（防自比自过）。修复前后一律用 `--baseline`：先 `--fixes none --out before.json`，再 `--fixes l1 --baseline before.json`
+//! - `--baseline`：读之前的 `--out` 文件前后对比，合计命中数下降或局 / 标注集合不同则退出码 1；基线与本次的 mode 不同、或 `fixes` 相同 / 缺失也退出码 1（防自比自过）。修复前后一律用 `--baseline`：先 `--fixes none --out before.json`，再 `--fixes l1 --baseline before.json`（P2-F2：先 `--fixes l1 --out`，再 `--fixes all --baseline`）
 //! - `--out`：写出逐局命中与总分（含 `mode` 与 `fixes`），供修复前后对比；所有检查通过后才写，失败的跑不留文件
 //!
 //! ⚠️ 标注与对局数据含个人信息，目录与输出都只能在仓库外。
@@ -348,8 +348,8 @@ fn mode_name(mode: Mode) -> &'static str {
     }
 }
 
-/// `none` / `all` / 逗号分隔的修复编号（`l1` 或 `p3-l1`）→ 开关；未知编号为 `None`。
-/// `none` / `all` 只能单独出现；P2-F2 的开关到 T5 才加，现在 `f2` / `p2-f2` 与其他未知编号一样返回 `None`
+/// `none` / `all` / 逗号分隔的修复编号（`l1` / `p3-l1`、`f2` / `p2-f2`）→ 开关；未知编号为 `None`。
+/// `none` / `all` 只能单独出现
 fn parse_fixes(s: &str) -> Option<Fixes> {
     match s {
         "none" => return Some(Fixes::NONE),
@@ -360,6 +360,7 @@ fn parse_fixes(s: &str) -> Option<Fixes> {
     for id in s.split(',') {
         match id.trim() {
             "l1" | "p3-l1" => f.p3_l1 = true,
+            "f2" | "p2-f2" => f.p2_f2 = true,
             _ => return None,
         }
     }
@@ -385,6 +386,9 @@ fn fixes_name(f: Fixes) -> String {
     let mut ids = Vec::new();
     if f.p3_l1 {
         ids.push("p3-l1");
+    }
+    if f.p2_f2 {
+        ids.push("p2-f2");
     }
     if ids.is_empty() {
         "none".to_string()
@@ -472,7 +476,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, ()> {
 }
 
 fn usage() -> i32 {
-    eprintln!("用法：label_agreement <ablation 目录> [--mode sgp-inputs|app] [--fixes none|l1|all] [--expect <agree-ts.json>] [--out <结果.json>] [--baseline <之前的 --out.json>]");
+    eprintln!("用法：label_agreement <ablation 目录> [--mode sgp-inputs|app] [--fixes none|l1|f2|all] [--expect <agree-ts.json>] [--out <结果.json>] [--baseline <之前的 --out.json>]");
     2
 }
 
@@ -858,16 +862,25 @@ mod tests {
     fn should_parse_fix_lists() {
         assert_eq!(parse_fixes("none"), Some(Fixes::NONE));
         assert_eq!(parse_fixes("all"), Some(Fixes::ALL));
-        // 逐字段核对（不拿 ALL 比，T5 加字段后仍成立）
+        // 逐字段核对（不拿 ALL 比，再加字段后仍成立）
         for text in ["l1", "p3-l1", "l1,p3-l1"] {
-            assert!(parse_fixes(text).unwrap().p3_l1, "{text}");
+            let f = parse_fixes(text).unwrap();
+            assert!(f.p3_l1 && !f.p2_f2, "{text}");
         }
+        for text in ["f2", "p2-f2", "f2,p2-f2"] {
+            let f = parse_fixes(text).unwrap();
+            assert!(f.p2_f2 && !f.p3_l1, "{text}");
+        }
+        for text in ["l1,f2", "p3-l1,p2-f2", "f2,l1"] {
+            let f = parse_fixes(text).unwrap();
+            assert!(f.p3_l1 && f.p2_f2, "{text}");
+        }
+        assert_eq!(parse_fixes("p3-l1,p2-f2"), Some(Fixes::ALL));
         assert_eq!(parse_fixes("p9-x"), None);
         assert_eq!(parse_fixes(""), None);
         assert_eq!(parse_fixes("none,l1"), None, "none / all 不与编号混用");
-        // P2-F2 到 T5 才有开关：现在拒绝，而不是静默当作空操作
-        assert_eq!(parse_fixes("f2"), None);
-        assert_eq!(parse_fixes("p2-f2"), None);
+        assert_eq!(parse_fixes("f3"), None);
+        assert_eq!(parse_fixes("p2-f2,bogus"), None);
     }
 
     #[test]
@@ -886,7 +899,17 @@ mod tests {
         assert_eq!(parse_args(args(&["d"])).unwrap().fixes, None);
         assert!(parse_args(args(&["d", "--fixes"])).is_err());
         assert!(parse_args(args(&["d", "--fixes", "bogus"])).is_err());
-        assert!(parse_args(args(&["d", "--fixes", "f2"])).is_err());
+        assert_eq!(
+            parse_args(args(&["d", "--fixes", "f2"]))
+                .unwrap()
+                .fixes
+                .map(|f| (f.p3_l1, f.p2_f2)),
+            Some((false, true))
+        );
+        assert_eq!(
+            parse_args(args(&["d", "--fixes", "all"])).unwrap().fixes,
+            Some(Fixes::ALL)
+        );
     }
 
     /// I3：`--expect` 是 TS 对拍模式
@@ -896,6 +919,7 @@ mod tests {
         assert_eq!(resolve_fixes(true, Some(Fixes::NONE)), Ok(Fixes::NONE));
         assert!(resolve_fixes(true, Some(Fixes::ALL)).is_err());
         assert!(resolve_fixes(true, parse_fixes("l1")).is_err());
+        assert!(resolve_fixes(true, parse_fixes("f2")).is_err());
         assert_eq!(resolve_fixes(false, None), Ok(Fixes::ALL));
         assert_eq!(resolve_fixes(false, Some(Fixes::NONE)), Ok(Fixes::NONE));
     }
@@ -912,7 +936,13 @@ mod tests {
         let skipped = Default::default();
         let body = |f: Fixes| out_body(&[], Mode::SgpInputs, f, (0, 0), (0, 0), &skipped);
         assert_eq!(body(Fixes::NONE)["fixes"], "none");
-        assert_eq!(body(Fixes::ALL)["fixes"], "p3-l1");
+        assert_eq!(body(Fixes::ALL)["fixes"], "p3-l1,p2-f2");
+        assert_eq!(body(parse_fixes("l1").unwrap())["fixes"], "p3-l1");
+        assert_eq!(body(parse_fixes("f2").unwrap())["fixes"], "p2-f2");
+        // 写出的名字都能被 parse_fixes 读回（baseline_precheck 靠它认已知名字）
+        for f in ["none", "l1", "f2", "all"].map(|t| parse_fixes(t).unwrap()) {
+            assert_eq!(parse_fixes(&fixes_name(f)), Some(f));
+        }
         assert_eq!(fixes_name(Fixes::NONE), "none");
     }
 
@@ -927,6 +957,10 @@ mod tests {
         assert!(pre(Some("p3-l1"), "none").is_none());
         assert!(pre(Some("none"), "none").is_some());
         assert!(pre(Some("p3-l1"), "p3-l1").is_some());
+        // P2-F2 闸门：基线 l1、本次 all
+        assert!(pre(Some("p3-l1"), "p3-l1,p2-f2").is_none());
+        assert!(pre(Some("p3-l1,p2-f2"), "p3-l1,p2-f2").is_some());
+        assert!(pre(Some("p2-f2"), "none").is_none());
         assert!(pre(None, "p3-l1").is_some());
         // M5：基线 fixes 值必须是已知名字
         assert!(pre(Some("bogus"), "p3-l1").is_some());

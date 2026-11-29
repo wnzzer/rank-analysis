@@ -2,6 +2,7 @@
 //!
 //! 口径同 `scratchpad/labels2/zzLabelFreq.eval.ts`（规格表的生成脚本）：`games.jsonl` 按 TS `parseGamesJsonl` 过滤，只取 420，
 //! 按文件顺序取前 N 局有可解析 DETAILS 的；打分走 `scoring_inputs_from_summary` + `score_players_with`（hasLanes 恒真、入库基准）。
+//! 频率表是为标签规则定义的，只量 P3-L1：旧标签 `Fixes::NONE`、新标签只开 `p3_l1`（P2-F2 只改卡片文本，不进评分）。
 //!
 //! 用法（在 src-tauri/ 下）：
 //!   cargo run --release --example label_freq -- <raw 目录（含 games.jsonl 与 details/）> [局数，默认 3000]
@@ -252,8 +253,11 @@ fn run(dir: &Path, limit: usize) -> i32 {
         queue_id: 420,
         has_lanes: true,
     };
-    // 本任务时 `Fixes` 只有 `p3_l1`；后续加字段后改为 `Fixes { p3_l1: true, ..Fixes::NONE }`
-    let new_fixes = Fixes { p3_l1: true };
+    // 只开 P3-L1：频率表量的是标签规则（规格表即按此口径重算）
+    let new_fixes = Fixes {
+        p3_l1: true,
+        ..Fixes::NONE
+    };
     let mut freq = Freq::default();
     let mut transitions: HashMap<(String, String, bool), usize> = HashMap::new();
     for g in &games {

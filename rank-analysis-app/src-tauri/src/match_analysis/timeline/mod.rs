@@ -36,6 +36,7 @@ use super::position::TeamPosition;
 use super::scoring::death_attribution::{attribute_deaths, AttributedDeath};
 use super::scoring::metrics::{timeline_metrics, TimelineMetricValues};
 use super::snapshot::{MatchSnapshot, SnapshotPlayer};
+use super::Fixes;
 use crate::lcu::api::timeline::SlimTimeline;
 pub mod death;
 pub mod fight;
@@ -142,6 +143,7 @@ impl From<&SnapshotPlayer> for RosterPlayer {
 /// - `roster`: 名册，顺序同快照 `players`
 /// - `has_lanes` / `has_item_build`: 快照 `modeContext` 的同名字段
 /// - `map_id`: 地图（11 召唤师峡谷 / 12 嚎哭深渊）
+/// - `fixes`: 分阶段修复开关（生产 `Fixes::ALL`；P2-F2 只影响死亡卡文本，阵亡归责不看开关）
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardInput {
     pub tl: SlimTimeline,
@@ -149,6 +151,7 @@ pub struct CardInput {
     pub has_lanes: bool,
     pub has_item_build: bool,
     pub map_id: i64,
+    pub fixes: Fixes,
 }
 
 /// 整局复盘每位玩家保留的自有卡张数（TS `OVERVIEW_PER_PLAYER`）
@@ -345,6 +348,7 @@ impl CardInput {
             has_lanes: snapshot.mode_context.has_lanes,
             has_item_build: snapshot.mode_context.has_item_build,
             map_id: snapshot.map_id,
+            fixes: Fixes::ALL,
         }
     }
 }
@@ -382,8 +386,18 @@ pub fn build_snapshot_timeline(
     input: &MatchInput,
     snapshot: &MatchSnapshot,
 ) -> Option<SnapshotTimeline> {
+    build_snapshot_timeline_with(input, snapshot, Fixes::ALL)
+}
+
+/// 同 [`build_snapshot_timeline`]，修复开关由调用方给（对拍 / 复测专用）
+pub fn build_snapshot_timeline_with(
+    input: &MatchInput,
+    snapshot: &MatchSnapshot,
+    fixes: Fixes,
+) -> Option<SnapshotTimeline> {
     let tl = input.timeline.as_ref()?;
-    let card_input = CardInput::from_snapshot(tl, snapshot);
+    let mut card_input = CardInput::from_snapshot(tl, snapshot);
+    card_input.fixes = fixes;
     let cards = build_timeline_cards(&card_input);
     if cards.is_empty() {
         return None;
@@ -572,6 +586,7 @@ mod tests {
             has_lanes,
             has_item_build: true,
             map_id,
+            fixes: Fixes::ALL,
         });
         let unique: HashSet<&str> = cards.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(unique.len(), cards.len());

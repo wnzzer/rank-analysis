@@ -95,7 +95,7 @@ pub struct AllyProximity {
     pub any_position: bool,
 }
 
-/// 计算阵亡时刻的队友处境（死亡卡与阵亡归责共用，P2-F2）
+/// 计算阵亡时刻的队友处境（P2-F2 死亡卡用；阵亡归责的同类改动推迟，见规格待办）
 pub fn ally_proximity(
     tl: &SlimTimeline,
     roster: &[RosterPlayer],

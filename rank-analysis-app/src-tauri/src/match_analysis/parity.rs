@@ -16,7 +16,9 @@
 //! 阶段谓词能看到前后两阶段的全部根（含只供重算的 `scoringInputs`），所以能整局重算新值，而不是只看路径。只在 v3 黄金上跑阶段。
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde_json::{json, Value};
 
 use super::input::{from_lcu, LcuGame, MatchInput, NameTable, SgpSummary};
@@ -27,12 +29,15 @@ use super::scoring::score::{
     PlayerScore, PlayerScoringInput, ScoringContext, LANED_QUEUES,
 };
 use super::snapshot::{build_snapshot, MatchSnapshot};
+use super::timeline::death::ally_text_p2_f2;
 use super::timeline::geometry::fmt_time;
+use super::timeline::respawn::{ally_proximity, dead_intervals};
 use super::timeline::{
-    build_snapshot_timeline, extract_numbers, select_cards, ReviewMode, TimelineCard,
+    build_snapshot_timeline_with, extract_numbers, select_cards, ReviewMode, RosterPlayer,
+    TimelineCard,
 };
 use super::Fixes;
-use crate::lcu::api::timeline::SlimTimeline;
+use crate::lcu::api::timeline::{SlimEvent, SlimTimeline};
 
 /// 黄金格式版本（与 `scripts/parity/golden.eval.ts` / `sgpGolden.eval.ts` 的 `GOLDEN_VERSION` 同步）
 pub const GOLDEN_VERSION: u64 = 3;
@@ -641,7 +646,169 @@ pub fn stage_path(path: &str) -> String {
 
 /// 第 `stage` 阶段的修复开关：打开 [`STAGED_FIXES`] 的前 `stage` 项（0 = 全关）
 pub fn fixes_through(stage: usize) -> Fixes {
-    Fixes { p3_l1: stage >= 1 }
+    Fixes {
+        p3_l1: stage >= 1,
+        p2_f2: stage >= 2,
+    }
+}
+
+/// P2-F2 前一阶段死亡卡的「最近队友」段
+static P2_F2_BEFORE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^最近队友约 ([0-9]+) 码$").expect("合法正则"));
+/// P2-F2 本阶段：有未倒队友
+static P2_F2_AFTER_NEAR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^最近存活队友约 ([0-9]+) 码（([0-9]+) 名队友已先倒）$").expect("合法正则")
+});
+/// P2-F2 本阶段：有位置的队友都已倒
+static P2_F2_AFTER_NONE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^存活队友：无（([0-9]+) 名队友已先倒）$").expect("合法正则"));
+
+/// 死亡卡的「队友」段改写是否合法：前为 `最近队友约 N 码`，后为带先倒人数（≥1）的写法，且距离只增不减
+fn p2_f2_ally_segment(before: &str, after: &str) -> bool {
+    let Some(b) = P2_F2_BEFORE.captures(before) else {
+        return false;
+    };
+    let Ok(old_n) = b[1].parse::<i64>() else {
+        return false;
+    };
+    if let Some(a) = P2_F2_AFTER_NEAR.captures(after) {
+        let (Ok(n), Ok(k)) = (a[1].parse::<i64>(), a[2].parse::<i64>()) else {
+            return false;
+        };
+        return n >= old_n && k >= 1;
+    }
+    P2_F2_AFTER_NONE
+        .captures(after)
+        .is_some_and(|a| a[1].parse::<i64>().is_ok_and(|k| k >= 1))
+}
+
+/// 两张卡是否为「只改了队友段」的同一张死亡卡
+fn p2_f2_death_card(before: &Value, after: &Value) -> bool {
+    if before["kind"] != "death" || after["kind"] != "death" {
+        return false;
+    }
+    if ["id", "subjects", "minute", "weight"]
+        .iter()
+        .any(|k| before[*k] != after[*k])
+    {
+        return false;
+    }
+    let (Some(bt), Some(at)) = (before["text"].as_str(), after["text"].as_str()) else {
+        return false;
+    };
+    let (bs, as_): (Vec<&str>, Vec<&str>) = (bt.split('｜').collect(), at.split('｜').collect());
+    if bs.len() != as_.len() {
+        return false;
+    }
+    let changed: Vec<usize> = (0..bs.len()).filter(|&i| bs[i] != as_[i]).collect();
+    changed.len() == 1
+        && p2_f2_ally_segment(bs[changed[0]], as_[changed[0]])
+        && numbers_match_text(before)
+        && numbers_match_text(after)
+}
+
+/// 差异路径落在 `timelineCards[i]` 之下时的 i
+fn card_index(path: &str) -> Option<usize> {
+    let rest = path.strip_prefix("timelineCards[")?;
+    rest[..rest.find(']')?].parse().ok()
+}
+
+/// P2-F2 谓词：只放行卡片路径，且该卡前后是同一张死亡卡、只改了「队友」段（[`p2_f2_death_card`]）。
+/// 阵亡归责不看开关，`deaths` / `metrics` / `scores` 在本阶段的任何变化都不放行
+fn p2_f2_dead_allies(v: &StageValues<'_>) -> bool {
+    let Some(i) = card_index(v.path) else {
+        return false;
+    };
+    let path = format!("timelineCards[{i}]");
+    match (
+        value_at(v.before_roots, &path),
+        value_at(v.after_roots, &path),
+    ) {
+        (Some(b), Some(a)) => p2_f2_death_card(b, a),
+        _ => false,
+    }
+}
+
+/// P2-F2 分类：死亡卡 `.text` 记 `死亡卡 最近队友→最近存活队友` / `死亡卡 最近队友→存活队友：无`
+fn p2_f2_tag(v: &StageValues<'_>) -> Option<String> {
+    if card_index(v.path).is_none() || !v.path.ends_with(".text") {
+        return None;
+    }
+    let kind = if v.after.as_str()?.contains("｜存活队友：无（") {
+        "存活队友：无"
+    } else {
+        "最近存活队友"
+    };
+    Some(format!("死亡卡 最近队友→{kind}"))
+}
+
+/// P2-F2 逐卡校验（抓「该变没变」——开关没接到卡片层时前后阶段相同，谓词看不到差异）：按本阶段的 remap 后时间线与名册
+/// 重算每次名册内阵亡的「队友」段，对应死亡卡（同一死者、同一分钟）里必须恰好出现该段。无卡片根（SGP 黄金、无时间线）时不核；
+/// 时间线 / 快照解析失败或找不到对应死亡卡时记为登记表外差异。差异只写队友段，不带卡片原文（含玩家名）
+fn p2_f2_verify(roots: &[(&str, &Value)]) -> Vec<Diff> {
+    let mut out = Vec::new();
+    let Some(cards) = root(roots, "timelineCards").and_then(Value::as_array) else {
+        return out;
+    };
+    let tl = root(roots, "remappedTimeline")
+        .and_then(|v| serde_json::from_value::<SlimTimeline>(v.clone()).ok());
+    let snap = root(roots, "snapshot")
+        .and_then(|v| serde_json::from_value::<MatchSnapshot>(v.clone()).ok());
+    let (Some(tl), Some(snap)) = (tl, snap) else {
+        push_diff(
+            &mut out,
+            "timelineCards<无法重算 P2-F2 队友段>".to_string(),
+            Value::from("remappedTimeline + snapshot"),
+            Value::Null,
+        );
+        return out;
+    };
+    let roster: Vec<RosterPlayer> = snap.players.iter().map(RosterPlayer::from).collect();
+    let intervals = dead_intervals(&tl);
+    for e in &tl.events {
+        let SlimEvent::ChampionKill {
+            timestamp,
+            victim_id,
+            x,
+            y,
+            ..
+        } = e
+        else {
+            continue;
+        };
+        // 名册 pid 重复时后者覆盖（同 build_death_cards 的 HashMap）
+        let Some(victim) = roster.iter().rev().find(|r| r.participant_id == *victim_id) else {
+            continue;
+        };
+        let want = ally_text_p2_f2(&ally_proximity(
+            &tl, &roster, victim, *x, *y, *timestamp, &intervals,
+        ));
+        let minute = *timestamp as f64 / 60000.0;
+        let found = cards.iter().enumerate().find(|(_, c)| {
+            c["kind"] == "death"
+                && c["subjects"][0].as_i64() == Some(*victim_id)
+                && c["minute"].as_f64() == Some(minute)
+        });
+        let Some((i, card)) = found else {
+            push_diff(
+                &mut out,
+                format!("timelineCards<缺 {victim_id} 号在 {minute} 分的死亡卡>"),
+                Value::from(want),
+                Value::Null,
+            );
+            continue;
+        };
+        let text = card["text"].as_str().unwrap_or_default();
+        if !text.contains(&format!("｜{want}｜")) {
+            push_diff(
+                &mut out,
+                format!("timelineCards[{i}].allySegment<未按 P2-F2 重算>"),
+                Value::from(want),
+                text.split('｜').nth(3).map_or(Value::Null, Value::from),
+            );
+        }
+    }
+    out
 }
 
 /// P3-L1 允许的（旧标签, 新标签, 是否胜方）：规格「P3 附加：新标签体系 / 落地方式」逐条列出的转换（用户 2026-11-29 修订）。
@@ -790,6 +957,33 @@ pub const STAGED_FIXES: &[StagedFix] = &[StagedFix {
            parity::tests::should_recompute_p3_l1_labels_and_reject_tampering, \
            parity::tests::should_allow_only_listed_p3_l1_transitions",
     affects_score: true,
+}, StagedFix {
+    id: "P2-F2",
+    paths: &[
+        "timelineCards[*].text",
+        "timelineCards[*].numbers[*]",
+        "timelineCards[*].numbers.length",
+    ],
+    queues: &[],
+    when: p2_f2_dead_allies,
+    tag: p2_f2_tag,
+    verify: p2_f2_verify,
+    ts: "death.ts nearestAllyDistance 不看存活：已阵亡队友（帧坐标停在倒地处）也算最近队友，死亡卡写「最近队友约 N 码」",
+    rust: "按「等级 × 游戏时间」估算阵亡区间（timeline::respawn），死亡卡「队友」段只看未倒队友：有人先倒时写「最近存活队友约 N 码（K 名队友已先倒）」，\
+           有位置的队友都已倒时写「存活队友：无（K 名队友已先倒）」，无人先倒时与旧文本逐字相同。只改卡片文本：阵亡归责（含孤立判定所用的最近队友）\
+           不看开关，deaths / metrics / scores 在本阶段的任何变化都是登记表外。阶段逐卡校验按本阶段时间线重算每张死亡卡的队友段，\
+           并与 P3-L1 的逐人标签校验叠加（第 k 阶段跑前 k 项登记的 verify）",
+    reason: "规格待办 (d)：已倒队友的坐标会让死者看起来「身边有人」，模型读卡时会误以为有队友在场。复活常数经 examples/respawn_check 在真实时间线上核实\
+             （违例率 2.6‰ ≤ 10‰）。归责顺序的改动（先判队友先崩、孤立只看未倒队友）2026-11-29 试过：106 条标注 96→95/188（两种模式），\
+             用户决定只落卡片文本、归责改动推迟（规格待办 (e)）。affects_score 保持 true：卡片不进评分，但按全局约束仍跑标注闸门（须保持 96/188、0 处标签变化）",
+    test: "timeline::respawn::tests（6 例）, timeline::death::tests::should_*_under_p2_f2（3 例）, \
+           scoring::death_attribution::tests::should_keep_ts_attribution_order_regardless_of_p2_f2, \
+           parity::tests::should_accept_only_ally_segment_changes_in_death_cards, \
+           parity::tests::should_reject_score_and_death_changes_in_p2_f2_stage, \
+           parity::tests::should_attribute_dead_ally_changes_to_p2_f2_stage, \
+           parity::tests::should_flag_death_card_whose_ally_segment_failed_to_change, \
+           parity::tests::should_run_earlier_stage_verifies_in_later_stages",
+    affects_score: true,
 }];
 
 /// 一个阶段的比对结果；`diffs` 的 `expected` / `actual` 分别是前一阶段 / 本阶段的值；
@@ -875,7 +1069,14 @@ fn stage_report(
             }
         }
     }
-    diffs.extend((fix.verify)(&a_roots));
+    // 修复是累加的：第 k 阶段跑前 k 项登记的 verify（P3-L1 的逐人标签校验在 P2-F2 阶段仍须成立）
+    let through = STAGED_FIXES
+        .iter()
+        .position(|f| f.id == fix.id)
+        .map_or(std::slice::from_ref(fix), |k| &STAGED_FIXES[..=k]);
+    for f in through {
+        diffs.extend((f.verify)(&a_roots));
+    }
     StageReport {
         id: fix.id,
         diffs,
@@ -1186,7 +1387,7 @@ fn lcu_rust_roots(
     fixes: Fixes,
     name: &str,
 ) -> Result<RustRoots, String> {
-    let snap_tl = build_snapshot_timeline(match_input, snap);
+    let snap_tl = build_snapshot_timeline_with(match_input, snap, fixes);
     let mut r = RustRoots {
         snapshot: to_json(name, "快照", snap)?,
         remapped: to_json(name, "时间线", &match_input.timeline)?,
@@ -2466,13 +2667,21 @@ mod tests {
 
     #[test]
     fn should_match_ts_golden_regression_a() {
-        assert_registered_exactly(GOLDEN_A, &[("P1-F3", 16), ("P3-L1", 4)]);
+        assert_registered_exactly(GOLDEN_A, &[("P1-F3", 16), ("P2-F2", 90), ("P3-L1", 4)]);
         assert_p3_l1_transitions(GOLDEN_A, &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 3)]);
+        assert_p2_f2_transitions(GOLDEN_A, &[("死亡卡 最近队友→最近存活队友", 46)]);
     }
 
     #[test]
     fn should_match_ts_golden_regression_b() {
-        assert_registered_exactly(GOLDEN_B, &[("P1-F3", 16), ("P3-L1", 4)]);
+        assert_registered_exactly(GOLDEN_B, &[("P1-F3", 16), ("P2-F2", 131), ("P3-L1", 4)]);
+        assert_p2_f2_transitions(
+            GOLDEN_B,
+            &[
+                ("死亡卡 最近队友→最近存活队友", 62),
+                ("死亡卡 最近队友→存活队友：无", 4),
+            ],
+        );
         assert_p3_l1_transitions(
             GOLDEN_B,
             &[
@@ -2486,7 +2695,11 @@ mod tests {
     /// 回归局 A 改 queueId=400 后由 TS 实生成的黄金：F1 全部生效
     #[test]
     fn should_match_ts_golden_regression_a_queue_400() {
-        assert_registered_exactly(GOLDEN_A_Q400, &[("P1-F1", 32), ("P1-F3", 16), ("P3-L1", 4)]);
+        assert_registered_exactly(
+            GOLDEN_A_Q400,
+            &[("P1-F1", 32), ("P1-F3", 16), ("P2-F2", 90), ("P3-L1", 4)],
+        );
+        assert_p2_f2_transitions(GOLDEN_A_Q400, &[("死亡卡 最近队友→最近存活队友", 46)]);
         assert_p3_l1_transitions(GOLDEN_A_Q400, &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 3)]);
     }
 
@@ -2494,7 +2707,11 @@ mod tests {
     /// app 形状、空串名字：TS 拼出 "玩家3#"、"#"、"#0000"；app Stats 无视野字段，F3 不出现
     #[test]
     fn should_match_ts_golden_regression_a_app_blank_names() {
-        assert_registered_exactly(GOLDEN_A_APP_NAMES, &[("P1-F4", 12), ("P3-L1", 3)]);
+        assert_registered_exactly(
+            GOLDEN_A_APP_NAMES,
+            &[("P1-F4", 12), ("P2-F2", 90), ("P3-L1", 3)],
+        );
+        assert_p2_f2_transitions(GOLDEN_A_APP_NAMES, &[("死亡卡 最近队友→最近存活队友", 46)]);
         assert_p3_l1_transitions(
             GOLDEN_A_APP_NAMES,
             &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 2)],
@@ -2505,8 +2722,9 @@ mod tests {
     fn should_match_ts_golden_regression_a_missing_names() {
         assert_registered_exactly(
             GOLDEN_A_NAMES,
-            &[("P1-F3", 16), ("P1-F4", 12), ("P3-L1", 4)],
+            &[("P1-F3", 16), ("P1-F4", 12), ("P2-F2", 90), ("P3-L1", 4)],
         );
+        assert_p2_f2_transitions(GOLDEN_A_NAMES, &[("死亡卡 最近队友→最近存活队友", 46)]);
         assert_p3_l1_transitions(
             GOLDEN_A_NAMES,
             &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 3)],
@@ -2518,8 +2736,10 @@ mod tests {
     fn should_match_ts_golden_regression_a_remap_miss() {
         assert_registered_exactly(
             GOLDEN_A_REMAP_MISS,
-            &[("P1-F3", 16), ("P2-F1", 1), ("P3-L1", 3)],
+            &[("P1-F3", 16), ("P2-F1", 1), ("P2-F2", 76), ("P3-L1", 3)],
         );
+        // pid 7 的帧 remap 失配，少 10 张死亡卡（74 张），队友段改写也相应少
+        assert_p2_f2_transitions(GOLDEN_A_REMAP_MISS, &[("死亡卡 最近队友→最近存活队友", 39)]);
         assert_p3_l1_transitions(
             GOLDEN_A_REMAP_MISS,
             &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 2)],
@@ -2667,6 +2887,8 @@ mod tests {
     #[test]
     fn should_match_ts_golden_regression_a_sgp() {
         assert_registered_exactly(GOLDEN_A_SGP, &[("P3-L1", 4)]);
+        // SGP 黄金没有卡片根，P2-F2 只改卡片：本阶段零差异
+        assert_p2_f2_transitions(GOLDEN_A_SGP, &[]);
         assert_p3_l1_transitions(GOLDEN_A_SGP, &[("败 被连累→甩锅", 1), ("胜 尽力→正常", 3)]);
     }
 
@@ -3087,6 +3309,25 @@ mod tests {
         }));
     }
 
+    /// 钉住 P2-F2 阶段各分类的命中数（`死亡卡 …` 数 `.text`）；阶段差异只能在 `timelineCards` 下
+    fn assert_p2_f2_transitions(text: &str, pinned: &[(&str, usize)]) {
+        let golden: Value = serde_json::from_str(text).unwrap();
+        let report = check_golden(&golden).unwrap();
+        let stage = report.stages.iter().find(|s| s.id == "P2-F2").unwrap();
+        let got: Vec<(&str, usize)> = stage.tags.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let mut want = pinned.to_vec();
+        want.sort();
+        assert_eq!(got, want, "{} 的 P2-F2 分类计数与钉住的不符", report.name);
+        for d in &stage.diffs {
+            assert!(
+                d.path.starts_with("timelineCards["),
+                "{} {}",
+                report.name,
+                d.path
+            );
+        }
+    }
+
     /// 钉住 P3-L1 阶段各转换的命中人数（`<胜负> <旧>→<新>`）；总数等于该阶段的登记内差异数
     fn assert_p3_l1_transitions(text: &str, pinned: &[(&str, usize)]) {
         let golden: Value = serde_json::from_str(text).unwrap();
@@ -3096,5 +3337,162 @@ mod tests {
         let mut want = pinned.to_vec();
         want.sort();
         assert_eq!(got, want, "{} 的 P3-L1 转换计数与钉住的不符", report.name);
+    }
+
+    // ═════ P2-F2 谓词 ═════
+    fn death_card(text: &str) -> Value {
+        json!({ "id": "D3", "kind": "death", "subjects": [3, 8], "minute": 20.0, "weight": 1.0,
+                "text": text, "numbers": extract_numbers(text) })
+    }
+
+    const CARD_BEFORE: &str = "20:00 发条(玩家3) 死于中路｜击杀：妖姬｜伤害来源：无明细｜最近队友约 0 码｜之后 60 秒内己方丢失：无";
+
+    #[test]
+    fn should_accept_only_ally_segment_changes_in_death_cards() {
+        let ok = |after: &str| p2_f2_death_card(&death_card(CARD_BEFORE), &death_card(after));
+        assert!(ok(&CARD_BEFORE.replace(
+            "最近队友约 0 码",
+            "最近存活队友约 1000 码（1 名队友已先倒）"
+        )));
+        assert!(ok(
+            &CARD_BEFORE.replace("最近队友约 0 码", "存活队友：无（4 名队友已先倒）")
+        ));
+        // 先倒人数为 0、距离变小、改到别的段、改两段：都不放行
+        assert!(!ok(&CARD_BEFORE.replace(
+            "最近队友约 0 码",
+            "最近存活队友约 1000 码（0 名队友已先倒）"
+        )));
+        assert!(!p2_f2_death_card(
+            &death_card(&CARD_BEFORE.replace("约 0 码", "约 900 码")),
+            &death_card(
+                &CARD_BEFORE.replace("最近队友约 0 码", "最近存活队友约 800 码（1 名队友已先倒）")
+            )
+        ));
+        assert!(!ok(&CARD_BEFORE.replace("死于中路", "死于上路")));
+        assert!(!ok(&CARD_BEFORE
+            .replace(
+                "最近队友约 0 码",
+                "最近存活队友约 1000 码（1 名队友已先倒）"
+            )
+            .replace("无明细", "妖姬100%")));
+        // 非死亡卡、数字与文本不符：不放行
+        let mut lane = death_card(CARD_BEFORE);
+        lane["kind"] = json!("lane");
+        assert!(!p2_f2_death_card(&lane, &death_card(CARD_BEFORE)));
+        let mut wrong =
+            death_card(&CARD_BEFORE.replace("最近队友约 0 码", "存活队友：无（4 名队友已先倒）"));
+        wrong["numbers"] = json!([]);
+        assert!(!p2_f2_death_card(&death_card(CARD_BEFORE), &wrong));
+    }
+
+    /// P2-F2 只改卡片：R_L1 → R_F2 的阵亡 / 指标 / 评分 / 打分输入逐字节相同；在 R_F2 里篡改一处总分、一处阵亡类型，
+    /// 都必须报成登记表外（路径在不在登记表里都不放行：谓词只认卡片路径）
+    #[test]
+    fn should_reject_score_and_death_changes_in_p2_f2_stage() {
+        let (r1, r2) = (regression_a_roots(1), regression_a_roots(2));
+        assert_eq!(r1.deaths, r2.deaths);
+        assert_eq!(r1.metrics, r2.metrics);
+        assert_eq!(r1.scores, r2.scores);
+        assert_eq!(r1.scoring_inputs, r2.scoring_inputs);
+        let mut tampered = r2.clone();
+        let t = tampered.scores[0]["total"].as_f64().unwrap();
+        tampered.scores[0]["total"] = Value::from(t + 0.5);
+        let kind = tampered.deaths[0]["kind"].as_str().unwrap();
+        let other = if kind == "isolated" {
+            "collapse"
+        } else {
+            "isolated"
+        };
+        tampered.deaths[0]["kind"] = Value::from(other);
+        let report = stage_report(&STAGED_FIXES[1], 420, &r1, &tampered);
+        let stray: Vec<&str> = report
+            .diffs
+            .iter()
+            .filter(|d| d.registered.is_none())
+            .map(|d| d.path.as_str())
+            .collect();
+        assert!(stray.contains(&"scores[0].total"), "{stray:?}");
+        assert!(stray.contains(&"deaths[0].kind"), "{stray:?}");
+        assert!(report
+            .diffs
+            .iter()
+            .filter(|d| d.registered.is_some())
+            .all(|d| d.path.starts_with("timelineCards[")));
+        // 谓词本身：非卡片路径一律不放行
+        let roots = tampered.with_context();
+        assert!(!p2_f2_dead_allies(&StageValues {
+            path: "scores[0].total",
+            before: &Value::from(t),
+            after: &Value::from(t + 0.5),
+            before_roots: &roots,
+            after_roots: &roots,
+        }));
+    }
+
+    /// 每份入库黄金的 P2-F2 阶段：差异全部登记内（计数在 should_match_ts_golden_* 里钉死）
+    #[test]
+    fn should_attribute_dead_ally_changes_to_p2_f2_stage() {
+        for text in ALL_GOLDENS {
+            let golden: Value = serde_json::from_str(text).unwrap();
+            let report = check_golden(&golden).unwrap();
+            let stage = report
+                .stages
+                .iter()
+                .find(|s| s.id == "P2-F2")
+                .expect("有 P2-F2 阶段");
+            for d in &stage.diffs {
+                assert_eq!(d.registered, Some("P2-F2"), "{} {d:?}", report.name);
+            }
+        }
+    }
+
+    /// 该变没变的死亡卡也要被抓到：把 R_F2 里改过队友段的卡退回 R_L1 的文本（前后阶段相同、不产生差异），
+    /// 逐卡重算校验必须把它报成登记表外（只写队友段，不带卡片原文）
+    #[test]
+    fn should_flag_death_card_whose_ally_segment_failed_to_change() {
+        let (r1, r2) = (regression_a_roots(1), regression_a_roots(2));
+        let cards = r2.cards.as_array().unwrap();
+        let changed: Vec<usize> = (0..cards.len())
+            .filter(|&i| r1.cards[i]["text"] != r2.cards[i]["text"])
+            .collect();
+        assert!(!changed.is_empty(), "回归局 A 应有改了队友段的死亡卡");
+        assert!(
+            p2_f2_verify(&r2.with_context()).is_empty(),
+            "Rust 本阶段的卡片逐张通过"
+        );
+        for i in changed {
+            let mut stale = r2.clone();
+            stale.cards[i] = r1.cards[i].clone();
+            let report = stage_report(&STAGED_FIXES[1], 420, &r1, &stale);
+            let bad: Vec<&Diff> = report
+                .diffs
+                .iter()
+                .filter(|d| d.registered.is_none())
+                .collect();
+            assert_eq!(bad.len(), 1, "{bad:?}");
+            assert_eq!(
+                bad[0].path,
+                format!("timelineCards[{i}].allySegment<未按 P2-F2 重算>")
+            );
+            assert!(bad[0].actual.as_str().unwrap().starts_with("最近队友约 "));
+        }
+    }
+
+    /// 修复累加：P2-F2 阶段仍跑 P3-L1 的逐人标签校验（把一人的标签改成别的、按 R_F2 分数重算对不上即登记表外）
+    #[test]
+    fn should_run_earlier_stage_verifies_in_later_stages() {
+        let (r1, mut r2) = (regression_a_roots(1), regression_a_roots(2));
+        let label = r2.scores[0]["label"].as_str().unwrap().to_string();
+        let other = ALL_LABELS.iter().find(|l| **l != label).unwrap();
+        r2.scores[0]["label"] = Value::from(*other);
+        let report = stage_report(&STAGED_FIXES[1], 420, &r1, &r2);
+        assert!(
+            report
+                .diffs
+                .iter()
+                .any(|d| d.registered.is_none() && d.path == "scores[0].label<未按新规则重算>"),
+            "{:?}",
+            report.diffs
+        );
     }
 }

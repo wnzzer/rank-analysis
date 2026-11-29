@@ -27,7 +27,7 @@ pub mod timeline;
 pub use input::{from_lcu, from_sgp, MatchInput, NameTable};
 pub use scoring::score::PlayerScore;
 pub use snapshot::{build_snapshot, MatchSnapshot};
-pub use timeline::{build_snapshot_timeline, SnapshotTimeline};
+pub use timeline::{build_snapshot_timeline, build_snapshot_timeline_with, SnapshotTimeline};
 
 use serde::{Deserialize, Serialize};
 
@@ -53,13 +53,21 @@ pub struct MatchAnalysis {
 pub struct Fixes {
     /// P3-L1 新标签体系（`scoring::labels::decide_label_p3`）
     pub p3_l1: bool,
+    /// P2-F2 死亡卡「最近队友」只看未倒队友并写出先倒人数（`timeline::respawn`、死亡卡；阵亡归责不看此开关）
+    pub p2_f2: bool,
 }
 
 impl Fixes {
     /// 全部修复打开（生产）
-    pub const ALL: Fixes = Fixes { p3_l1: true };
+    pub const ALL: Fixes = Fixes {
+        p3_l1: true,
+        p2_f2: true,
+    };
     /// 全部关闭：评分层逐字段等于 TS（P3a 纯移植）
-    pub const NONE: Fixes = Fixes { p3_l1: false };
+    pub const NONE: Fixes = Fixes {
+        p3_l1: false,
+        p2_f2: false,
+    };
 }
 
 /// 子项目 1 的对外入口：中立输入 → 快照 + 时间线段 + 打分（入库基准与阈值），全部修复打开。
@@ -80,7 +88,7 @@ pub fn analyze(input: &MatchInput) -> MatchAnalysis {
 /// 同 [`analyze`]，修复开关由调用方给（对拍 / 复测专用）
 pub fn analyze_with(input: &MatchInput, fixes: Fixes) -> MatchAnalysis {
     let snapshot = build_snapshot(input);
-    let timeline = build_snapshot_timeline(input, &snapshot);
+    let timeline = build_snapshot_timeline_with(input, &snapshot, fixes);
     let scores = score_snapshot_with(&snapshot, timeline.as_ref(), &DEFAULT_SCORING_DATA, fixes);
     MatchAnalysis {
         snapshot,

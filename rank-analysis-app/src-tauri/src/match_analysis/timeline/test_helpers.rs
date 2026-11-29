@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::{CardInput, RosterPlayer};
 use crate::lcu::api::timeline::{SlimEvent, SlimFrame, SlimPlayerFrame, SlimTimeline};
 use crate::match_analysis::position::TeamPosition;
+use crate::match_analysis::Fixes;
 
 const BLUE: [&str; 5] = ["剑魔", "盲僧", "发条", "卡莎", "锤石"];
 const RED: [&str; 5] = ["诺手", "皇子", "妖姬", "EZ", "璐璐"];
@@ -88,6 +89,7 @@ pub(crate) fn timeline(frames: Vec<SlimFrame>, events: Vec<SlimEvent>) -> SlimTi
 
 /// 提取器输入（TS `input(over, opts)` 的默认值：召唤师峡谷、有分路、有出装、10 人名册）。
 /// 需要改开关时对返回值直接赋字段，如 `i.has_lanes = false`
+/// （修复开关全开，同生产；用例需要 TS 纯行为时对返回值赋 `i.fixes = Fixes::NONE`）
 pub(crate) fn input(tl: SlimTimeline) -> CardInput {
     CardInput {
         tl,
@@ -95,5 +97,6 @@ pub(crate) fn input(tl: SlimTimeline) -> CardInput {
         has_lanes: true,
         has_item_build: true,
         map_id: 11,
+        fixes: Fixes::ALL,
     }
 }
