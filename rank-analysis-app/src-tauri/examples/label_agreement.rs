@@ -11,7 +11,7 @@
 //! - `app`：走 `from_sgp` + `analyze`（Rust 生产装配：分路解析、地图取 SUMMARY），只作对照
 //! - `--expect`：与 TS 导出逐局逐人比总分（|差| ≤ 1e-9，NaN/null 仅在两侧都是 NaN 时算一致）、标签与命中标记
 //! - `--baseline`：读之前的 `--out` 文件前后对比，合计命中数下降或局 / 标注集合不同则退出码 1
-//! - `--out`：写出逐局命中与总分，供修复前后对比
+//! - `--out`：写出逐局命中与总分，供修复前后对比；所有检查通过后才写，失败的跑不留文件
 //!
 //! ⚠️ 标注与对局数据含个人信息，目录与输出都只能在仓库外。
 //!
@@ -401,6 +401,34 @@ fn main() {
     std::process::exit(run(std::env::args().skip(1).collect()));
 }
 
+/// `--out` 文件内容：逐局命中与总分
+fn out_body(
+    results: &[GameResult],
+    mode: Mode,
+    (key_hit, key_n): (usize, usize),
+    (blame_hit, blame_n): (usize, usize),
+    skipped_by_queue: &std::collections::BTreeMap<i64, usize>,
+) -> Value {
+    let games: Vec<Value> = results
+        .iter()
+        .map(|g| {
+            json!({
+                "id": g.id,
+                "key": g.key,
+                "blame": g.blame,
+                "totals": g.rows.iter().map(|r| json!({
+                    "participantId": r.participant_id, "total": r.total, "label": r.label
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "mode": mode_name(mode),
+        "keyHit": key_hit, "keyN": key_n, "blameHit": blame_hit, "blameN": blame_n,
+        "skippedQueue": skipped_by_queue.values().sum::<usize>(), "skippedByQueue": skipped_by_queue, "games": games,
+    })
+}
+
 fn run(args: Vec<String>) -> i32 {
     let Ok(parsed) = parse_args(args) else {
         return usage();
@@ -448,31 +476,6 @@ fn run(args: Vec<String>) -> i32 {
         pct(blame_hit, blame_n),
         pct(hit, n)
     );
-
-    if let Some(path) = out {
-        let games: Vec<Value> = results
-            .iter()
-            .map(|g| {
-                json!({
-                    "id": g.id,
-                    "key": g.key,
-                    "blame": g.blame,
-                    "totals": g.rows.iter().map(|r| json!({
-                        "participantId": r.participant_id, "total": r.total, "label": r.label
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        let body = json!({
-            "mode": mode_name(mode),
-            "keyHit": key_hit, "keyN": key_n, "blameHit": blame_hit, "blameN": blame_n,
-            "skippedQueue": skipped, "skippedByQueue": skipped_by_queue, "games": games,
-        });
-        if let Err(e) = std::fs::write(&path, body.to_string()) {
-            eprintln!("写 {} 失败: {e}", path.display());
-            return 1;
-        }
-    }
 
     if let Some(msg) = empty_run_error(results.len(), n) {
         eprintln!("{msg}");
@@ -551,6 +554,21 @@ fn run(args: Vec<String>) -> i32 {
             return 1;
         }
         println!("[baseline] 通过（未下降，局与标注集合相同）");
+    }
+    // 所有检查（错误 / 空跑 / expect / baseline）都过了才写 --out：失败的跑不留下看着能当基线的文件；
+    // 同时 --out 与 --baseline 指向同一文件时，基线先读后覆盖
+    if let Some(path) = out {
+        let body = out_body(
+            &results,
+            mode,
+            (key_hit, key_n),
+            (blame_hit, blame_n),
+            &skipped_by_queue,
+        );
+        if let Err(e) = std::fs::write(&path, body.to_string()) {
+            eprintln!("写 {} 失败: {e}", path.display());
+            return 1;
+        }
     }
     0
 }
@@ -700,6 +718,24 @@ mod tests {
         assert!(empty_run_error(3, 5).is_none());
         // 两边都空：基线前置检查必须拒绝，不能空过
         assert!(baseline_precheck(&[], Some("sgp-inputs"), "sgp-inputs").is_some());
+    }
+
+    /// 空跑（0 局）退出码 1，且不写 --out，免得留下看着能当基线的文件
+    #[test]
+    fn should_not_write_out_file_when_run_fails() {
+        let dir = std::env::temp_dir().join(format!("label_agreement_out_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("labels.json"), "[]").unwrap();
+        let out = dir.join("out.json");
+        let code = run(vec![
+            dir.to_string_lossy().into_owned(),
+            "--out".into(),
+            out.to_string_lossy().into_owned(),
+        ]);
+        let wrote = out.exists();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(code, 1);
+        assert!(!wrote, "失败的跑不应留下 --out 文件");
     }
 
     #[test]
