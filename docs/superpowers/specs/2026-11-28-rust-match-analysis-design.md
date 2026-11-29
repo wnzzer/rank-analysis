@@ -144,6 +144,7 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
 - **P1-F2（isMe 按 puuid）是有意不登记的行为修复**：`MatchInput.me_puuid` 与玩家 puuid 都非空时按 puuid 判定，否则退回显示名比较。对拍的 `me_puuid` 取输入里的战绩查询对象（`LcuGame::queried_puuid`，即顶层身份第一个的 puuid，也是 app 调用方将传入的值），不看 TS 结果。A/B 与本人 50 局的 isMe 差异均为零。改名或显示名撞车的局如果出现，会作为登记表外差异暴露，交给人判断。行为由 `input::should_mark_me_by_puuid_when_renamed` 覆盖。
 - **P1-F3 依据**：回归局 A/B 共 20 人，`sightWardsBoughtInGame` 全为 0。`visionWardsBoughtInGame` 有 16 人非 0；20 人中 16 人与时间线 `ITEM_PURCHASED` itemId 2055（真眼）的次数相等，不相等的 4 人都是辅助位，且 LCU 的数更大。
 - **入库黄金**：除 A/B 外，还有三份由回归局 A 派生、经 TS 脚本实际生成的黄金。`regression-a-q400` 把 `game.queueId` 改为 400；`regression-a-missing-names` 修改了 gameDetail 身份：pid 3 删 `tagLine`，pid 7 删 `gameName`/`tagLine` 并加 `summonerName`，pid 8 的名字字段全删；`regression-a-app-blank-names` 先经 app `Game` serde 往返（与本人语料同形），再把 pid 3 的 tagLine、pid 7 的 gameName/tagLine（另设 summonerName）、pid 8 的 gameName/summonerName 置为空串。`cargo test` 会钉住每份黄金的登记内差异计数（按登记编号）。
+- **P2 对拍口径（修复垫片，2026-11-29）**：黄金升到 v2，`expected` 追加 `timelineCards` / `teamContext` / `cardSelection`。这三段由 TS 生成器在两个修复垫片下产出：P1-F1 用 `vi.mock` 把 `classifyMode(400, 非 CHERRY)` 换成 `classifyMode(420, …)`；P1-F4 因 `buildDisplayName` 是模块私有函数而 mock 不到，改为重建 `CardInput`（先断言与 `snapshot.timeline` 逐字节相同）后把名册名字换成 F4 规则重算。`expected.snapshot` 仍是纯 TS，P1 登记项与各黄金的钉住计数不变；卡片层没有登记项，任何差异都是移植错误。`parity.rs` 同时接受 v1（只比 P1 部分）与 v2。
 
 ### 子项目 2 待办 / 待用户决定
 
@@ -157,6 +158,8 @@ TS 现有相关单测（`scoring/__tests__`、`timeline` 卡片、`positionAssig
   - 400 只保留快照黄金，不进评分黄金。
   
   终审倾向垫片。F4 若卡片文本含玩家名，同一问题同样适用。
+
+  **P2 已落实（2026-11-29）**：卡片层用垫片（见「已登记差异」的「P2 对拍口径」）；死亡卡文本含玩家名，F4 同样走垫片。P3 的分数 / 标签黄金沿用同一机制，F1 影响评分的标注复测仍在 P3 执行。
 - **(b) SGP 两条路径的装配不一致**：TS 基线 `scripts/baseline/corpus.ts#toScoringInputs` 直接用原始 `teamPosition`、不做推断，`mapId` 写死，名字为空；Rust 的 `from_sgp` + `build_snapshot` 会解析分路，并优先取 `summary.map_id`。SGP 冒烟只检查有真值分路的玩家。P3 / 子项目 3 要么让 `toScoringInputs` 输出真正的 SGP 对拍目标，要么把这处差异登记并附标注复测数据。
 - **(c) app 路径字段丢失风险（F3 待办的推广）**：app 的 `Stats` 里没有的任何 `LcuStats` 字段，经往返后都会变成 0 / None；个人语料两侧都有同一个洞，对拍看不出来。子项目 2 要加测试，确认每个 `LcuStats` 键都能在 `Game` 序列化后保留，或改成 command 直接读原始 LCU JSON。
 - **P3 前性能项**：`js_to_fixed` 每次调用要格式化约 1100 个字符，在基线规模使用前需要加快速路径。
