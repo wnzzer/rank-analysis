@@ -78,17 +78,52 @@ function sgpExpected({ summary: g, slim }: SgpInput): unknown {
   return JSON.parse(JSON.stringify({ deaths, metrics, scores }))
 }
 
-/** 去掉 puuid（只用于采集去重，黄金不带个人标识） */
+/** SUMMARY 玩家里评分与对拍会读的字段（白名单：其余键，含 puuid / 昵称类，一律不写出） */
+const PARTICIPANT_KEYS = [
+  'participantId',
+  'teamId',
+  'championId',
+  'win',
+  'kills',
+  'deaths',
+  'assists',
+  'totalDamageDealtToChampions',
+  'goldEarned',
+  'totalMinionsKilled',
+  'neutralMinionsKilled',
+  'visionScore',
+  'damageDealtToObjectives',
+  'timeCCingOthers',
+  'teamPosition'
+] as const
+
+/** 只留白名单字段（黄金不带个人标识；puuid 只用于采集去重） */
 function anonymize(g: SummaryGame): SummaryGame {
   return {
-    ...g,
+    gameId: g.gameId,
+    platformId: g.platformId,
+    queueId: g.queueId,
+    gameDuration: g.gameDuration,
+    gameVersion: g.gameVersion,
     participants: g.participants.map(p => {
-      const q = { ...p }
-      delete q.puuid
-      return q
+      const q: Record<string, unknown> = {}
+      for (const k of PARTICIPANT_KEYS) if (p[k] !== undefined) q[k] = p[k]
+      return q as unknown as SummaryGame['participants'][number]
     })
   }
 }
+
+/**
+ * 时间线里 participants[].puuid 置空。Rust SGP 路径（scoring_inputs_from_summary）不读 slim 的 puuid
+ * （只有 LCU 路径 from_lcu 的 remap 读），评分不受影响
+ */
+function blankSlimPuuid(slim: SlimTimeline | null): SlimTimeline | null {
+  if (!slim) return null
+  return { ...slim, participants: slim.participants.map(p => ({ ...p, puuid: '' })) }
+}
+
+/** 防泄漏：整份黄金里不得出现 UUID 形状的值（36 位 puuid） */
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
 
 /** PARITY_SGP_RAW：games.jsonl + details/ */
 function fromRaw(dir: string, limit: number): SgpInput[] {
@@ -96,10 +131,13 @@ function fromRaw(dir: string, limit: number): SgpInput[] {
   const detailsDir = path.join(dir, 'details')
   const have = new Set(fs.existsSync(detailsDir) ? fs.readdirSync(detailsDir) : [])
   const out: SgpInput[] = []
+  let candidates = 0
+  let skipped = 0
   for (const g of games) {
     if (out.length >= limit) break
     const file = `${g.gameId}.json.gz`
     if (!have.has(file)) continue
+    candidates++
     let slim: SlimTimeline
     try {
       const raw = JSON.parse(
@@ -107,9 +145,14 @@ function fromRaw(dir: string, limit: number): SgpInput[] {
       )
       slim = slimFromDetails((raw.json ?? raw) as RawDetailsJson)
     } catch {
+      skipped++
       continue
     }
     out.push({ name: String(g.gameId), summary: g, slim })
+  }
+  console.log(`DETAILS 不可读而跳过 ${skipped} / ${candidates}`)
+  if (skipped > candidates * 0.05) {
+    throw new Error(`DETAILS 不可读比例过高：${skipped} / ${candidates}`)
   }
   return out
 }
@@ -200,6 +243,9 @@ describe('sgp parity golden', () => {
         '需设 PARITY_SGP_RAW / PARITY_SGP_FROM_LCU / PARITY_FROM=golden 之一'
       ).toBeTruthy()
       const limit = Number(process.env.PARITY_SGP_LIMIT ?? DEFAULT_LIMIT)
+      if (!Number.isInteger(limit) || limit <= 0) {
+        throw new Error(`PARITY_SGP_LIMIT 必须是正整数，实际为 ${process.env.PARITY_SGP_LIMIT}`)
+      }
       inputs = fromRaw(path.resolve(process.env.PARITY_SGP_RAW as string), limit)
     }
     fs.mkdirSync(outDir, { recursive: true })
@@ -208,14 +254,21 @@ describe('sgp parity golden', () => {
     const failed: string[] = []
     for (const input of inputs) {
       try {
+        const clean: SgpInput = {
+          name: input.name,
+          summary: anonymize(input.summary),
+          slim: blankSlimPuuid(input.slim)
+        }
         const golden = {
           version: GOLDEN_VERSION,
           kind: 'sgp',
           name: input.name,
-          input: { summary: anonymize(input.summary), slim: input.slim },
-          expected: sgpExpected(input)
+          input: { summary: clean.summary, slim: clean.slim },
+          expected: sgpExpected(clean)
         }
-        fs.writeFileSync(path.join(outDir, `${input.name}.golden.json`), JSON.stringify(golden))
+        const text = JSON.stringify(golden)
+        if (UUID_RE.test(text)) throw new Error('黄金里出现 UUID 形状的值（疑似 puuid），拒绝写出')
+        fs.writeFileSync(path.join(outDir, `${input.name}.golden.json`), text)
         written++
         if (input.slim) withTimeline++
       } catch (err) {

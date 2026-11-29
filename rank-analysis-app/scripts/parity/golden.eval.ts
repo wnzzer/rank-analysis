@@ -267,12 +267,16 @@ describe('parity golden', () => {
     let written = 0
     let cardCount = 0
     let scoreCount = 0
+    let skippedNonLcu = 0
     const failed: string[] = []
     for (const file of files) {
       const name = file.replace(fromGolden ? /\.golden\.json$/ : /\.json$/, '')
       try {
         const raw = JSON.parse(fs.readFileSync(path.join(inDir, file), 'utf8'))
-        if (fromGolden && raw.kind !== 'lcu') continue
+        if (fromGolden && raw.kind !== 'lcu') {
+          skippedNonLcu++
+          continue
+        }
         const { game, slim } = (fromGolden ? raw.input : raw) as {
           game: Game
           slim?: SlimTimeline | null
@@ -329,6 +333,7 @@ describe('parity golden', () => {
     console.log(
       `写出 ${written} 份黄金（时间线卡片共 ${cardCount} 张，评分共 ${scoreCount} 人），失败 ${failed.length}${failed.length ? '：' + failed.join('；') : ''}`
     )
+    if (skippedNonLcu > 0) console.log(`跳过 ${skippedNonLcu} 份非 lcu 黄金`)
     expect(failed).toEqual([])
     expect(written).toBeGreaterThan(0)
   })
