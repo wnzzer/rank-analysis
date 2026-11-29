@@ -4,6 +4,9 @@
 //! 被连累（败方且 ≥P70，或本队唯一最高且 ≥P40；不需要证据）→ 被爆（<P70、对线或死亡质量 ≤P10、有证据）→
 //! 犯罪（败方、无证据；有时间线 ≤P30、无时间线 ≤P20，且须是本队最低分，非最低分要 ≤P10）→
 //! 缚地灵（团战 ≤P10 且发育 ≥P60）→ 正常。减责证据只给低分玩家减责，不参与高分玩家的判定。
+//!
+//! P3-L1（用户 2026-11-29 决定，规格「P3 附加：新标签体系」）：[`decide_label_p3`] 在原判定之上改写为
+//! 胜方 Carry / 碾压 / 缚地灵 / 正常、败方 甩锅 / 缚地灵 / 尽力 / 被爆 / 犯罪 / 正常；`被连累` 只保留为可解析的旧名。
 
 use serde::{Deserialize, Serialize};
 
@@ -22,12 +25,19 @@ pub enum VerdictLabel {
     Crime,
     #[serde(rename = "被爆")]
     Stomped,
+    /// 只读旧名：P3-L1 起新判定不再产出（改名「甩锅」），保留用于解析存量快照
     #[serde(rename = "被连累")]
     Dragged,
     #[serde(rename = "缚地灵")]
     Tethered,
     #[serde(rename = "正常")]
     Normal,
+    /// P3-L1：败方「这把不怪你」（原「被连累」改名，判定不变）
+    #[serde(rename = "甩锅")]
+    Blameless,
+    /// P3-L1：胜方对线碾压（对线分项 ≥ 同位置 P90 且 14 分钟对位经济差 ≥ +1500）
+    #[serde(rename = "碾压")]
+    Dominant,
 }
 
 impl VerdictLabel {
@@ -41,6 +51,8 @@ impl VerdictLabel {
             VerdictLabel::Dragged => "被连累",
             VerdictLabel::Tethered => "缚地灵",
             VerdictLabel::Normal => "正常",
+            VerdictLabel::Blameless => "甩锅",
+            VerdictLabel::Dominant => "碾压",
         }
     }
 }
@@ -177,6 +189,50 @@ pub fn decide_label(i: &LabelInput<'_>) -> VerdictLabel {
         return VerdictLabel::Tethered;
     }
     VerdictLabel::Normal
+}
+
+/// P3-L1 碾压：14 分钟对位经济差下限
+pub const DOMINANT_GOLD_DIFF14: f64 = 1500.0;
+/// P3-L1 碾压：对线分项百分位下限（同位置对线十分位）
+pub const DOMINANT_LANE_PERCENTILE: u32 = 90;
+/// P3-L1 败方尽力：总分百分位下限
+pub const LOSER_TRIED_PERCENTILE: u32 = 50;
+
+/// 新标签体系（P3-L1）：在原判定 [`decide_label`] 之上改写，按顺序命中即停。
+///
+/// - 胜方：Carry（原判定）→ 碾压（对线 ≥ P90 且 `gold_diff14` ≥ +1500；无对线十分位 / 对线分项为空 / 无时间线时不成立）→ 缚地灵（原判定）→ 正常
+/// - 败方：甩锅（原判定为被连累）→ 缚地灵（原判定；用户 2026-11-29 修订，排在尽力之前）→ 尽力（总分 ≥ P50）→ 原判定（被爆 / 犯罪 / 正常）
+///
+/// `gold_diff14` 取该玩家时间线指标 `goldDiff14`；不改总分，只改标签
+pub fn decide_label_p3(i: &LabelInput<'_>, gold_diff14: Option<f64>) -> VerdictLabel {
+    let old = decide_label(i);
+    let t = i.thresholds;
+    if i.win {
+        if old == VerdictLabel::Carry {
+            return VerdictLabel::Carry;
+        }
+        let lane_high = matches!(
+            (t.sub_deciles(SubScoreKey::Lane), i.sub.lane),
+            (Some(d), Some(v)) if v >= decile_at(d, DOMINANT_LANE_PERCENTILE)
+        );
+        if lane_high && gold_diff14.is_some_and(|g| g >= DOMINANT_GOLD_DIFF14) {
+            return VerdictLabel::Dominant;
+        }
+        if old == VerdictLabel::Tethered {
+            return VerdictLabel::Tethered;
+        }
+        return VerdictLabel::Normal;
+    }
+    if old == VerdictLabel::Dragged {
+        return VerdictLabel::Blameless;
+    }
+    if old == VerdictLabel::Tethered {
+        return VerdictLabel::Tethered;
+    }
+    if i.total >= decile_at(&t.total, LOSER_TRIED_PERCENTILE) {
+        return VerdictLabel::Tried;
+    }
+    old
 }
 
 #[cfg(test)]
@@ -842,5 +898,252 @@ mod tests {
                 l
             );
         }
+    }
+
+    // ═════ P3-L1 新标签体系 ═════
+    fn label_p3(i: LabelInput<'_>, gold_diff14: Option<f64>) -> &'static str {
+        decide_label_p3(&i, gold_diff14).as_str()
+    }
+
+    #[test]
+    fn should_keep_carry_for_winner_under_p3_l1() {
+        let th = label_threshold_cell();
+        let b = LabelInput {
+            win: true,
+            team_best: true,
+            total: 0.9,
+            ..base(&th)
+        };
+        assert_eq!(label_p3(b, Some(5000.0)), "Carry");
+    }
+
+    #[test]
+    fn should_turn_tried_winner_into_dominant_or_normal_under_p3_l1() {
+        let th = label_threshold_cell();
+        let tried = LabelInput {
+            win: true,
+            total: 0.6,
+            sub: lane(1.5),
+            ..base(&th)
+        };
+        assert_eq!(label(tried), "尽力");
+        assert_eq!(label_p3(tried, Some(1500.0)), "碾压");
+        assert_eq!(label_p3(tried, Some(1499.0)), "正常");
+        assert_eq!(label_p3(tried, None), "正常");
+        assert_eq!(
+            label_p3(
+                LabelInput {
+                    sub: lane(1.49),
+                    ..tried
+                },
+                Some(3000.0)
+            ),
+            "正常"
+        );
+    }
+
+    /// 规则推出、规格转移清单漏列：胜方「正常」也可能碾压（碾压不看总分）
+    #[test]
+    fn should_let_normal_winner_dominate_under_p3_l1() {
+        let th = label_threshold_cell();
+        let normal = LabelInput {
+            win: true,
+            total: 0.4,
+            sub: lane(1.6),
+            ..base(&th)
+        };
+        assert_eq!(label(normal), "正常");
+        assert_eq!(label_p3(normal, Some(2000.0)), "碾压");
+    }
+
+    #[test]
+    fn should_keep_tethered_winner_unless_dominant_under_p3_l1() {
+        let th = label_threshold_cell();
+        let sub = SubScores {
+            lane: Some(1.5),
+            teamfight: Some(-1.3),
+            growth: Some(0.5),
+            ..SubScores::default()
+        };
+        let tethered = LabelInput {
+            win: true,
+            total: 0.1,
+            sub,
+            ..base(&th)
+        };
+        assert_eq!(label(tethered), "缚地灵");
+        assert_eq!(label_p3(tethered, Some(1000.0)), "缚地灵");
+        assert_eq!(label_p3(tethered, Some(1500.0)), "碾压");
+    }
+
+    /// 胜方不再有「被爆」：原判定为被爆的胜方落到碾压或正常
+    #[test]
+    fn should_drop_stomped_for_winner_under_p3_l1() {
+        let th = label_threshold_cell();
+        let stomped = LabelInput {
+            win: true,
+            total: 0.0,
+            mitigated: true,
+            sub: death_quality(-1.5),
+            ..base(&th)
+        };
+        assert_eq!(label(stomped), "被爆");
+        assert_eq!(label_p3(stomped, Some(2000.0)), "正常");
+    }
+
+    #[test]
+    fn should_not_dominate_without_lane_thresholds_or_lane_score() {
+        let bare = ThresholdCell {
+            sub: HashMap::new(),
+            ..label_threshold_cell()
+        };
+        let i = LabelInput {
+            win: true,
+            total: 0.6,
+            sub: lane(3.0),
+            ..base(&bare)
+        };
+        assert_eq!(label_p3(i, Some(5000.0)), "正常");
+        let th = label_threshold_cell();
+        let no_lane = LabelInput {
+            win: true,
+            total: 0.6,
+            ..base(&th)
+        };
+        assert_eq!(label_p3(no_lane, Some(5000.0)), "正常");
+    }
+
+    #[test]
+    fn should_rename_dragged_to_blameless_under_p3_l1() {
+        let th = label_threshold_cell();
+        let dragged = LabelInput {
+            total: 0.35,
+            ..base(&th)
+        };
+        assert_eq!(label(dragged), "被连累");
+        assert_eq!(label_p3(dragged, None), "甩锅");
+        let lone_best = LabelInput {
+            total: -0.05,
+            team_best: true,
+            ..base(&th)
+        };
+        assert_eq!(label_p3(lone_best, None), "甩锅");
+    }
+
+    #[test]
+    fn should_label_loser_at_p50_as_tried_under_p3_l1() {
+        let th = label_threshold_cell();
+        let b = base(&th);
+        assert_eq!(label(LabelInput { total: 0.0, ..b }), "正常");
+        assert_eq!(label_p3(LabelInput { total: 0.0, ..b }, None), "尽力");
+        assert_eq!(label_p3(LabelInput { total: 0.2, ..b }, None), "尽力");
+        assert_eq!(label_p3(LabelInput { total: -0.01, ..b }, None), "正常");
+    }
+
+    #[test]
+    fn should_keep_crime_for_loser_under_p3_l1() {
+        let th = label_threshold_cell();
+        assert_eq!(
+            label_p3(
+                LabelInput {
+                    total: -0.6,
+                    ..base(&th)
+                },
+                None
+            ),
+            "犯罪"
+        );
+    }
+
+    /// 败方被爆在总分 ≥ P50 时先落到尽力；缚地灵排在尽力之前（用户 2026-11-29 修订），不被总分盖掉
+    #[test]
+    fn should_promote_stomped_loser_at_p50_but_keep_tethered_under_p3_l1() {
+        let th = label_threshold_cell();
+        let stomped = LabelInput {
+            total: 0.1,
+            mitigated: true,
+            sub: lane(-2.0),
+            ..base(&th)
+        };
+        assert_eq!(label(stomped), "被爆");
+        assert_eq!(label_p3(stomped, None), "尽力");
+        assert_eq!(
+            label_p3(
+                LabelInput {
+                    total: -0.9,
+                    ..stomped
+                },
+                None
+            ),
+            "被爆"
+        );
+        let sub = SubScores {
+            teamfight: Some(-1.3),
+            growth: Some(0.5),
+            ..SubScores::default()
+        };
+        let tethered = LabelInput {
+            total: 0.1,
+            sub,
+            ..base(&th)
+        };
+        assert_eq!(label(tethered), "缚地灵");
+        assert_eq!(label_p3(tethered, None), "缚地灵");
+    }
+
+    /// 新体系不再产出「被连累」，胜方不再产出「尽力」「被爆」（网格遍历）
+    #[test]
+    fn should_never_emit_retired_labels_under_p3_l1() {
+        let th = label_threshold_cell();
+        for win in [true, false] {
+            for team_best in [true, false] {
+                for mitigated in [true, false] {
+                    for t in -12..=12 {
+                        for l in [-2.0, -1.5, 0.0, 1.5, 2.0] {
+                            let i = LabelInput {
+                                win,
+                                team_best,
+                                mitigated,
+                                total: f64::from(t) / 10.0,
+                                sub: lane(l),
+                                ..base(&th)
+                            };
+                            let got = decide_label_p3(&i, Some(2000.0));
+                            assert_ne!(got, VerdictLabel::Dragged);
+                            if win {
+                                assert!(
+                                    ![VerdictLabel::Tried, VerdictLabel::Stomped].contains(&got),
+                                    "{got:?}"
+                                );
+                            } else {
+                                assert!(
+                                    ![VerdictLabel::Carry, VerdictLabel::Dominant].contains(&got),
+                                    "{got:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn should_serialize_new_labels_as_chinese() {
+        assert_eq!(
+            serde_json::to_value(VerdictLabel::Blameless).unwrap(),
+            "甩锅"
+        );
+        assert_eq!(
+            serde_json::to_value(VerdictLabel::Dominant).unwrap(),
+            "碾压"
+        );
+        assert_eq!(VerdictLabel::Blameless.as_str(), "甩锅");
+        assert_eq!(VerdictLabel::Dominant.as_str(), "碾压");
+        // 存量快照里的「被连累」仍可解析
+        assert_eq!(
+            serde_json::from_value::<VerdictLabel>("被连累".into()).unwrap(),
+            VerdictLabel::Dragged
+        );
     }
 }

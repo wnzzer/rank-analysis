@@ -18,13 +18,15 @@ use serde_json::{json, Value};
 use super::input::{from_lcu, LcuGame, NameTable, SgpSummary};
 use super::scoring::baseline::DEFAULT_SCORING_DATA;
 use super::scoring::score::{
-    score_players, score_snapshot, scoring_inputs_from_summary, ScoringContext, LANED_QUEUES,
+    score_players_with, score_snapshot_with, scoring_inputs_from_summary, ScoringContext,
+    LANED_QUEUES,
 };
 use super::snapshot::build_snapshot;
 use super::timeline::geometry::fmt_time;
 use super::timeline::{
     build_snapshot_timeline, extract_numbers, select_cards, ReviewMode, TimelineCard,
 };
+use super::Fixes;
 use crate::lcu::api::timeline::SlimTimeline;
 
 /// 黄金格式版本（与 `scripts/parity/golden.eval.ts` / `sgpGolden.eval.ts` 的 `GOLDEN_VERSION` 同步）
@@ -916,7 +918,9 @@ fn check_lcu_golden(golden: &Value, name: String, version: u64) -> Result<Golden
             deaths = to_json(&name, "阵亡归责", &t.deaths)?;
             metrics = to_json(&name, "时间线指标", &t.metrics)?;
         }
-        let rust_scores = score_snapshot(&snap, snap_tl.as_ref(), &DEFAULT_SCORING_DATA);
+        // R₀（全部修复关闭）与 TS 比；修复后的阶段在 T2 加入
+        let rust_scores =
+            score_snapshot_with(&snap, snap_tl.as_ref(), &DEFAULT_SCORING_DATA, Fixes::NONE);
         scores = to_json(&name, "评分", &rust_scores)?;
         scores_compared = expected["scores"].as_array().map(Vec::len);
         diff_json("deaths", &expected["deaths"], &deaths, &mut diffs);
@@ -976,7 +980,7 @@ fn check_sgp_golden(golden: &Value, name: String, version: u64) -> Result<Golden
     let scores = to_json(
         &name,
         "评分",
-        &score_players(&s.inputs, ctx, &DEFAULT_SCORING_DATA),
+        &score_players_with(&s.inputs, ctx, &DEFAULT_SCORING_DATA, Fixes::NONE),
     )?;
     let mut diffs = Vec::new();
     diff_json("deaths", &expected["deaths"], &deaths, &mut diffs);
