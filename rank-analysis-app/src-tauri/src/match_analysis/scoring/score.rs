@@ -1141,4 +1141,25 @@ mod tests {
             );
         }
     }
+
+    /// 无分路（`has_lanes: false`）时即使有正的 gold_diff14 也不出碾压（对线分项为空）
+    #[test]
+    fn should_not_dominate_without_lanes_even_with_positive_gold_diff() {
+        let mut players = game();
+        for p in players.iter_mut().filter(|p| p.win) {
+            p.timeline = Some(TimelineMetricValues {
+                gold_diff14: Some(5000.0),
+                ..zero_timeline_metrics()
+            });
+        }
+        let ctx = ScoringContext {
+            queue_id: 420,
+            has_lanes: false,
+        };
+        let out = score_players_with(&players, ctx, &unit_scoring_data(), Fixes::ALL);
+        for s in &out {
+            assert_eq!(s.sub.lane, None);
+            assert_ne!(s.label, VerdictLabel::Dominant);
+        }
+    }
 }

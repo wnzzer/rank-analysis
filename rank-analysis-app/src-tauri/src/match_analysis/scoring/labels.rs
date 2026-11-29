@@ -147,6 +147,22 @@ pub struct LabelInput<'a> {
     pub team_worst: bool,
 }
 
+/// 缚地灵条件：团战分项 ≤ 同位置 P10 且发育分项 ≥ P60（分项阈值缺失时不成立）
+fn meets_tethered_criteria(i: &LabelInput<'_>) -> bool {
+    let sub_cut = |k: SubScoreKey, p: u32| -> Option<f64> {
+        i.thresholds.sub_deciles(k).map(|d| decile_at(d, p))
+    };
+    let low = matches!(
+        (sub_cut(SubScoreKey::Teamfight, 10), i.sub.get(SubScoreKey::Teamfight)),
+        (Some(cut), Some(v)) if v <= cut
+    );
+    let high = matches!(
+        (sub_cut(SubScoreKey::Growth, 60), i.sub.get(SubScoreKey::Growth)),
+        (Some(cut), Some(v)) if v >= cut
+    );
+    low && high
+}
+
 /// 由分数与证据判标签（TS `decideLabel`）；分项阈值缺失时该分项条件不成立
 pub fn decide_label(i: &LabelInput<'_>) -> VerdictLabel {
     let t = i.thresholds;
@@ -154,9 +170,6 @@ pub fn decide_label(i: &LabelInput<'_>) -> VerdictLabel {
         |k: SubScoreKey, p: u32| -> Option<f64> { t.sub_deciles(k).map(|d| decile_at(d, p)) };
     let low = |k: SubScoreKey| -> bool {
         matches!((sub_cut(k, 10), i.sub.get(k)), (Some(cut), Some(v)) if v <= cut)
-    };
-    let high = |k: SubScoreKey| -> bool {
-        matches!((sub_cut(k, 60), i.sub.get(k)), (Some(cut), Some(v)) if v >= cut)
     };
     let p70 = decile_at(&t.total, 70);
 
@@ -185,7 +198,7 @@ pub fn decide_label(i: &LabelInput<'_>) -> VerdictLabel {
     if !i.win && i.total <= decile_at(&t.total, crime_line) && !i.mitigated {
         return VerdictLabel::Crime;
     }
-    if low(SubScoreKey::Teamfight) && high(SubScoreKey::Growth) {
+    if meets_tethered_criteria(i) {
         return VerdictLabel::Tethered;
     }
     VerdictLabel::Normal
@@ -200,8 +213,8 @@ pub const LOSER_TRIED_PERCENTILE: u32 = 50;
 
 /// 新标签体系（P3-L1）：在原判定 [`decide_label`] 之上改写，按顺序命中即停。
 ///
-/// - 胜方：Carry（原判定）→ 碾压（对线 ≥ P90 且 `gold_diff14` ≥ +1500；无对线十分位 / 对线分项为空 / 无时间线时不成立）→ 缚地灵（原判定）→ 正常
-/// - 败方：甩锅（原判定为被连累）→ 缚地灵（原判定；用户 2026-11-29 修订，排在尽力之前）→ 尽力（总分 ≥ P50）→ 原判定（被爆 / 犯罪 / 正常）
+/// - 胜方：Carry（原判定）→ 碾压（对线 ≥ P90 且 `gold_diff14` ≥ +1500；无对线十分位 / 对线分项为空 / 无时间线时不成立）→ 缚地灵（按条件判定，不看原标签）→ 正常
+/// - 败方：甩锅（原判定为被连累）→ 缚地灵（按条件判定，不看原标签；用户 2026-11-29 修订，排在尽力之前，负面信号不被总分盖掉）→ 尽力（总分 ≥ P50）→ 原判定（被爆 / 犯罪 / 正常）
 ///
 /// `gold_diff14` 取该玩家时间线指标 `goldDiff14`；不改总分，只改标签
 pub fn decide_label_p3(i: &LabelInput<'_>, gold_diff14: Option<f64>) -> VerdictLabel {
@@ -218,7 +231,7 @@ pub fn decide_label_p3(i: &LabelInput<'_>, gold_diff14: Option<f64>) -> VerdictL
         if lane_high && gold_diff14.is_some_and(|g| g >= DOMINANT_GOLD_DIFF14) {
             return VerdictLabel::Dominant;
         }
-        if old == VerdictLabel::Tethered {
+        if meets_tethered_criteria(i) {
             return VerdictLabel::Tethered;
         }
         return VerdictLabel::Normal;
@@ -226,7 +239,7 @@ pub fn decide_label_p3(i: &LabelInput<'_>, gold_diff14: Option<f64>) -> VerdictL
     if old == VerdictLabel::Dragged {
         return VerdictLabel::Blameless;
     }
-    if old == VerdictLabel::Tethered {
+    if meets_tethered_criteria(i) {
         return VerdictLabel::Tethered;
     }
     if i.total >= decile_at(&t.total, LOSER_TRIED_PERCENTILE) {
@@ -876,6 +889,8 @@ mod tests {
             VerdictLabel::Dragged,
             VerdictLabel::Tethered,
             VerdictLabel::Normal,
+            VerdictLabel::Blameless,
+            VerdictLabel::Dominant,
         ];
         let json: Vec<String> = all
             .iter()
@@ -889,7 +904,17 @@ mod tests {
             .collect();
         assert_eq!(
             json,
-            ["Carry", "尽力", "犯罪", "被爆", "被连累", "缚地灵", "正常"]
+            [
+                "Carry",
+                "尽力",
+                "犯罪",
+                "被爆",
+                "被连累",
+                "缚地灵",
+                "正常",
+                "甩锅",
+                "碾压"
+            ]
         );
         for l in all {
             assert_eq!(serde_json::to_value(l).unwrap(), l.as_str());
@@ -1145,5 +1170,78 @@ mod tests {
             serde_json::from_value::<VerdictLabel>("被连累".into()).unwrap(),
             VerdictLabel::Dragged
         );
+    }
+
+    /// 缚地灵按条件判定：败方原判定为被爆、总分 ≥ P50，仍是缚地灵（负面信号不被总分盖掉）
+    #[test]
+    fn should_judge_tethered_by_criteria_for_stomped_loser_at_p50() {
+        let th = label_threshold_cell();
+        let sub = SubScores {
+            death_quality: Some(-1.5),
+            teamfight: Some(-1.3),
+            growth: Some(0.5),
+            ..SubScores::default()
+        };
+        let i = LabelInput {
+            total: 0.1,
+            mitigated: true,
+            sub,
+            ..base(&th)
+        };
+        assert_eq!(label(i), "被爆");
+        assert_eq!(label_p3(i, None), "缚地灵");
+    }
+
+    /// 胜方原判定为尽力 / 被爆，满足缚地灵条件则为缚地灵
+    #[test]
+    fn should_judge_tethered_by_criteria_for_tried_and_stomped_winner() {
+        let th = label_threshold_cell();
+        let sub = SubScores {
+            teamfight: Some(-1.3),
+            growth: Some(0.5),
+            ..SubScores::default()
+        };
+        let tried = LabelInput {
+            win: true,
+            total: 0.6,
+            sub,
+            ..base(&th)
+        };
+        assert_eq!(label(tried), "尽力");
+        assert_eq!(label_p3(tried, None), "缚地灵");
+        let sub = SubScores {
+            death_quality: Some(-1.5),
+            ..sub
+        };
+        let stomped = LabelInput {
+            win: true,
+            total: 0.0,
+            mitigated: true,
+            sub,
+            ..base(&th)
+        };
+        assert_eq!(label(stomped), "被爆");
+        assert_eq!(label_p3(stomped, None), "缚地灵");
+    }
+
+    /// 胜方原判定为被爆（死亡质量 ≤ P10）但对线 ≥ P90 且 gd14 ≥ +1500 → 碾压
+    #[test]
+    fn should_let_stomped_winner_dominate_under_p3_l1() {
+        let th = label_threshold_cell();
+        let sub = SubScores {
+            lane: Some(1.5),
+            death_quality: Some(-1.5),
+            ..SubScores::default()
+        };
+        let i = LabelInput {
+            win: true,
+            total: 0.0,
+            mitigated: true,
+            sub,
+            ..base(&th)
+        };
+        assert_eq!(label(i), "被爆");
+        assert_eq!(label_p3(i, Some(1500.0)), "碾压");
+        assert_eq!(label_p3(i, Some(1499.0)), "正常");
     }
 }
