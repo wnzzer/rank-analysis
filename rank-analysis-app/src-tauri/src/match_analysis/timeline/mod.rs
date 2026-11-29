@@ -390,7 +390,7 @@ pub fn build_snapshot_timeline(
 mod tests {
     use super::*;
     use crate::lcu::api::timeline::SlimEvent;
-    use crate::match_analysis::timeline::test_helpers::{input, roster, timeline};
+    use crate::match_analysis::timeline::test_helpers::{frame, input, roster, timeline};
     use serde_json::json;
 
     use crate::match_analysis::input::{from_lcu, LcuGame, MatchInput, NameTable};
@@ -620,10 +620,14 @@ mod tests {
         assert!(extract_numbers("大招 未学").is_empty());
     }
 
-    /// Rust 新增：同一分钟的卡片保持提取器顺序（转折→团战→死亡→出装→加点→对线→视野），编号按类各自递增
+    /// Rust 新增：同一分钟的卡片保持提取器顺序（转折→团战→死亡→出装→加点→对线→视野），编号按类各自递增。
+    /// 给一帧 10 人站位：P2-F1 起帧里没出现的玩家不出视野卡
     #[test]
     fn should_keep_extractor_order_for_same_minute() {
-        let cards = build_timeline_cards(&input(timeline(vec![], vec![death_at(0, 7, 4)])));
+        let cards = build_timeline_cards(&input(timeline(
+            vec![frame(0, vec![])],
+            vec![death_at(0, 7, 4)],
+        )));
         let got: Vec<&str> = cards.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
             got,

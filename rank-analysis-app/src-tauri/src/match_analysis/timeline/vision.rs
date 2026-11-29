@@ -17,7 +17,10 @@ fn bump(buckets: &mut [i64], b: i64) {
     }
 }
 
-/// 生成视野卡（TS `buildVisionCards`）：名册里每人一张，weight 固定 0.5
+/// 生成视野卡（TS `buildVisionCards`）：名册里每人一张，weight 固定 0.5。
+///
+/// 登记差异 P2-F1：名册里在任何帧都没出现的玩家（remap 失配，其事件也被记成 0）不出卡；
+/// TS 会给这种玩家出一张全 0 的视野卡，模型会把它当成「全场没插眼」
 pub fn build_vision_cards(input: &CardInput) -> Vec<CardDraft> {
     if !input.has_lanes {
         return Vec::new();
@@ -25,8 +28,14 @@ pub fn build_vision_cards(input: &CardInput) -> Vec<CardDraft> {
     let (tl, roster) = (&input.tl, &input.roster);
     let last_ts = tl.frames.last().map_or(0, |f| f.timestamp);
     let buckets = 1_i64.max((last_ts as f64 / BUCKET_MS as f64).ceil() as i64);
+    let in_frames = |pid: i64| {
+        tl.frames
+            .iter()
+            .any(|f| f.players.iter().any(|p| p.participant_id == pid))
+    };
     roster
         .iter()
+        .filter(|me| in_frames(me.participant_id))
         .map(|me| {
             let mut placed = vec![0_i64; buckets as usize];
             let mut killed = vec![0_i64; buckets as usize];
@@ -69,6 +78,7 @@ pub fn build_vision_cards(input: &CardInput) -> Vec<CardDraft> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lcu::api::timeline::SlimFrame;
     use crate::match_analysis::timeline::test_helpers::{frame, input, timeline};
 
     fn ward(timestamp: i64, ward_type: &str) -> SlimEvent {
@@ -110,5 +120,31 @@ mod tests {
                 .map(|c| c.text.as_str()),
             Some("剑魔 视野｜0-10分钟 插眼0 排眼0｜10-20分钟 插眼0 排眼0｜真眼 0")
         );
+    }
+
+    /// P2-F1：remap 失配的玩家（帧里一次都没出现）不出全 0 视野卡，其他玩家的卡不变
+    #[test]
+    fn should_skip_vision_card_for_player_without_frames() {
+        let without_3 = |timestamp: i64| SlimFrame {
+            timestamp,
+            players: frame(timestamp, vec![])
+                .players
+                .into_iter()
+                .filter(|p| p.participant_id != 3)
+                .collect(),
+        };
+        let events = vec![ward(100000, "YELLOW_TRINKET")];
+        let full = build_vision_cards(&input(timeline(
+            vec![frame(0, vec![]), frame(1200000, vec![])],
+            events.clone(),
+        )));
+        let cards = build_vision_cards(&input(timeline(
+            vec![without_3(0), without_3(1200000)],
+            events,
+        )));
+        assert!(cards.iter().all(|c| c.subjects[0] != 3), "{cards:?}");
+        let others: Vec<&CardDraft> = full.iter().filter(|c| c.subjects[0] != 3).collect();
+        assert_eq!(cards.iter().collect::<Vec<_>>(), others);
+        assert_eq!(cards.len(), 9);
     }
 }
