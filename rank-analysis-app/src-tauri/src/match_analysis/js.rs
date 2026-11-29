@@ -106,6 +106,77 @@ pub fn js_fixed_num(x: f64, digits: usize) -> f64 {
     js_to_fixed(x, digits).parse().unwrap_or(f64::NAN)
 }
 
+/// JS `Math.hypot(a, b)`，逐位复刻 V8：按最大绝对值归一、Kahan 补偿求和、开方后乘回。
+///
+/// Rust `f64::hypot` 调平台 libm，不保证与 V8 逐位相同；朴素 `sqrt(a²+b²)` 在 `(3414, -7330)`
+/// 这类点上与 V8 差 1 ulp。区域判定（`≤ 1000` 码）与距离取整在边界上会因此分叉，时间线几何一律用本函数。
+///
+/// # 行为（与 V8 `MathHypot` 同序）
+/// - 任一参数为 ±Infinity → `Infinity`（先于 NaN 判断）
+/// - 否则任一参数为 NaN → `NaN`
+/// - 最大绝对值为 0 → `0`
+///
+/// # 示例
+/// ```
+/// use rank_analysis_lib::match_analysis::js::js_hypot;
+/// assert_eq!(js_hypot(3.0, 4.0), 5.0);
+/// assert_eq!(js_hypot(3414.0, -7330.0), 8086.055651552246);
+/// ```
+pub fn js_hypot(a: f64, b: f64) -> f64 {
+    let mut abs = [0.0_f64; 2];
+    let mut one_arg_is_nan = false;
+    let mut max = 0.0_f64;
+    for (slot, value) in abs.iter_mut().zip([a, b]) {
+        if value.is_nan() {
+            one_arg_is_nan = true;
+        } else {
+            *slot = value.abs();
+            if *slot > max {
+                max = *slot;
+            }
+        }
+    }
+    if max == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    if one_arg_is_nan {
+        return f64::NAN;
+    }
+    if max == 0.0 {
+        return 0.0;
+    }
+    // Kahan 求和；先除以最大值防溢出（V8 原注释）
+    let mut sum = 0.0_f64;
+    let mut compensation = 0.0_f64;
+    for v in abs {
+        let n = v / max;
+        let summand = n * n - compensation;
+        let preliminary = sum + summand;
+        compensation = (preliminary - sum) - summand;
+        sum = preliminary;
+    }
+    sum.sqrt() * max
+}
+
+/// JS `String(x)` 对整数值 double 的输出：`-0` 为 `"0"`，其余同十进制整数。
+///
+/// 时间线卡片文本里插值的数字全是整数值（`Math.round` 结果、`Math.floor` 后的分秒、计数），
+/// 调试构建断言输入是 |x| < 2^53 的整数值。
+pub fn js_int_string(x: f64) -> String {
+    debug_assert!(
+        x.is_finite() && x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0,
+        "js_int_string 只接受安全整数值，收到 {x}"
+    );
+    format!("{}", x as i64)
+}
+
+/// JS `Array.prototype.sort` 比较器的返回值 → `Ordering`：负为 Less、正为 Greater、0 与 NaN 为 Equal。
+///
+/// TS 写法 `a - b || c - d` 对应 `js_sort_order(a - b).then_with(|| js_sort_order(c - d))`。
+pub fn js_sort_order(diff: f64) -> std::cmp::Ordering {
+    diff.partial_cmp(&0.0).unwrap_or(std::cmp::Ordering::Equal)
+}
+
 /// JS `String(x)` 在 `|x| ≥ 1e21` 与 ±Infinity 时的形式（`1e+21`、`-1.5e+21`、`Infinity`）。
 fn js_number_to_string(x: f64) -> String {
     if x.is_infinite() {
@@ -215,5 +286,52 @@ mod tests {
         let neg_zero = js_fixed_num(-0.001, 2);
         assert_eq!(neg_zero, 0.0);
         assert!(neg_zero.is_sign_negative());
+    }
+
+    #[test]
+    fn should_match_v8_hypot_bit_for_bit() {
+        assert_eq!(js_hypot(3.0, 4.0), 5.0);
+        assert_eq!(js_hypot(-1500.0, 2000.0), 2500.0);
+        assert_eq!(js_hypot(866.0, 414.0), 959.8708246425662);
+        assert_eq!(js_hypot(1234.5, 6789.25), 6900.572861183338);
+        // node 24 实测：这两个点上朴素 sqrt(a²+b²) 与 V8 差 1 ulp
+        assert_eq!(js_hypot(3414.0, -7330.0), 8086.055651552246);
+        assert_eq!(js_hypot(-10074.0, -425.0), 10082.960924252358);
+        assert_ne!(
+            (3414.0_f64 * 3414.0 + 7330.0 * 7330.0).sqrt(),
+            8086.055651552246
+        );
+    }
+
+    #[test]
+    fn should_handle_hypot_special_values() {
+        assert_eq!(js_hypot(0.0, 0.0), 0.0);
+        assert_eq!(js_hypot(-0.0, 0.0), 0.0);
+        assert!(js_hypot(f64::NAN, 1.0).is_nan());
+        // V8 先判无穷：有一个参数是 ±Infinity 时即便另一个是 NaN 也返回 Infinity
+        assert_eq!(js_hypot(f64::NAN, f64::NEG_INFINITY), f64::INFINITY);
+    }
+
+    #[test]
+    fn should_format_integer_valued_doubles_like_js() {
+        assert_eq!(js_int_string(0.0), "0");
+        assert_eq!(js_int_string(-0.0), "0");
+        assert_eq!(js_int_string(-5.0), "-5");
+        assert_eq!(js_int_string(1000.0), "1000");
+    }
+
+    #[test]
+    fn should_map_js_comparator_results() {
+        use std::cmp::Ordering;
+        assert_eq!(js_sort_order(-1.0), Ordering::Less);
+        assert_eq!(js_sort_order(2.5), Ordering::Greater);
+        assert_eq!(js_sort_order(0.0), Ordering::Equal);
+        assert_eq!(js_sort_order(-0.0), Ordering::Equal);
+        // TS `a - b || c - d`：NaN 与 0 一样落到下一个键（加点卡 Infinity - Infinity）
+        assert_eq!(js_sort_order(f64::NAN), Ordering::Equal);
+        assert_eq!(
+            js_sort_order(f64::INFINITY - f64::INFINITY),
+            Ordering::Equal
+        );
     }
 }
