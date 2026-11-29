@@ -9,6 +9,7 @@
 //! - `input`：中立输入 `MatchInput` 与 LCU / SGP 适配层（含时间线 puuid remap）
 //! - `snapshot`：快照的玩家 / 队伍部分，P1 对外入口 `build_snapshot`
 //! - `timeline`：时间线事实卡片与队伍上下文，P2 对外入口 `build_snapshot_timeline`
+//! - `scoring`：评分（指标、阵亡归责、分项、基准、标签、打分主流程）
 //! - `parity`：与 TS 黄金输出对拍、预期差异登记表
 //!
 //! 本模块暂无调用方（子项目 2 才接 command），线上行为不变。
@@ -19,6 +20,7 @@ pub mod lane_facts;
 pub mod mode;
 pub mod parity;
 pub mod position;
+pub mod scoring;
 pub mod snapshot;
 pub mod timeline;
 
