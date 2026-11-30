@@ -64,23 +64,57 @@ fn short(v: &Value) -> String {
     }
 }
 
+/// 汇总行的键后缀：按登记号（或登记外）分行，同一路径上登记内与登记外的差异绝不合并
+///
+/// 行的 `registered` 取首个差异；若不分行，一局登记内的差异会把后续同路径的登记外差异
+/// 一并算作登记内，CLI 就会误报通过
+fn row_suffix(d: &Diff) -> String {
+    match d.registered {
+        Some(id) => format!(" [{id}]"),
+        None => " 〔登记外〕".to_string(),
+    }
+}
+
 fn record(by_path: &mut BTreeMap<String, PathStat>, game: &str, d: &Diff) {
-    let entry = by_path
-        .entry(normalize_path(&d.path))
-        .or_insert_with(|| PathStat {
-            count: 0,
-            registered: d.registered,
-            example: if is_sensitive_path(&d.path) {
-                format!("{game} {} TS=<redacted> Rust=<redacted>", d.path)
-            } else {
-                format!(
-                    "{game} {} TS={} Rust={}",
-                    d.path,
-                    short(&d.expected),
-                    short(&d.actual)
-                )
-            },
-        });
+    let key = format!("{}{}", normalize_path(&d.path), row_suffix(d));
+    let entry = by_path.entry(key).or_insert_with(|| PathStat {
+        count: 0,
+        registered: d.registered,
+        example: if is_sensitive_path(&d.path) {
+            format!("{game} {} TS=<redacted> Rust=<redacted>", d.path)
+        } else {
+            format!(
+                "{game} {} TS={} Rust={}",
+                d.path,
+                short(&d.expected),
+                short(&d.actual)
+            )
+        },
+    });
+    entry.count += 1;
+}
+
+/// 阶段差异：键加「<编号> 阶段」前缀，与 TS 对 R₀ 的差异分开汇总
+fn record_stage(by_path: &mut BTreeMap<String, PathStat>, game: &str, stage: &str, d: &Diff) {
+    let key = format!(
+        "<{stage} 阶段> {}{}",
+        normalize_path(&d.path),
+        row_suffix(d)
+    );
+    let entry = by_path.entry(key).or_insert_with(|| PathStat {
+        count: 0,
+        registered: d.registered,
+        example: if is_sensitive_path(&d.path) {
+            format!("{game} {} 前=<redacted> 后=<redacted>", d.path)
+        } else {
+            format!(
+                "{game} {} 前={} 后={}",
+                d.path,
+                short(&d.expected),
+                short(&d.actual)
+            )
+        },
+    });
     entry.count += 1;
 }
 
@@ -116,10 +150,13 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
     }
 
     let mut by_path: BTreeMap<String, PathStat> = BTreeMap::new();
-    let (mut clean, mut errors) = (0usize, entry_errors);
+    // clean：R₀ 与 TS 零差异且各阶段零差异；r0_clean：只看 R₀ 与 TS
+    let (mut clean, mut r0_clean, mut errors) = (0usize, 0usize, entry_errors);
     let (mut p2_games, mut p2_cards) = (0usize, 0usize);
     let (mut p3_games, mut p3_players) = (0usize, 0usize);
     let mut old_version = 0usize;
+    // (阶段编号, 转换) → 黄金名 → 人数；只含登记内、经谓词重算确认的转换
+    let mut transitions: BTreeMap<(&str, String), BTreeMap<String, usize>> = BTreeMap::new();
     for file in &files {
         let report = std::fs::read_to_string(file)
             .map_err(|e| e.to_string())
@@ -133,7 +170,10 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
         match report {
             Ok(r) => {
                 if r.diffs.is_empty() {
-                    clean += 1;
+                    r0_clean += 1;
+                    if r.stages.iter().all(|s| s.diffs.is_empty()) {
+                        clean += 1;
+                    }
                 }
                 if let Some(n) = r.timeline_cards {
                     p2_games += 1;
@@ -145,6 +185,18 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
                 }
                 for d in &r.diffs {
                     record(&mut by_path, &r.name, d);
+                }
+                for s in &r.stages {
+                    for d in &s.diffs {
+                        record_stage(&mut by_path, &r.name, s.id, d);
+                    }
+                    for (tag, n) in &s.tags {
+                        *transitions
+                            .entry((s.id, tag.clone()))
+                            .or_default()
+                            .entry(r.name.clone())
+                            .or_default() += n;
+                    }
                 }
             }
             Err(e) => {
@@ -165,7 +217,7 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
         .map(|s| s.count)
         .sum();
     println!(
-        "对拍 {} 局：完全一致 {clean}，解析失败 {errors}；登记内差异 {registered}，登记外差异 {unregistered}",
+        "对拍 {} 局：完全一致（R₀ 与各阶段都零差异）{clean}，仅 R₀ 与 TS 零差异 {r0_clean}（含阶段有差异的），解析失败 {errors}；登记内差异 {registered}，登记外差异 {unregistered}",
         files.len()
     );
     println!("时间线卡片对拍 {p2_games} 局，共 {p2_cards} 张");
@@ -177,6 +229,10 @@ fn golden_dir(dir: &Path, allow_old: bool) -> i32 {
             s.count,
             s.example
         );
+    }
+    for ((stage, tag), by_golden) in &transitions {
+        let total: usize = by_golden.values().sum();
+        println!("  [{stage} 转换] {tag} ×{total}  各黄金：{by_golden:?}");
     }
     if old_version > 0 {
         println!("旧版本黄金 {old_version} 份（只比到该版本有的段）");
@@ -215,6 +271,32 @@ mod tests {
         assert_eq!(golden_exit_code(0, 0, 3, true), 0);
         assert_eq!(golden_exit_code(1, 0, 3, true), 1);
         assert_eq!(golden_exit_code(0, 1, 0, true), 1);
+    }
+
+    #[test]
+    fn should_not_merge_unregistered_diff_into_registered_row_on_same_path() {
+        let diff = |registered| Diff {
+            path: "snapshot.players[3].teamPosition".to_string(),
+            expected: json!("TOP"),
+            actual: json!("MIDDLE"),
+            registered,
+        };
+        for stage in [None, Some("P3-L1")] {
+            let mut by_path = BTreeMap::new();
+            for d in [diff(Some("P1-F1")), diff(None)] {
+                match stage {
+                    None => record(&mut by_path, "g", &d),
+                    Some(st) => record_stage(&mut by_path, "g", st, &d),
+                }
+            }
+            let unregistered: usize = by_path
+                .values()
+                .filter(|s| s.registered.is_none())
+                .map(|s| s.count)
+                .sum();
+            assert_eq!(by_path.len(), 2, "登记内与登记外必须分两行");
+            assert_eq!(unregistered, 1);
+        }
     }
 
     #[test]

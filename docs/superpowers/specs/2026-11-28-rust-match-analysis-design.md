@@ -142,6 +142,8 @@ P3 拆成两步合并：**P3a**（纯评分移植，对拍零差异，即当前�
 | P1-F4 | `players[*].name`、`teams[*].players[*].name` 及两处 `vsLaneOpponent.opponentName` | 全部；TS 为 `g#` / `g#undefined` 时 Rust 须恰为 g；TS 以 `#` / `undefined#` 开头时 Rust 不含 `#`、`undefined`（`undefined` 只按整段匹配） | 拼 `gameName#tagLine`：原始 LCU 缺字段时出现 `undefined`，app 路径空串时出现 `丙#` / `#9` / `#`；缺 `player` 时抛错 | `gameName#tagLine` → `gameName` → `summonerName` → `未知玩家`；整条身份缺失时仍为 `玩家<pid>`；本人键用同一规则 | 否 | `input::should_build_display_name_with_fallbacks`、`input::should_name_missing_player_and_missing_identity`、`input::should_mark_me_when_tag_line_missing`、`parity::should_accept_only_rule_shaped_display_name_fallbacks`、`parity::should_match_ts_golden_regression_a_missing_names`、`parity::should_match_ts_golden_regression_a_app_blank_names` |
 | P2-F1 | 整张卡 `timelineCards[*]`（比对前预处理产生） | 全部；TS 卡为视野卡（kind `vision`、单一主体、minute 0、weight 0.5），主体在名册里、在 remap 后时间线任何帧里都没出现，文本恰为该玩家的全 0 视野卡，且 Rust 无此卡 | 名册里每人一张视野卡，remap 失配（puuid 对不上，帧被丢、事件记成 0）的玩家也出一张全 0 卡 | 帧里一次都没出现的玩家不出视野卡 | 否 | `vision::should_skip_vision_card_for_player_without_frames`、`parity::should_match_ts_golden_regression_a_remap_miss`、`parity::should_strip_only_all_zero_vision_card_of_unmapped_player`、`parity::should_flag_vision_card_kept_for_unmapped_player`、`parity::should_renumber_vision_cards_and_selection_after_strip`、`parity::should_fail_loudly_on_non_contiguous_vision_ids` |
 | P2-F3 | 转折卡 `timelineCards[*].text`、`timelineCards[*].numbers[*]`、`timelineCards[*].numbers.length` | 全部；TS 与 Rust 都是转折卡，时间窗与「期间」原文相同，两侧首尾经济差恰为各自口径在 Rust remap 后时间线首尾两帧上的取值（两口径之差恰为名册外玩家经济，一倍）；两侧 `numbers` 恰由各自文本派生。名册外玩家改变窗口选择时不放行 | 逐帧经济差按名册查队伍，查不到队伍的 pid 记进红方 | 名册外 pid 两边都不计（名册内非蓝方仍记红方） | 否 | `turn::should_ignore_frame_players_missing_from_roster`、`parity::should_accept_only_unrostered_gold_shift_in_turn_card`、`parity::should_parse_turn_card_text` |
+| P3-L1（P3b，分阶段登记） | `scores[*].label` | 全部；按 Rust 自身分数重建 `LabelInput` 逐人重算：前一阶段标签 = TS 原判定、本阶段标签 = 新判定，且（旧, 新, 胜负）在 12 种转移白名单内（`P3_L1_TRANSITIONS`，即「落地方式」所列）；阶段内其他路径的变化不放行 | `decideLabel`：Carry → 尽力 → 被连累 → 被爆 → 犯罪 → 缚地灵 → 正常 | `decide_label_p3`：胜方 Carry → 碾压 → 缚地灵（按条件）→ 正常；败方 甩锅 → 缚地灵（按条件，旧标签犯罪时保持犯罪）→ 尽力（≥ P50）→ 原判定（被爆 / 犯罪 / 正常） | 是（只改标签、不改总分；106 条标注 96/188 不变） | `labels::should_*_under_p3_l1`（13 条）、`score::should_apply_p3_l1_only_when_fix_enabled`、`parity::should_attribute_label_changes_to_p3_l1_stage`、`parity::should_recompute_p3_l1_labels_and_reject_tampering`、`parity::should_not_absorb_wrong_p3_l1_labels_in_stage_report`、`parity::should_allow_only_listed_p3_l1_transitions`、`parity::should_flag_player_whose_label_failed_to_change_in_stage`、`parity::should_accept_dominant_only_when_recomputed_from_lane_and_gold_diff`、`examples/label_freq`（含 `should_mirror_parity_transition_whitelist`） |
+| P2-F2（P3b，分阶段登记） | 死亡卡 `timelineCards[*].text`、`.numbers[*]`、`.numbers.length` | 全部；前后为同一张死亡卡，只有「队友」段从 `最近队友约 N 码` 改成 `最近存活队友约 N′ 码（K 名队友已先倒）`（N′ ≥ N，K ≥ 1）或 `存活队友：无（K 名队友已先倒）`（K ≥ 1），`numbers` 由文本派生；阶段逐卡重算队友段。`deaths` / `metrics` / `scores` 的任何变化都不放行 | 已阵亡队友（帧坐标停在倒地处）也算最近队友 | 按 `timeline::respawn` 估算阵亡区间，只看未倒队友并写出先倒人数；无人先倒时文本不变。**阵亡归责不变**（见待办 (e)） | 是（按全局约束登记为影响评分并跑标注闸门；实际卡片不进评分，闸门 96/188 不变、0 处标签变化） | `death::should_*_under_p2_f2`、`death_attribution::should_keep_ts_attribution_order_regardless_of_p2_f2`、`parity::should_accept_only_ally_segment_changes_in_death_cards`、`parity::should_reject_score_and_death_changes_in_p2_f2_stage`、`parity::should_flag_death_card_whose_ally_segment_failed_to_change`、`parity::should_attribute_dead_ally_changes_to_p2_f2_stage`、`parity::should_run_earlier_stage_verifies_in_later_stages`、`respawn::tests` |
 
 说明：
 
@@ -154,6 +156,8 @@ P3 拆成两步合并：**P3a**（纯评分移植，对拍零差异，即当前�
 - **P2 对拍口径（修复垫片，2026-11-29）**：黄金升到 v2，`expected` 追加 `timelineCards` / `teamContext` / `cardSelection`。这三段由 TS 生成器在两个修复垫片下产出：P1-F1 用 `vi.mock` 把 `classifyMode(400, 非 CHERRY)` 换成 `classifyMode(420, …)`；P1-F4 因 `buildDisplayName` 是模块私有函数而 mock 不到，改为重建 `CardInput`（先断言与 `snapshot.timeline` 逐字节相同）后把名册名字换成 F4 规则重算。`expected.snapshot` 仍是纯 TS，P1 登记项与各黄金的钉住计数不变；垫片本身不给卡片层引入登记项；卡片层只有上条的 P2-Fn，其余差异都是移植错误。`parity.rs` 同时接受 v1（只比 P1 部分）与 v2。
 - **P3 对拍口径（2026-11-29）**：LCU 黄金升到 v3，`expected` 追加 `deaths` / `metrics` / `scores`，取自 F1 垫片打开的快照（`snapshot.timeline.deaths` / `.metrics` 与 `scoreSnapshot`，入库基准）；F4 只改名字、评分不读名字，不需要垫片。新增 SGP 评分黄金（`kind: "sgp"`，`scripts/parity/sgpGolden.eval.ts`），口径是基线管线 `toScoringInputs`，Rust 对应 `scoring::score::scoring_inputs_from_summary`；入库一份由回归局 A 合成的 `regression-a-sgp`，基准语料抽 300 局只在本机跑。P3 纯移植不新增登记项，各黄金的钉住计数不变。`selectVerdicts` 已移植（`score::select_verdicts`），但不进 `MatchAnalysis` 与黄金。
 - **P3 标注评测（2026-11-29）**：`examples/label_agreement` 在 106 条标注上逐人复现 TS 总分与命中（`sgp-inputs` 模式，关键 45/92 + 犯罪 51/96 = 96/188，51.1%）；`app` 模式（`from_sgp` + `analyze`）同为 96/188 = 51.1%，两条装配的差异（待办 (b)）在这 106 条标注上没有改变命中。参与评测的 106 条全为 420 / 440（另有 1 条 450 不在评测口径内、被跳过），P1-F1 只影响 400，对一致率的影响为 0 局。
+- **P3 分阶段登记（2026-11-29）**：P3-L1 与 P2-F2 在 Rust 里各有一个开关（`match_analysis::Fixes`，生产全开），登在 `parity::STAGED_FIXES`。对拍先关掉全部开关与 TS 黄金比（R₀ = P3a 纯移植，登记表外必须为 0），再按 L1 → F2 逐项打开、只比相邻两阶段；P3-L1 逐人重算新旧标签，P2-F2 逐卡重算死亡卡「队友」段，`deaths` / `metrics` / `scores` 一律不放行；后一阶段仍重跑前面各阶段的核对（累积核对）。黄金仍是 TS 纯行为，不随修复重生成；子项目 2 删除对拍时一并删除开关。实测（登记外均为 0）：入库 9 局 P3-L1 ×34、P2-F2 卡片 text 289 / numbers 33 / numbers.length 245；本人 50 局 P3-L1 ×125、P2-F2 text 1428 / numbers 64 / numbers.length 1343；SGP 评分 300 局 P3-L1 ×792（无卡片层）；SGP 冒烟 300 局违例 0。
+- **P2-F2 复活常数**：取值、核实口径与结果见「规划待办」(d)（`examples/respawn_check`，违例率低于 10‰ 门槛）。
 
 ### 子项目 2 待办 / 待用户决定
 
@@ -178,7 +182,13 @@ P3 拆成两步合并：**P3a**（纯评分移植，对拍零差异，即当前�
   - 归责先判 collapse 再判 isolated（或仅在附近没有队友先倒时才判 isolated）；
   - 卡片文本改为「最近存活队友约 N 码（K 名队友已先倒）」这类写法，让模型看得到队友先倒；
   - 用区间内的插眼 / 击杀 / 助攻事件校验区间（区间内有本人主动事件即说明已复活，估算有误）；
+    - **2026-11-29 已核实（`examples/respawn_check`）**：常数取 wiki「Death」现行口径（基础 6–52.5 秒 × (1 + 时间影响系数)），未调。存活信号为再次阵亡（零宽限）、插眼 / 排眼（> 1 秒）、击杀（> 10 秒）；违例率入库黄金 1/526（1.9‰）、v3 黄金 4/2987（1.3‰）、ablation 22/6828（3.2‰），合计 27/10341（2.6‰），低于 10‰ 门槛。
+    - **助攻不作存活信号**（用户决定）：首轮含助攻时违例 357/10341（34.5‰），其中 332 例是助攻；区间整体缩到 50% 仍有 26.3‰，说明问题在信号不在常数；塞恩（死后被动）9/31。残留技能、召唤物、持续伤害都能让阵亡者在死后很久仍被记助攻，现只单列参考（32.2‰），不进门槛。
+    - 估算偏短一侧只能看 slack（区间终点到首个存活信号，不含助攻与再次阵亡）：p1 7 秒、p5 15 秒、中位 41 秒；p1 远小于 20 秒，未见系统性偏短。
   - 106 条标注复测，队内一致率不低于现状，并作为 P3 登记项（影响评分）。
+  - **2026-11-29 落地结果**：归责顺序改动（先判队友先崩、孤立只看未倒的最近队友）试过，106 条标注 96→95/188（`sgp-inputs` 与 `app` 相同），3 处翻转：关键 −2、犯罪 +1。用户决定只落死亡卡文本（登记 P2-F2，只含卡片路径），归责改动另立待办 (e)。
+  - **P3 已落实（2026-11-29）**：见「已登记差异」P2-F2 行与「P3 分阶段登记」说明；死亡卡文本写成「最近存活队友约 N 码（K 名队友已先倒）」/「存活队友：无（K 名队友已先倒）」，无人先倒时文本不变；阵亡归责与评分不变。
+- **(e) 【待标注扩充】阵亡归责「先判队友先崩、孤立只看最近存活队友」**：2026-11-29 实测见 (d)，在 106 条标注上降 1 个命中，暂不落地；复活区间与 `respawn::ally_proximity` 已就绪。标注扩充到约 200 条后用消融重新评估。
 - **P3 前性能项**：`js_to_fixed` 每次调用要格式化约 1100 个字符，在基线规模使用前需要加快速路径。P3 评分路径（归责、指标、打分）不调用 `js_to_fixed`，本项仍是子项目 3 在基线规模使用前的前置。
 - **【子项目 2 清理】删前端内置基线**：切到 Rust 评分后，删掉前端 `src/services/ai/shared/scoring/data.ts` 对 `src/data/baseline/*.json` 的 import，避免约 0.5MB 数据在前端与 Rust 里各打包一份。
 - **【子项目 3 性能项】** `lookup_stats` 的 key 字符串分配、`tl.clone()`：基线规模使用前需要优化。
@@ -194,7 +204,7 @@ P3 拆成两步合并：**P3a**（纯评分移植，对拍零差异，即当前�
 
 1. **Carry**：本队唯一最高分，且总分 ≥ 同位置 P90（沿用现状）
 2. **碾压**：对线分项 ≥ 同位置 P90，且 14 分钟对位经济差 ≥ +1500；无分路或无时间线不出
-3. **缚地灵**：团战分项 ≤ P10 且发育分项 ≥ P60（沿用现状）
+3. **缚地灵**：团战分项 ≤ P10 且发育分项 ≥ P60（沿用现状）；**按条件判定，不看旧标签**（旧标签为尽力 / 被爆的胜方，满足条件同样是缚地灵）
 4. **正常**
 
 胜方不再有「尽力」（原分位 ≥ P80 的胜方玩家落到「碾压」或「正常」）。
@@ -202,20 +212,20 @@ P3 拆成两步合并：**P3a**（纯评分移植，对拍零差异，即当前�
 **败方**
 
 1. **甩锅**：即原「被连累」改名，判定不变（总分 ≥ P70，或本队唯一最高且 ≥ P40）
-2. **缚地灵**：判定沿用现状（团战 ≤ P10 且发育 ≥ P60）；**排在「尽力」之前**，负面信号不被总分盖掉（用户 2026-11-29 决定）
+2. **缚地灵**：判定沿用现状（团战 ≤ P10 且发育 ≥ P60），**按条件判定，不看旧标签**（旧标签为被爆的败方，满足条件同样是缚地灵）；**犯罪优先于缚地灵**（败方旧标签为犯罪时保持犯罪，不转缚地灵）；**排在「尽力」之前**，负面信号不被总分盖掉（用户 2026-11-29 决定）
 3. **尽力**：总分 ≥ 同位置 P50，但不够「甩锅」
 4. **被爆 / 犯罪**：判定与顺序沿用现状
 5. **正常**
 
-### 大盘频率（2026-11-29，3000 局排位，有时间线；脚本 `scratchpad/labels2/zzLabelFreq.eval.ts`）
+### 大盘频率（2026-11-29，3000 局排位，有时间线；按修订后的顺序（缚地灵按条件、先于尽力，犯罪优先）由 Rust `examples/label_freq.rs` 重算，初版 TS 脚本 `scratchpad/labels2/zzLabelFreq.eval.ts` 的数与之差 ≤ 0.02）
 
 | 胜方 | 每局人数 | 出现局占比 | 败方 | 每局人数 | 出现局占比 |
 |---|---|---|---|---|---|
 | Carry | 0.61 | 61% | 甩锅 | 1.00 | 87% |
-| 碾压 | 0.24 | 20% | 尽力 | 0.50 | 37% |
-| 缚地灵 | 0.15 | 13% | 犯罪 | 0.83 | 71% |
-| 正常 | 4.01 | — | 被爆 | 0.58 | 27% |
-| | | | 缚地灵 / 正常 | 0.04 / 2.05 | — |
+| 碾压 | 0.24 | 20% | 尽力 | 0.49 | 37% |
+| 缚地灵 | 0.16 | 14% | 犯罪 | 0.83 | 71% |
+| 正常 | 3.99 | — | 被爆 | 0.57 | 27% |
+| | | | 缚地灵 / 正常 | 0.05 / 2.05 | 5% / — |
 
 ### 落地方式
 
@@ -223,11 +233,12 @@ P3 拆成两步合并：**P3a**（纯评分移植，对拍零差异，即当前�
   - Rust 新标签能由 Rust 自身的分数按上面规则重算得出（逐人一致）；
   - TS 旧标签 → Rust 新标签只允许以下对应（其余必须相同）：
     - 被连累 → 甩锅
-    - 胜方：尽力 → 碾压 / 正常；正常 / 缚地灵 / 被爆 → 碾压；被爆 → 正常（胜方不再有「被爆」）
-    - 败方：正常 / 被爆 → 尽力（败方「缚地灵」排在「尽力」之前，不会转成尽力）
+    - 胜方：尽力 → 碾压 / 正常；正常 / 缚地灵 / 被爆 → 碾压；被爆 → 正常（胜方不再有「被爆」）；尽力 / 被爆 → 缚地灵（满足缚地灵条件时，用户 2026-11-29 决定）
+    - 败方：正常 / 被爆 → 尽力（败方「缚地灵」排在「尽力」之前，不会转成尽力）；被爆 → 缚地灵（满足缚地灵条件时，负面信号不被总分盖掉）
     每条转换仍须与 Rust 分数重算结果一致；落地时报告各转换命中人数。
 - 新标签不改总分：106 条标注的队内一致率（按总分）不受影响；「犯罪」规则未变，最犯罪口径不变。
 - 类型：新增「甩锅」「碾压」，取消「被连累」（保留为只读旧名，用于解析存量快照）；「尽力」仅败方。
+- **P3 已落实（2026-11-29）**：登记项 P3-L1（分阶段，12 种转移白名单）；3000 局大盘 `label_freq` 全部在容差内、转移全在白名单内；106 条标注 96/188 不变。
 
 ### 子项目 2 下游映射（前端切换到 Rust 结果时一并做）
 
@@ -236,4 +247,5 @@ P3 拆成两步合并：**P3a**（纯评分移植，对拍零差异，即当前�
 | 标签徽章配色 | Carry / 碾压 金色；甩锅 / 尽力 琥珀或绿色；被爆 橙色；犯罪 / 缚地灵 红色 |
 | AI 复盘章节 | Carry / 碾压 / 甩锅 / 尽力 →「谁打得好」（由「谁尽力了」改名）；被爆 →「谁被打爆」；犯罪 / 缚地灵 →「谁要背锅」 |
 | 赛后弹卡、分享卡文案 | 新增「甩锅」（如「这把真不怪你」）、「碾压」（如「对位被你打穿了」）文案 |
+| 「尽力」语义变化（**无报错的隐性坑**） | 尽力从胜败都可能变为**仅败方**：`shareFacts.ts` 的尽力文案（现为「赢了，我出力不少」）须改成败方口吻；`stage2-critique.ts` 里「谁尽力了」章节「败方不得出现」的约束须删除；`scoredAttribution.ts` 只匹配「被连累」的分支改为「甩锅」；TS 标签类型、`LABEL_COPY`、`LabelBadge` 配色、`critiqueTemplate` / `postprocess` 章节表、stage2 提示词补齐甩锅 / 碾压 |
 | 旧标注展示 | 存量快照里的「被连累」展示为「甩锅」，不改写存量；旧的胜方「尽力」原样展示 |

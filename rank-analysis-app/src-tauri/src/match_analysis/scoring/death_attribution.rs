@@ -1090,4 +1090,43 @@ mod tests {
         assert_eq!(NO_TIMELINE_RESPONSIBILITY, 0.8);
         assert_eq!(LANE_PHASE_MS, 840000);
     }
+
+    /// P2-F2 只改死亡卡文本，阵亡归责不看开关（「先判队友先崩、孤立只看未倒队友」2026-11-29 试过、标注 96→95，推迟为待办）：
+    /// 下面两个场景若按那版顺序会翻类型，现在全开 / 全关都保持 TS 判定
+    #[test]
+    fn should_keep_ts_attribution_order_regardless_of_p2_f2() {
+        use crate::match_analysis::Fixes;
+        let with = |frames: Vec<SlimFrame>, events: Vec<SlimEvent>, fixes: Fixes| {
+            let mut i = input(timeline(frames, events));
+            i.fixes = fixes;
+            attribute_deaths(&i)
+        };
+        // 1、2 号 25 秒前死在 3 号附近（约 2121 码，帧位置停在倒地处）：TS 先判孤立
+        let pos = vec![at(1, 8500, 8500), at(2, 8500, 8500)];
+        let frames = vec![
+            frame(19 * MIN, pos.clone()),
+            frame(20 * MIN, pos),
+            frame(21 * MIN, vec![]),
+        ];
+        let events = vec![
+            kill(20 * MIN - 25000, 1, 8, &[], 8500, 8500),
+            kill(20 * MIN - 25000, 2, 8, &[], 8500, 8500),
+            kill(20 * MIN, 3, 7, &[], 7000, 7000),
+        ];
+        for fixes in [Fixes::ALL, Fixes::NONE] {
+            let out = with(frames.clone(), events.clone(), fixes);
+            assert_eq!(out[2].kind, DeathKind::Isolated, "{fixes:?}");
+        }
+        // 4 号 3 秒前死在 5 号身边：已倒的 4 号仍算最近队友，5 号判其他（不判孤立）
+        let pos = vec![at(4, 7000, 7000), at(5, 7200, 7000)];
+        let frames = vec![frame(19 * MIN, pos.clone()), frame(21 * MIN, pos)];
+        let events = vec![
+            kill(20 * MIN, 4, 6, &[7, 8, 9], 7000, 7000),
+            kill(20 * MIN + 3000, 5, 7, &[6, 8, 9], 7200, 7000),
+        ];
+        assert_eq!(
+            with(frames.clone(), events.clone(), Fixes::ALL),
+            with(frames, events, Fixes::NONE)
+        );
+    }
 }

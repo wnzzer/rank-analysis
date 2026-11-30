@@ -27,12 +27,12 @@ pub mod timeline;
 pub use input::{from_lcu, from_sgp, MatchInput, NameTable};
 pub use scoring::score::PlayerScore;
 pub use snapshot::{build_snapshot, MatchSnapshot};
-pub use timeline::{build_snapshot_timeline, SnapshotTimeline};
+pub use timeline::{build_snapshot_timeline, build_snapshot_timeline_with, SnapshotTimeline};
 
 use serde::{Deserialize, Serialize};
 
 use scoring::baseline::DEFAULT_SCORING_DATA;
-use scoring::score::score_snapshot;
+use scoring::score::score_snapshot_with;
 
 /// 一局完整分析（TS `MatchSnapshot`（含 `timeline`）+ `PlayerScore[]`）：快照字段拍平在顶层，
 /// `timeline` 为卡片 / 队伍上下文 / 阵亡归责 / 时间线指标（无时间线或卡片为空时 `None`），`scores` 顺序同 `players`
@@ -45,7 +45,32 @@ pub struct MatchAnalysis {
     pub scores: Vec<PlayerScore>,
 }
 
-/// 子项目 1 的对外入口：中立输入 → 快照 + 时间线段 + 打分（入库基准与阈值）。
+/// 经登记表落地、需要分阶段对拍的行为修复开关（P3 起，登记见 `parity::STAGED_FIXES`）。
+///
+/// 生产路径一律 [`Fixes::ALL`]（[`analyze`] 与各模块不带 `_with` 的入口）；关掉某项只给 `parity` 的分阶段对拍与
+/// `examples/label_agreement` 的修复前后复测用。子项目 2 删除对拍时一并删除这些开关（把 `ALL` 的分支内联）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fixes {
+    /// P3-L1 新标签体系（`scoring::labels::decide_label_p3`）
+    pub p3_l1: bool,
+    /// P2-F2 死亡卡「最近队友」只看未倒队友并写出先倒人数（`timeline::respawn`、死亡卡；阵亡归责不看此开关）
+    pub p2_f2: bool,
+}
+
+impl Fixes {
+    /// 全部修复打开（生产）
+    pub const ALL: Fixes = Fixes {
+        p3_l1: true,
+        p2_f2: true,
+    };
+    /// 全部关闭：评分层逐字段等于 TS（P3a 纯移植）
+    pub const NONE: Fixes = Fixes {
+        p3_l1: false,
+        p2_f2: false,
+    };
+}
+
+/// 子项目 1 的对外入口：中立输入 → 快照 + 时间线段 + 打分（入库基准与阈值），全部修复打开。
 ///
 /// # 示例
 /// ```
@@ -57,9 +82,14 @@ pub struct MatchAnalysis {
 /// assert_eq!(a.scores.len(), a.snapshot.players.len());
 /// ```
 pub fn analyze(input: &MatchInput) -> MatchAnalysis {
+    analyze_with(input, Fixes::ALL)
+}
+
+/// 同 [`analyze`]，修复开关由调用方给（对拍 / 复测专用）
+pub fn analyze_with(input: &MatchInput, fixes: Fixes) -> MatchAnalysis {
     let snapshot = build_snapshot(input);
-    let timeline = build_snapshot_timeline(input, &snapshot);
-    let scores = score_snapshot(&snapshot, timeline.as_ref(), &DEFAULT_SCORING_DATA);
+    let timeline = build_snapshot_timeline_with(input, &snapshot, fixes);
+    let scores = score_snapshot_with(&snapshot, timeline.as_ref(), &DEFAULT_SCORING_DATA, fixes);
     MatchAnalysis {
         snapshot,
         timeline,

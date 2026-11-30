@@ -16,7 +16,9 @@ use super::baseline::{
     ScoringData,
 };
 use super::death_attribution::{attribute_deaths, AttributedDeath};
-use super::labels::{decide_label, mitigation_evidence, LabelInput, Mitigation, VerdictLabel};
+use super::labels::{
+    decide_label, decide_label_p3, mitigation_evidence, LabelInput, Mitigation, VerdictLabel,
+};
 use super::metrics::{
     end_metrics, timeline_metrics, EndMetricValues, EndStatsInput, Metric, TimelineMetricValues,
     END_METRICS, TIMELINE_METRICS,
@@ -31,6 +33,7 @@ use crate::match_analysis::position::TeamPosition;
 use crate::match_analysis::snapshot::{MatchSnapshot, SnapshotPlayer};
 use crate::match_analysis::timeline::SnapshotTimeline;
 use crate::match_analysis::timeline::{CardInput, RosterPlayer};
+use crate::match_analysis::Fixes;
 
 /// 单个玩家的打分输入（TS `PlayerScoringInput`）
 ///
@@ -83,11 +86,21 @@ fn metric_value(p: &PlayerScoringInput, m: Metric) -> Option<f64> {
     }
 }
 
-/// 给一局所有玩家打分（TS `scorePlayers`）；输出顺序与输入一致
+/// 给一局所有玩家打分（TS `scorePlayers`），全部修复打开；输出顺序与输入一致
 pub fn score_players(
     players: &[PlayerScoringInput],
     ctx: ScoringContext,
     data: &ScoringData,
+) -> Vec<PlayerScore> {
+    score_players_with(players, ctx, data, Fixes::ALL)
+}
+
+/// 同 [`score_players`]，修复开关由调用方给（对拍 / 复测专用）；`fixes.p3_l1` 决定标签走 [`decide_label_p3`] 还是 TS 原判定
+pub fn score_players_with(
+    players: &[PlayerScoringInput],
+    ctx: ScoringContext,
+    data: &ScoringData,
+    fixes: Fixes,
 ) -> Vec<PlayerScore> {
     // TS 的 localCache 按指标惰性计算；结果只依赖全体玩家该指标的值，这里预先算齐 22 个指标
     let local: HashMap<Metric, Option<MetricStats>> = END_METRICS
@@ -154,7 +167,7 @@ pub fn score_players(
                 ctx.has_lanes,
                 has_timeline,
             );
-            let label = decide_label(&LabelInput {
+            let li = LabelInput {
                 win: p.win,
                 total: combined.total,
                 sub,
@@ -163,7 +176,12 @@ pub fn score_players(
                 has_timeline,
                 team_best,
                 team_worst,
-            });
+            };
+            let label = if fixes.p3_l1 {
+                decide_label_p3(&li, p.timeline.and_then(|t| t.gold_diff14))
+            } else {
+                decide_label(&li)
+            };
             PlayerScore {
                 participant_id: p.participant_id,
                 total: combined.total,
@@ -222,20 +240,31 @@ pub fn snapshot_scoring_inputs(
         .collect()
 }
 
-/// 给快照里每位玩家打分（TS `scoreSnapshot`）；`timeline` 为 [`build_snapshot_timeline`](crate::match_analysis::timeline::build_snapshot_timeline) 的结果，
+/// 给快照里每位玩家打分（TS `scoreSnapshot`），全部修复打开；`timeline` 为 [`build_snapshot_timeline`](crate::match_analysis::timeline::build_snapshot_timeline) 的结果，
 /// 返回顺序同 `snapshot.players`
 pub fn score_snapshot(
     snapshot: &MatchSnapshot,
     timeline: Option<&SnapshotTimeline>,
     data: &ScoringData,
 ) -> Vec<PlayerScore> {
-    score_players(
+    score_snapshot_with(snapshot, timeline, data, Fixes::ALL)
+}
+
+/// 同 [`score_snapshot`]，修复开关由调用方给（对拍 / 复测专用）
+pub fn score_snapshot_with(
+    snapshot: &MatchSnapshot,
+    timeline: Option<&SnapshotTimeline>,
+    data: &ScoringData,
+    fixes: Fixes,
+) -> Vec<PlayerScore> {
+    score_players_with(
         &snapshot_scoring_inputs(snapshot, timeline),
         ScoringContext {
             queue_id: snapshot.queue_id,
             has_lanes: snapshot.mode_context.has_lanes,
         },
         data,
+        fixes,
     )
 }
 
@@ -287,6 +316,8 @@ pub fn scoring_inputs_from_summary(g: &SgpSummary, slim: Option<&SlimTimeline>) 
         has_lanes,
         has_item_build: true,
         map_id: if has_lanes { 11 } else { 12 },
+        // 只有卡片层读开关（P2-F2 死亡卡文本），这里只算阵亡归责与指标，不受影响
+        fixes: Fixes::ALL,
     });
     let deaths = card_input.as_ref().map(attribute_deaths);
     let metrics = match (&card_input, &deaths) {
@@ -641,7 +672,8 @@ mod tests {
             s.mitigation.reasons,
             vec!["阵亡 2 次中 2 次是被抓或队友先倒下", "2 名队友对线明显落后"]
         );
-        assert_eq!(s.label.as_str(), "被连累");
+        // P3-L1：被连累改名甩锅（TS 原值「被连累」）
+        assert_eq!(s.label.as_str(), "甩锅");
     }
 
     #[test]
@@ -653,8 +685,9 @@ mod tests {
         ])(&mut players[3]);
         let s = &score_players(&players, CTX, &unit_scoring_data())[3];
         assert_close(s.total, 0.425, 2);
+        // P3-L1：被连累改名甩锅（TS 原值「被连累」）
         assert!(!s.mitigation.mitigated);
-        assert_eq!(s.label.as_str(), "被连累");
+        assert_eq!(s.label.as_str(), "甩锅");
     }
 
     #[test]
@@ -685,9 +718,10 @@ mod tests {
         let out = score_players(&players, CTX, &unit_scoring_data());
         // 下路：发育 0.5 × 0.15 = 0.075（P40 = −0.1 以上、P60 = 0.15 以下）；中单：0.4 × 0.15 = 0.06
         assert_close(out[3].total, 0.075, 2);
-        assert_eq!(out[3].label.as_str(), "被连累");
+        // P3-L1：被连累改名甩锅；中单 0.06 ≥ P50(0)，败方尽力（TS 原值「被连累」「正常」）
+        assert_eq!(out[3].label.as_str(), "甩锅");
         assert_close(out[2].total, 0.06, 2);
-        assert_eq!(out[2].label.as_str(), "正常");
+        assert_eq!(out[2].label.as_str(), "尽力");
     }
 
     #[test]
@@ -702,7 +736,15 @@ mod tests {
         );
         for s in &out {
             assert!(s.total.is_finite());
-            assert_eq!(s.label.as_str(), "正常");
+            // P3-L1：全员 0 分 ≥ P50(0)，败方（1-5）为尽力（TS 原值全是「正常」）
+            assert_eq!(
+                s.label.as_str(),
+                if s.participant_id <= 5 {
+                    "尽力"
+                } else {
+                    "正常"
+                }
+            );
         }
     }
 
@@ -736,8 +778,9 @@ mod tests {
         // 同位置同数值：总分 0.5 × 0.15 = 0.075，落在 P40(−0.1)~P70(0.3) 之间
         assert_close(out[2].total, 0.075, 2);
         assert_close(out[3].total, 0.075, 2);
-        assert_eq!(out[2].label.as_str(), "正常");
-        assert_eq!(out[3].label.as_str(), "正常");
+        // P3-L1：0.075 ≥ P50(0)，败方尽力；仍不是甩锅（并列不算唯一最高）（TS 原值「正常」）
+        assert_eq!(out[2].label.as_str(), "尽力");
+        assert_eq!(out[3].label.as_str(), "尽力");
     }
 
     #[test]
@@ -749,7 +792,8 @@ mod tests {
         }
         let s = &score_players(&players, CTX, &unit_scoring_data())[0];
         assert_close(s.total, 0.0, 2);
-        assert_eq!(s.label.as_str(), "正常");
+        // P3-L1：总分 0 ≥ P50(0)，败方尽力；仍不是甩锅（TS 原值「正常」）
+        assert_eq!(s.label.as_str(), "尽力");
     }
 
     // ═════ match.spec.ts：selectVerdicts ═════
@@ -1079,5 +1123,45 @@ mod tests {
     #[test]
     fn should_conserve_blame_in_regression_b() {
         assert_blame_closure('b');
+    }
+
+    /// 修复开关：`score_players` = 全开；`Fixes::NONE` 得到 TS 原判定
+    #[test]
+    fn should_apply_p3_l1_only_when_fix_enabled() {
+        let mut players = game();
+        carry(vec![death(4, 20, DeathKind::Solo, 1.0)])(&mut players[3]);
+        let data = unit_scoring_data();
+        let pure = score_players_with(&players, CTX, &data, crate::match_analysis::Fixes::NONE);
+        let all = score_players(&players, CTX, &data);
+        assert_eq!(pure[3].label.as_str(), "被连累");
+        assert_eq!(all[3].label.as_str(), "甩锅");
+        // 只改标签：总分、分项、证据逐字段相同
+        for (a, b) in pure.iter().zip(&all) {
+            assert_eq!(
+                (a.total, a.sub, &a.mitigation),
+                (b.total, b.sub, &b.mitigation)
+            );
+        }
+    }
+
+    /// 无分路（`has_lanes: false`）时即使有正的 gold_diff14 也不出碾压（对线分项为空）
+    #[test]
+    fn should_not_dominate_without_lanes_even_with_positive_gold_diff() {
+        let mut players = game();
+        for p in players.iter_mut().filter(|p| p.win) {
+            p.timeline = Some(TimelineMetricValues {
+                gold_diff14: Some(5000.0),
+                ..zero_timeline_metrics()
+            });
+        }
+        let ctx = ScoringContext {
+            queue_id: 420,
+            has_lanes: false,
+        };
+        let out = score_players_with(&players, ctx, &unit_scoring_data(), Fixes::ALL);
+        for s in &out {
+            assert_eq!(s.sub.lane, None);
+            assert_ne!(s.label, VerdictLabel::Dominant);
+        }
     }
 }
