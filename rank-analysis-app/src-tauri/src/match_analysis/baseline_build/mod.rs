@@ -11,6 +11,7 @@
 //! 只被 examples 调用，不接 command，线上行为不变。
 
 pub mod aggregate;
+pub mod compare;
 pub mod corpus;
 pub mod pipeline;
 

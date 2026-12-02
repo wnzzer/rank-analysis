@@ -281,6 +281,22 @@ pub static DEFAULT_SCORING_DATA: LazyLock<ScoringData> = LazyLock::new(|| Scorin
     thresholds: serde_json::from_str(THRESHOLDS_JSON).expect("入库 thresholds.json 可解析"),
 });
 
+impl ScoringData {
+    /// 从目录读 `baseline.json` + `thresholds.json`（examples 的 `--data-dir` / `--scoring-data`：非入库或未编译进来的基准）
+    pub fn from_dir(dir: &std::path::Path) -> Result<ScoringData, String> {
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .map_err(|e| format!("读 {} 失败: {e}", dir.join(name).display()))
+        };
+        Ok(ScoringData {
+            baseline: serde_json::from_str(&read("baseline.json")?)
+                .map_err(|e| format!("解析 baseline.json 失败: {e}"))?,
+            thresholds: serde_json::from_str(&read("thresholds.json")?)
+                .map_err(|e| format!("解析 thresholds.json 失败: {e}"))?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,5 +550,13 @@ mod tests {
             }
         }
         assert!(checked > 100_000, "只比了 {checked} 次");
+    }
+
+    #[test]
+    fn should_load_scoring_data_from_dir_like_compiled_in_data() {
+        let d = ScoringData::from_dir(std::path::Path::new("../src/data/baseline")).unwrap();
+        assert_eq!(d, *DEFAULT_SCORING_DATA);
+        let err = ScoringData::from_dir(std::path::Path::new("../no/such/dir")).unwrap_err();
+        assert!(err.contains("baseline.json"), "{err}");
     }
 }
