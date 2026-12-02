@@ -270,7 +270,7 @@ fn run(args: &[String]) -> i32 {
             match load_eval(&eval_dir, i + 1, *id) {
                 Ok(Some(c)) => cases.push(c),
                 Ok(None) => out.push(format!("> 跳过 eval #{}：夹具缺失", i + 1)),
-                Err(e) => out.push(format!("> 跳过 eval #{}：{e}", i + 1)),
+                Err(_) => out.push(format!("> 跳过 eval #{}：读取或解析失败", i + 1)),
             }
         }
     } else {
@@ -314,5 +314,29 @@ mod tests {
         assert!(text.contains("## 标注局 B（队列 "), "{text}");
         assert!(text.contains("跳过 2 局 eval"), "{text}");
         assert_eq!(text.matches("- 最高分 ").count(), 2);
+    }
+
+    /// eval 文件存在但无法解析：报告只写通用原因，不回显路径（路径里有 gameId）
+    #[test]
+    fn should_not_echo_game_id_when_eval_fixture_is_invalid() {
+        let dir = std::env::temp_dir().join(format!("bb-diagnose-bad-{}", std::process::id()));
+        let id = EXTRA_GAMES[0];
+        std::fs::create_dir_all(dir.join("games")).unwrap();
+        std::fs::create_dir_all(dir.join("slim")).unwrap();
+        std::fs::write(dir.join(format!("games/{id}.json")), "not json").unwrap();
+        std::fs::write(dir.join(format!("slim/{id}.json")), "{}").unwrap();
+        let report = dir.join("r.md");
+        let code = run(&[
+            "--eval-dir".to_string(),
+            dir.to_string_lossy().into_owned(),
+            "--report".to_string(),
+            report.to_string_lossy().into_owned(),
+        ]);
+        let text = std::fs::read_to_string(&report).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(code, 0);
+        assert!(text.contains("跳过 eval #1：读取或解析失败"), "{text}");
+        assert!(!text.contains(&id.to_string()), "{text}");
+        assert!(!text.contains("301056"), "{text}");
     }
 }

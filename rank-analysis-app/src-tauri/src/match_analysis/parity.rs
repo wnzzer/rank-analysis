@@ -936,11 +936,11 @@ pub const STAGED_FIXES: &[StagedFix] = &[StagedFix {
     rust: "（谓词直接复用 decide_label_p3 重算，所以它核对的是输入、管线接线与转换清单；规则本身是否正确由 labels::tests 的 P3-L1 单测钉住，含碾压 lane P90 / gd14 ≥1500、尽力 ≥P50、缚地灵 ≤P10 且 ≥P60 的两侧边界。）decide_label_p3：胜方 Carry → 碾压（对线 ≥ 同位置 P90 且 14 分钟对位经济差 ≥ +1500）→ 缚地灵（按条件）→ 正常；\
            败方 甩锅（原被连累）→ 缚地灵（按条件，原为犯罪时保持犯罪）→ 尽力（总分 ≥ 同位置 P50）→ 原判定（被爆 / 犯罪 / 正常）",
     reason: "用户 2026-11-29 决定的新标签体系（规格「P3 附加：新标签体系」）：败方打得不错的玩家缺少正面标签，胜方尽力与 Carry 区分度低。\
-             只改标签不改总分，106 条标注一致率（按总分）不受影响；大盘频率由 examples/label_freq 对规格表复现",
+             只改标签不改总分，106 条标注一致率（按总分）不受影响；大盘频率由 examples/baseline_dist --freq 对规格表复现",
     test: "labels::tests::should_*_under_p3_l1（规则本身）, labels::tests::should_pin_both_tethered_thresholds_under_p3_l1, parity::tests::should_flag_player_whose_label_failed_to_change_in_stage, score::tests::should_apply_p3_l1_only_when_fix_enabled, \
            parity::tests::should_attribute_label_changes_to_p3_l1_stage, \
            parity::tests::should_recompute_p3_l1_labels_and_reject_tampering, \
-           parity::tests::should_allow_only_listed_p3_l1_transitions, \n           parity::tests::should_accept_dominant_only_when_recomputed_from_lane_and_gold_diff, \n           parity::tests::should_not_absorb_wrong_p3_l1_labels_in_stage_report, \n           examples/label_freq（含 should_mirror_parity_transition_whitelist）",
+           parity::tests::should_allow_only_listed_p3_l1_transitions, \n           parity::tests::should_accept_dominant_only_when_recomputed_from_lane_and_gold_diff, \n           parity::tests::should_not_absorb_wrong_p3_l1_labels_in_stage_report, \n           examples/baseline_dist --freq 与 baseline_build::report::tests",
     affects_score: true,
 }, StagedFix {
     id: "P2-F2",
