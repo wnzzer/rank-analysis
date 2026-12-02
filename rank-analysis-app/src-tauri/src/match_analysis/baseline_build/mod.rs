@@ -12,6 +12,7 @@
 
 pub mod aggregate;
 pub mod corpus;
+pub mod pipeline;
 
 use std::path::Path;
 
@@ -115,9 +116,8 @@ pub fn peak_memory_mb() -> Option<f64> {
     None
 }
 
-/// 跨子模块共用的单测夹具（Task 5 起的 baseline / thresholds / report 单测才用上，此前先放行 dead_code）
+/// 跨子模块共用的单测夹具（pipeline / report 单测共用）
 #[cfg(test)]
-#[allow(dead_code)]
 pub(crate) mod test_helpers {
     use super::corpus::CorpusGame;
     use crate::match_analysis::position::TeamPosition;
