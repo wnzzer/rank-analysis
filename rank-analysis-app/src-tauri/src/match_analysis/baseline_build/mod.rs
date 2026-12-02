@@ -26,6 +26,11 @@ const JS_SAFE_INT: f64 = 9_007_199_254_740_992.0;
 
 /// 按 JS `JSON.stringify` 的数字口径输出紧凑 JSON：整数值的 f64（|x| < 2^53）写成整数（`-0` 写成 `0`），其余原样；
 /// 对象键按字典序（serde_json 默认 `Map` 即有序），输出可复现
+///
+/// # 适用范围
+/// 这不是通用的 `JSON.stringify`：JS 对 [1e-7, 1e-6) 的小数与 [2^53, 1e21) 的整数值浮点用另一种写法，
+/// 这里的输出与之不同。只有值已经过 `r4` 取整、或为计数时才与 JS 逐字节一致；
+/// 不要拿它对未取整数据做字节比对
 pub fn to_js_json(v: &Value) -> String {
     serde_json::to_string(&js_numbers(v)).expect("Value 总能序列化")
 }

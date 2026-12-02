@@ -198,6 +198,82 @@ mod tests {
         x
     }
 
+    /// 终局 / 时间线指标各取互不相同的值，断言每个值落在自己的槽位；无时间线时后 12 槽全为 `None`
+    #[test]
+    fn should_map_end_and_timeline_metrics_to_their_slots() {
+        use crate::match_analysis::position::TeamPosition;
+        use crate::match_analysis::scoring::metrics::{EndMetricValues, TimelineMetricValues};
+
+        let mut p = PlayerScoringInput {
+            participant_id: 1,
+            team_id: 100,
+            win: true,
+            position: TeamPosition::Top,
+            champion_id: 1,
+            end: EndMetricValues {
+                dpm: Some(1.0),
+                gpm: Some(2.0),
+                csm: Some(3.0),
+                kda: Some(4.0),
+                kill_participation: Some(5.0),
+                deaths_per_min: Some(6.0),
+                vision_per_min: Some(7.0),
+                damage_per_gold: Some(8.0),
+                objective_damage_per_min: Some(9.0),
+                cc_per_min: Some(10.0),
+            },
+            timeline: Some(TimelineMetricValues {
+                gold_diff14: Some(101.0),
+                xp_diff14: Some(102.0),
+                cs_diff14: Some(103.0),
+                death_cost_per_min: Some(104.0),
+                lane_death_responsibility: Some(105.0),
+                fight_absence_rate: Some(106.0),
+                fight_first_death_rate: Some(107.0),
+                objective_participation: Some(108.0),
+                control_wards_per_min: Some(109.0),
+                gank_kills: Some(110.0),
+                roam_kills: Some(111.0),
+                partner_absences: Some(112.0),
+            }),
+            deaths: None,
+        };
+        let expected = [
+            (Metric::Dpm, 1.0),
+            (Metric::Gpm, 2.0),
+            (Metric::Csm, 3.0),
+            (Metric::Kda, 4.0),
+            (Metric::KillParticipation, 5.0),
+            (Metric::DeathsPerMin, 6.0),
+            (Metric::VisionPerMin, 7.0),
+            (Metric::DamagePerGold, 8.0),
+            (Metric::ObjectiveDamagePerMin, 9.0),
+            (Metric::CcPerMin, 10.0),
+            (Metric::GoldDiff14, 101.0),
+            (Metric::XpDiff14, 102.0),
+            (Metric::CsDiff14, 103.0),
+            (Metric::DeathCostPerMin, 104.0),
+            (Metric::LaneDeathResponsibility, 105.0),
+            (Metric::FightAbsenceRate, 106.0),
+            (Metric::FightFirstDeathRate, 107.0),
+            (Metric::ObjectiveParticipation, 108.0),
+            (Metric::ControlWardsPerMin, 109.0),
+            (Metric::GankKills, 110.0),
+            (Metric::RoamKills, 111.0),
+            (Metric::PartnerAbsences, 112.0),
+        ];
+        let v = sample_values(&p);
+        for (m, x) in expected {
+            assert_eq!(v[metric_slot(m)], Some(x), "{}", m.as_str());
+        }
+        p.timeline = None;
+        let v = sample_values(&p);
+        for (m, x) in expected {
+            let want = if m.is_end() { Some(x) } else { None };
+            assert_eq!(v[metric_slot(m)], want, "{}", m.as_str());
+        }
+    }
+
     fn keys(ks: &[&str]) -> Vec<String> {
         ks.iter().map(|k| k.to_string()).collect()
     }
