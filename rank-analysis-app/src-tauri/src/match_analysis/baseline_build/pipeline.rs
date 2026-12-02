@@ -531,6 +531,34 @@ mod tests {
         }
     }
 
+    /// 分项规则：`None` 不计；分项自己样本 < 50 就丢，而桶总分 ≥ 50 时格子仍保留
+    #[test]
+    fn should_skip_none_subs_and_drop_short_sub_lists_but_keep_cell() {
+        let pos = TeamPosition::Top;
+        let c = ten_player_game(420, true, 0.0);
+        let inputs = vec![player(1, true, pos, 1, 0.0), player(6, false, pos, 6, 0.0)];
+        let mut win = score(1, 1.0, Some(0.5));
+        let mut lose = score(6, 0.0, None);
+        win.sub.growth = Some(0.2);
+        lose.sub.growth = Some(0.1);
+        let scores = vec![win, lose];
+        let mut acc = ThresholdAcc::default();
+        // 25 局 × 2 人 = 50 个总分；lane 只有胜方有值（25 < 50），growth 双方都有（50），其余分项全是 None
+        for _ in 0..25 {
+            acc.add_game(&c, &inputs, &scores, false);
+        }
+        let cell = &acc.finish(25, "t").cells["420|TOP|notl"];
+        assert_eq!(cell.n, 50.0);
+        assert_eq!(cell.sub.keys().collect::<Vec<_>>(), vec!["growth"]);
+        // 总分只有 49 个时整格丢弃
+        let mut few = ThresholdAcc::default();
+        for _ in 0..24 {
+            few.add_game(&c, &inputs, &scores, false);
+        }
+        few.add_game(&c, &inputs[..1], &scores[..1], false);
+        assert!(few.finish(25, "t").cells.is_empty());
+    }
+
     /// 文字与 TS sanity.eval 逐字一致：表头、toFixed(2/3)、结论分级、按键排序、告警行
     #[test]
     fn should_render_sanity_markdown_like_ts() {

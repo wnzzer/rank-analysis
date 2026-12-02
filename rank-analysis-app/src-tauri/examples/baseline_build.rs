@@ -18,7 +18,7 @@ use rank_analysis_lib::match_analysis::baseline_build::corpus::{
 };
 use rank_analysis_lib::match_analysis::baseline_build::pipeline::{build_all, gate_errors};
 use rank_analysis_lib::match_analysis::baseline_build::{
-    now_iso, peak_memory_mb, to_js_json, write_atomic, DEFAULT_DATA_DIR, DEFAULT_RAW_DIR,
+    now_iso, peak_memory_mb, to_js_json, DEFAULT_DATA_DIR, DEFAULT_RAW_DIR,
 };
 use rank_analysis_lib::match_analysis::js::js_to_fixed;
 
@@ -56,22 +56,75 @@ fn main() {
     std::process::exit(run(&std::env::args().skip(1).collect::<Vec<_>>()));
 }
 
+/// 失败的种类：退出码与「闸门不过」要能在测试里区分
+#[derive(Debug, PartialEq)]
+enum Failure {
+    Usage(String),
+    /// 读取、序列化或写文件失败
+    Io(String),
+    /// 闸门不过（一个文件都没写）
+    Gate(Vec<String>),
+}
+
+/// 两份产物先全部写成 `<path>.tmp`，都成功后再统一改名；任一份写临时文件失败就删掉所有临时文件、不改名
+fn write_all_atomic(files: &[(PathBuf, String)]) -> Result<(), String> {
+    let tmp_of = |p: &PathBuf| {
+        let mut t = p.as_os_str().to_owned();
+        t.push(".tmp");
+        PathBuf::from(t)
+    };
+    let cleanup = || {
+        for (p, _) in files {
+            let _ = std::fs::remove_file(tmp_of(p));
+        }
+    };
+    for (path, text) in files {
+        let step = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(tmp_of(path), text));
+        if let Err(e) = step {
+            cleanup();
+            return Err(format!("写 {} 失败: {e}", path.display()));
+        }
+    }
+    for (i, (path, _)) in files.iter().enumerate() {
+        if let Err(e) = std::fs::rename(tmp_of(path), path) {
+            cleanup();
+            return Err(format!(
+                "改名 {} 失败（前 {i} 份已落盘）: {e}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run(args: &[String]) -> i32 {
-    let a = match parse_args(args) {
-        Ok(a) => a,
-        Err(e) => {
+    match execute(args) {
+        Ok(()) => 0,
+        Err(Failure::Usage(e)) => {
             eprintln!("{e}\n{USAGE}");
-            return 2;
+            2
         }
-    };
-    let t0 = Instant::now();
-    let corpus = match load_corpus(&a.raw, a.input, &LoadOptions::default()) {
-        Ok(c) => c,
-        Err(e) => {
+        Err(Failure::Io(e)) => {
             eprintln!("{e}");
-            return 1;
+            1
         }
-    };
+        Err(Failure::Gate(errors)) => {
+            for e in &errors {
+                eprintln!("[闸门] {e}");
+            }
+            eprintln!("闸门未通过，未写任何文件");
+            1
+        }
+    }
+}
+
+fn execute(args: &[String]) -> Result<(), Failure> {
+    let a = parse_args(args).map_err(Failure::Usage)?;
+    let t0 = Instant::now();
+    let corpus = load_corpus(&a.raw, a.input, &LoadOptions::default()).map_err(Failure::Io)?;
     println!("{}", corpus.stats.describe());
     let built_at = now_iso();
     let out = build_all(&corpus.games, a.input.fixes(), &built_at);
@@ -80,29 +133,18 @@ fn run(args: &[String]) -> i32 {
     let errors = gate_errors(&out);
     if !errors.is_empty() {
         println!("{}", out.sanity.markdown());
-        for e in &errors {
-            eprintln!("[闸门] {e}");
-        }
-        eprintln!("闸门未通过，未写任何文件");
-        return 1;
+        return Err(Failure::Gate(errors));
     }
-    let files = [
+    let texts = [
         ("baseline.json", serde_json::to_value(&out.baseline)),
         ("thresholds.json", serde_json::to_value(&out.thresholds)),
     ];
-    for (name, value) in files {
-        let text = match value {
-            Ok(v) => to_js_json(&v),
-            Err(e) => {
-                eprintln!("序列化 {name} 失败: {e}");
-                return 1;
-            }
-        };
-        if let Err(e) = write_atomic(&a.out_dir.join(name), &text) {
-            eprintln!("写 {name} 失败: {e}");
-            return 1;
-        }
+    let mut files = Vec::new();
+    for (name, value) in texts {
+        let v = value.map_err(|e| Failure::Io(format!("序列化 {name} 失败: {e}")))?;
+        files.push((a.out_dir.join(name), to_js_json(&v)));
     }
+    write_all_atomic(&files).map_err(Failure::Io)?;
     let peak = peak_memory_mb().map_or_else(
         || "未知".to_string(),
         |m| format!("{} MB", js_to_fixed(m, 0)),
@@ -113,7 +155,7 @@ fn run(args: &[String]) -> i32 {
         a.out_dir.display(),
         t0.elapsed().as_secs()
     );
-    0
+    Ok(())
 }
 
 #[cfg(test)]
@@ -131,7 +173,7 @@ mod tests {
         assert_eq!(run(&args(&["--raw"])), 2);
     }
 
-    /// 闸门不过（空语料：格子数为 0）时退出码 1，且一个文件都不写
+    /// 闸门不过（空语料：格子数为 0）时走 `Failure::Gate`（而不是读取失败），且一个文件都不写
     #[test]
     fn should_refuse_to_write_when_gates_fail() {
         let root = std::env::temp_dir().join(format!("bb-build-gate-{}", std::process::id()));
@@ -139,7 +181,7 @@ mod tests {
         std::fs::create_dir_all(root.join("raw")).unwrap();
         std::fs::write(root.join("raw/games.jsonl"), "").unwrap();
         let out = root.join("out");
-        let code = run(&args(&[
+        let result = execute(&args(&[
             "--raw",
             &root.join("raw").to_string_lossy(),
             "--out-dir",
@@ -147,9 +189,54 @@ mod tests {
             "--input",
             "ts-compat",
         ]));
-        let wrote = out.join("baseline.json").exists() || out.join("thresholds.json").exists();
+        let wrote = out.exists();
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(code, 1);
-        assert!(!wrote, "闸门不过不得写文件");
+        match result {
+            Err(Failure::Gate(errors)) => assert!(
+                errors.contains(&"基准格子数为 0".to_string()),
+                "闸门消息不对: {errors:?}"
+            ),
+            other => panic!("应走闸门失败路径，实际 {other:?}"),
+        }
+        assert!(!wrote, "闸门不过不得写文件（连输出目录都不建）");
+    }
+
+    /// 第二份临时文件写不了：第一份的临时文件被清掉，两份都不改名
+    #[test]
+    fn should_write_nothing_when_a_temp_file_fails() {
+        let root = std::env::temp_dir().join(format!("bb-build-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("b.json.tmp")).unwrap(); // 目录占位：写该临时文件必失败
+        let files = [
+            (root.join("a.json"), "A".to_string()),
+            (root.join("b.json"), "B".to_string()),
+        ];
+        let err = write_all_atomic(&files).unwrap_err();
+        let leftovers = (
+            root.join("a.json").exists(),
+            root.join("a.json.tmp").exists(),
+            root.join("b.json").exists(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(err.contains("b.json"), "{err}");
+        assert_eq!(leftovers, (false, false, false));
+    }
+
+    #[test]
+    fn should_rename_both_after_writing_both() {
+        let root = std::env::temp_dir().join(format!("bb-build-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            (root.join("a.json"), "A".to_string()),
+            (root.join("b.json"), "B".to_string()),
+        ];
+        write_all_atomic(&files).unwrap();
+        let got = (
+            std::fs::read_to_string(root.join("a.json")).unwrap(),
+            std::fs::read_to_string(root.join("b.json")).unwrap(),
+            root.join("a.json.tmp").exists() || root.join("b.json.tmp").exists(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, ("A".to_string(), "B".to_string(), false));
     }
 }
