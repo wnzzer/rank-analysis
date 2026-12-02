@@ -18,8 +18,6 @@ tauri-build = { version = "2", features = [] }
 sevenz-rust2 = { version = "0.22", default-features = false, features = [
     "compress",
 ] }
-# examples/train_wp.rs 读 .json.gz 语料；只在离线训练用，不进 release 产物
-flate2 = "1"
 
 [profile.release]
 opt-level = "z"   # 优化级别设为 "z"，专注于大小优化
@@ -82,6 +80,9 @@ minisign-verify = "0.2"
 # 带上那些会平白拉进 aes / cipher / bzip2 / ppmd 一串依赖，与本项目的体积取向
 # （opt-level = "z"、~5MB 安装包）冲突。
 sevenz-rust2 = { version = "0.22", default-features = false }
+# 基准管线（match_analysis::baseline_build，只被 examples 用）读写 .json.gz 语料。Cargo.lock 里本来就有
+# （tauri-plugin-updater / png 的传递依赖），提为直接依赖不新增 crate；app 不调用，链接时裁掉
+flate2 = "1"
 
 # ---- Windows 专属依赖 ----
 # 这些 crate 只在 Windows 编译，避免 macOS/Linux 上因目标平台不支持而编译失败。

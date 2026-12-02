@@ -11,6 +11,7 @@
 //! 只被 examples 调用，不接 command，线上行为不变。
 
 pub mod aggregate;
+pub mod corpus;
 
 use std::path::Path;
 
@@ -112,6 +113,74 @@ pub fn peak_memory_mb() -> Option<f64> {
 #[cfg(not(windows))]
 pub fn peak_memory_mb() -> Option<f64> {
     None
+}
+
+/// 跨子模块共用的单测夹具（Task 5 起的 baseline / thresholds / report 单测才用上，此前先放行 dead_code）
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) mod test_helpers {
+    use super::corpus::CorpusGame;
+    use crate::match_analysis::position::TeamPosition;
+    use crate::match_analysis::scoring::metrics::EndMetricValues;
+    use crate::match_analysis::scoring::score::{PlayerScoringInput, ScoringContext};
+
+    /// 每队按 participantId 依次上 / 野 / 中 / 下 / 辅
+    pub(crate) const LANES: [TeamPosition; 5] = [
+        TeamPosition::Top,
+        TeamPosition::Jungle,
+        TeamPosition::Middle,
+        TeamPosition::Bottom,
+        TeamPosition::Utility,
+    ];
+
+    /// 一名玩家：pid 1–5 为 100 队；只给 gpm / dpm 两个终局指标，无时间线
+    pub(crate) fn player(
+        pid: i64,
+        win: bool,
+        position: TeamPosition,
+        champion_id: i64,
+        gpm: f64,
+    ) -> PlayerScoringInput {
+        PlayerScoringInput {
+            participant_id: pid,
+            team_id: if pid <= 5 { 100 } else { 200 },
+            win,
+            position,
+            champion_id,
+            end: EndMetricValues {
+                gpm: Some(gpm),
+                dpm: Some(gpm * 2.0),
+                ..EndMetricValues::default()
+            },
+            timeline: None,
+            deaths: None,
+        }
+    }
+
+    /// 标准 10 人局：100 队胜；有分路时位置按 [`LANES`]，否则未知；英雄 id = pid，gpm = base + pid；KDA 全为 0/1/0
+    pub(crate) fn ten_player_game(queue_id: i64, has_lanes: bool, base_gpm: f64) -> CorpusGame {
+        let end = (1..=10)
+            .map(|pid| {
+                let pos = if has_lanes {
+                    LANES[((pid - 1) % 5) as usize]
+                } else {
+                    TeamPosition::Unknown
+                };
+                player(pid, pid <= 5, pos, pid, base_gpm + pid as f64)
+            })
+            .collect();
+        CorpusGame {
+            queue_id,
+            game_version: "16.22.836.1077".to_string(),
+            ctx: ScoringContext {
+                queue_id,
+                has_lanes,
+            },
+            kda: (1..=10).map(|pid| (pid, 0, 1, 0)).collect(),
+            end,
+            tl: None,
+        }
+    }
 }
 
 #[cfg(test)]
