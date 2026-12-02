@@ -559,4 +559,22 @@ mod tests {
         let err = ScoringData::from_dir(std::path::Path::new("../no/such/dir")).unwrap_err();
         assert!(err.contains("baseline.json"), "{err}");
     }
+
+    #[test]
+    fn should_fail_from_dir_on_invalid_json_or_missing_thresholds() {
+        let dir = std::env::temp_dir().join(format!("sd-from-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("baseline.json"), "{ not json").unwrap();
+        let bad = ScoringData::from_dir(&dir).unwrap_err();
+        std::fs::copy(
+            "../src/data/baseline/baseline.json",
+            dir.join("baseline.json"),
+        )
+        .unwrap();
+        let missing = ScoringData::from_dir(&dir).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.contains("解析 baseline.json"), "{bad}");
+        assert!(missing.contains("thresholds.json"), "{missing}");
+    }
 }

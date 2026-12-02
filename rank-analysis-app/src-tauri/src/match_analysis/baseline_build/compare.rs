@@ -10,61 +10,124 @@ use crate::match_analysis::scoring::baseline::{Baseline, STD_FLOOR};
 /// R₀ 数值容差（规格「数值容差 1e-9」）
 pub const PARITY_TOL: f64 = 1e-9;
 
-/// 逐键比较；返回差异描述（JSON 指针 + 期望 / 实际），为空即一致
-pub fn compare_json(expected: &Value, actual: &Value, ignore: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    walk("", expected, actual, ignore, &mut out);
-    out
+/// 一次比较的结果：差异描述 + 每个 `ignore` 指针跳过的叶子数（与 `ignore` 同序；未命中为 `None`）
+#[derive(Debug, Default, PartialEq)]
+pub struct CompareReport {
+    pub diffs: Vec<String>,
+    pub skipped: Vec<Option<usize>>,
 }
 
-fn walk(path: &str, e: &Value, a: &Value, ignore: &[&str], out: &mut Vec<String>) {
-    if ignore.contains(&path) {
-        return;
+/// 逐键比较；返回差异描述（JSON 指针 + 期望 / 实际），为空即一致。
+/// `ignore` 指针必须以 `/` 开头（空串即根，不是可忽略路径）且必须命中某个节点，否则各计一条差异
+pub fn compare_json(expected: &Value, actual: &Value, ignore: &[&str]) -> Vec<String> {
+    compare_json_report(expected, actual, ignore).diffs
+}
+
+/// 同 [`compare_json`]，另给出每个 `ignore` 指针跳过的叶子数
+pub fn compare_json_report(expected: &Value, actual: &Value, ignore: &[&str]) -> CompareReport {
+    let mut w = Walker {
+        ignore,
+        skipped: vec![None; ignore.len()],
+        out: Vec::new(),
+    };
+    w.walk("", expected, actual);
+    for (p, hit) in ignore.iter().zip(&w.skipped) {
+        if !p.starts_with('/') {
+            w.out.push(format!("非法 ignore 指针 {p:?}：必须以 / 开头"));
+        } else if hit.is_none() {
+            w.out.push(format!("ignore 指针 {p} 未命中任何节点"));
+        }
     }
-    match (e, a) {
-        (Value::Object(me), Value::Object(ma)) => {
-            for (k, ve) in me {
-                let p = format!("{path}/{k}");
-                match ma.get(k) {
-                    Some(va) => walk(&p, ve, va, ignore, out),
-                    None if !ignore.contains(&p.as_str()) => out.push(format!("{p}：实际缺少")),
-                    None => {}
-                }
-            }
-            for k in ma.keys().filter(|k| !me.contains_key(*k)) {
-                let p = format!("{path}/{k}");
-                if !ignore.contains(&p.as_str()) {
-                    out.push(format!("{p}：实际多出"));
-                }
+    CompareReport {
+        diffs: w.out,
+        skipped: w.skipped,
+    }
+}
+
+/// 值里的叶子（非对象、非数组）个数
+fn leaves(v: &Value) -> usize {
+    match v {
+        Value::Object(m) => m.values().map(leaves).sum(),
+        Value::Array(a) => a.iter().map(leaves).sum(),
+        _ => 1,
+    }
+}
+
+struct Walker<'a> {
+    ignore: &'a [&'a str],
+    skipped: Vec<Option<usize>>,
+    out: Vec<String>,
+}
+
+impl Walker<'_> {
+    /// `path` 被某个合法 ignore 指针命中则记账（跳过的叶子数取期望侧，没有则取实际侧）并返回 `true`；根（空路径）永不可忽略
+    fn ignored(&mut self, path: &str, e: Option<&Value>, a: Option<&Value>) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let mut hit = false;
+        for (i, p) in self.ignore.iter().enumerate() {
+            if *p == path {
+                let n = e.or(a).map_or(0, leaves);
+                *self.skipped[i].get_or_insert(0) += n;
+                hit = true;
             }
         }
-        (Value::Array(ae), Value::Array(aa)) => {
-            if ae.len() != aa.len() {
-                out.push(format!("{path}：数组长度 {} ≠ {}", ae.len(), aa.len()));
-                return;
-            }
-            for (i, (x, y)) in ae.iter().zip(aa).enumerate() {
-                walk(&format!("{path}/{i}"), x, y, ignore, out);
-            }
+        hit
+    }
+
+    fn walk(&mut self, path: &str, e: &Value, a: &Value) {
+        if self.ignored(path, Some(e), Some(a)) {
+            return;
         }
-        (Value::Number(x), Value::Number(y)) => {
-            let same = match (x.as_i64(), y.as_i64()) {
-                (Some(i), Some(j)) => i == j,
-                _ => {
-                    let (fx, fy) = (
-                        x.as_f64().unwrap_or(f64::NAN),
-                        y.as_f64().unwrap_or(f64::NAN),
-                    );
-                    (fx - fy).abs() <= PARITY_TOL
+        match (e, a) {
+            (Value::Object(me), Value::Object(ma)) => {
+                for (k, ve) in me {
+                    let p = format!("{path}/{k}");
+                    match ma.get(k) {
+                        Some(va) => self.walk(&p, ve, va),
+                        None if !self.ignored(&p, Some(ve), None) => {
+                            self.out.push(format!("{p}：实际缺少"));
+                        }
+                        None => {}
+                    }
                 }
-            };
-            if !same {
-                out.push(format!("{path}：期望 {x} 实际 {y}"));
+                for (k, va) in ma.iter().filter(|(k, _)| !me.contains_key(*k)) {
+                    let p = format!("{path}/{k}");
+                    if !self.ignored(&p, None, Some(va)) {
+                        self.out.push(format!("{p}：实际多出"));
+                    }
+                }
             }
-        }
-        _ => {
-            if e != a {
-                out.push(format!("{path}：期望 {e} 实际 {a}"));
+            (Value::Array(ae), Value::Array(aa)) => {
+                if ae.len() != aa.len() {
+                    self.out
+                        .push(format!("{path}：数组长度 {} ≠ {}", ae.len(), aa.len()));
+                    return;
+                }
+                for (i, (x, y)) in ae.iter().zip(aa).enumerate() {
+                    self.walk(&format!("{path}/{i}"), x, y);
+                }
+            }
+            (Value::Number(x), Value::Number(y)) => {
+                let same = match (x.as_i64(), y.as_i64()) {
+                    (Some(i), Some(j)) => i == j,
+                    _ => {
+                        let (fx, fy) = (
+                            x.as_f64().unwrap_or(f64::NAN),
+                            y.as_f64().unwrap_or(f64::NAN),
+                        );
+                        (fx - fy).abs() <= PARITY_TOL
+                    }
+                };
+                if !same {
+                    self.out.push(format!("{path}：期望 {x} 实际 {y}"));
+                }
+            }
+            _ => {
+                if e != a {
+                    self.out.push(format!("{path}：期望 {e} 实际 {a}"));
+                }
             }
         }
     }
@@ -163,6 +226,47 @@ mod tests {
         );
         assert_eq!(
             compare_json(&json!({ "v": ["16.1"] }), &json!({ "v": ["16.2"] }), &[]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn should_never_treat_empty_or_unmatched_ignore_as_skip() {
+        let a = json!({ "x": 1, "meta": { "builtAt": "x" } });
+        let b = json!({ "x": 2, "meta": { "builtAt": "y" } });
+        let d = compare_json(&a, &b, &[""]);
+        assert!(d.iter().any(|x| x.contains("/x")), "{d:?}");
+        assert!(d.iter().any(|x| x.contains("非法")), "{d:?}");
+        assert!(compare_json(&a, &a, &["meta/builtAt"])
+            .iter()
+            .any(|x| x.contains("非法")));
+        let d = compare_json(&a, &a, &["/meta/builtat"]);
+        assert_eq!(d.len(), 1);
+        assert!(d[0].contains("/meta/builtat"), "{d:?}");
+        let r = compare_json_report(&a, &b, &["/meta/builtAt", "/x"]);
+        assert_eq!(r.skipped, vec![Some(1), Some(1)]);
+        let r = compare_json_report(
+            &json!({ "m": { "a": 1, "b": [1, 2] } }),
+            &json!({}),
+            &["/m"],
+        );
+        assert!(r.diffs.is_empty());
+        assert_eq!(r.skipped, vec![Some(3)]);
+    }
+
+    #[test]
+    fn should_use_absolute_tolerance_and_exact_large_integers_and_null() {
+        assert_eq!(
+            compare_json(&json!({ "a": 1e6 }), &json!({ "a": 1e6 + 1e-8 }), &[]).len(),
+            1
+        );
+        let big = 9_007_199_254_740_000_i64;
+        assert_eq!(
+            compare_json(&json!({ "a": big }), &json!({ "a": big + 1 }), &[]).len(),
+            1
+        );
+        assert_eq!(
+            compare_json(&json!({ "a": null }), &json!({ "a": 0 }), &[]).len(),
             1
         );
     }

@@ -9,7 +9,7 @@
 //! 退出码：0 一致（或报告已出）；1 不一致或读取失败；2 用法错误
 
 use rank_analysis_lib::match_analysis::baseline_build::compare::{
-    cell_set_changes, compare_json, top_mean_changes, PARITY_TOL,
+    cell_set_changes, compare_json_report, top_mean_changes, PARITY_TOL,
 };
 use rank_analysis_lib::match_analysis::js::js_to_fixed;
 use rank_analysis_lib::match_analysis::scoring::baseline::Baseline;
@@ -39,7 +39,11 @@ fn run(args: &[String]) -> i32 {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--ignore" => match it.next() {
-                Some(p) => ignore.push(p),
+                Some(p) if p.starts_with('/') => ignore.push(p),
+                Some(p) => {
+                    eprintln!("--ignore 指针 {p:?} 非法：必须以 / 开头（Git Bash 下请设 MSYS_NO_PATHCONV=1）\n{USAGE}");
+                    return 2;
+                }
                 None => {
                     eprintln!("{USAGE}");
                     return 2;
@@ -63,9 +67,13 @@ fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let diffs = compare_json(&e, &a, &ignore);
+    let report = compare_json_report(&e, &a, &ignore);
+    let diffs = report.diffs;
     if diffs.is_empty() {
-        println!("一致（数值容差 {PARITY_TOL:e}，忽略 {ignore:?}）");
+        println!("一致（数值容差 {PARITY_TOL:e}）");
+        for (p, n) in ignore.iter().zip(&report.skipped) {
+            println!("忽略 {p}：跳过 {} 个叶子值", n.unwrap_or(0));
+        }
         return 0;
     }
     eprintln!("[不一致] {} 处，前 {SHOW} 处：", diffs.len());
@@ -142,6 +150,10 @@ mod tests {
         assert_eq!(run(&args(&[&a, &c, "--ignore", "/meta/builtAt"])), 1);
         assert_eq!(run(&args(&[&a])), 2);
         assert_eq!(run(&args(&[&a, &b, "--tol", "1"])), 2);
+        assert_eq!(run(&args(&[&a, &c, "--ignore", ""])), 2);
+        assert_eq!(run(&args(&[&a, &c, "--ignore", "meta/builtAt"])), 2);
+        assert_eq!(run(&args(&[&a, &b, "--ignore", "/meta/builtat"])), 1);
+        assert_eq!(run(&args(&[&a, &a, "--ignore", "/n"])), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
