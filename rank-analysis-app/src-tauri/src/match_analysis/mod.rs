@@ -10,10 +10,12 @@
 //! - `snapshot`：快照的玩家 / 队伍部分，P1 对外入口 `build_snapshot`
 //! - `timeline`：时间线事实卡片、队伍上下文、阵亡归责与时间线指标（入口 `build_snapshot_timeline`）
 //! - `scoring`：评分（指标、阵亡归责、分项、基准、标签、打分主流程）；最终入口 [`analyze`]
+//! - `baseline_build`：国服大盘基准的构建侧（子项目 3a，只被 examples 用）
 //! - `parity`：与 TS 黄金输出对拍、预期差异登记表
 //!
 //! 本模块暂无调用方（子项目 2 才接 command），线上行为不变。
 
+pub mod baseline_build;
 pub mod input;
 pub mod js;
 pub mod lane_facts;
