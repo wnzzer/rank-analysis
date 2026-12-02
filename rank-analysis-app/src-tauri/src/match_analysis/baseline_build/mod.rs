@@ -14,6 +14,7 @@ pub mod aggregate;
 pub mod compare;
 pub mod corpus;
 pub mod pipeline;
+pub mod report;
 
 use std::path::Path;
 

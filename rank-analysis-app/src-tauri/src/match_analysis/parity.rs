@@ -23,7 +23,9 @@ use serde_json::{json, Value};
 
 use super::input::{from_lcu, LcuGame, MatchInput, NameTable, SgpSummary};
 use super::scoring::baseline::{lookup_thresholds, DEFAULT_SCORING_DATA};
-use super::scoring::labels::{decide_label, decide_label_p3, LabelInput, VerdictLabel};
+use super::scoring::labels::{
+    decide_label, decide_label_p3, LabelInput, VerdictLabel, P3_L1_TRANSITIONS,
+};
 use super::scoring::score::{
     score_players_with, score_snapshot_with, scoring_inputs_from_summary, snapshot_scoring_inputs,
     PlayerScore, PlayerScoringInput, ScoringContext, LANED_QUEUES,
@@ -810,23 +812,6 @@ fn p2_f2_verify(roots: &[(&str, &Value)]) -> Vec<Diff> {
     }
     out
 }
-
-/// P3-L1 允许的（旧标签, 新标签, 是否胜方）：规格「P3 附加：新标签体系 / 落地方式」逐条列出的转换（用户 2026-11-29 修订）。
-/// 败方「缚地灵 → 尽力」「犯罪 → 缚地灵」不在其中（规则保证不会发生）；每条仍须与 Rust 分数的重算一致
-const P3_L1_TRANSITIONS: [(&str, &str, bool); 12] = [
-    ("被连累", "甩锅", false),
-    ("尽力", "碾压", true),
-    ("尽力", "正常", true),
-    ("尽力", "缚地灵", true),
-    ("正常", "碾压", true),
-    ("缚地灵", "碾压", true),
-    ("被爆", "碾压", true),
-    ("被爆", "正常", true),
-    ("被爆", "缚地灵", true),
-    ("正常", "尽力", false),
-    ("被爆", "尽力", false),
-    ("被爆", "缚地灵", false),
-];
 
 fn p3_l1_transition_allowed(old: &str, new: &str, win: bool) -> bool {
     P3_L1_TRANSITIONS.contains(&(old, new, win))
