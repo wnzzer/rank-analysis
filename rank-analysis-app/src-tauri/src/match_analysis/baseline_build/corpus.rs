@@ -439,6 +439,45 @@ mod tests {
         );
     }
 
+    /// 人数 < 2 的局计入 `too_few_players`，不进语料
+    #[test]
+    fn should_skip_games_with_fewer_than_two_participants() {
+        let mut one = g(1, 420, 1200);
+        one["participants"] = json!([part(1)]);
+        let text = [one.to_string(), g(2, 420, 1200).to_string()].join("\n");
+        let (games, st) = parse_games_jsonl(&text);
+        let ids: Vec<i64> = games.iter().map(|x| x.summary.game_id).collect();
+        assert_eq!(ids, vec![2]);
+        assert_eq!((st.lines, st.too_few_players), (2, 1));
+    }
+
+    /// 先因时长被拒、后出现同 gameId 的合格行：后者保留（TS 的 `seen` 只在接受时更新）
+    #[test]
+    fn should_keep_valid_line_after_rejected_line_with_same_game_id() {
+        let text = [g(9, 420, 200).to_string(), g(9, 420, 1200).to_string()].join("\n");
+        let (games, st) = parse_games_jsonl(&text);
+        assert_eq!(games.len(), 1);
+        assert_eq!((st.too_short, st.duplicate), (1, 0));
+    }
+
+    /// DETAILS gz 是合法 JSON 但没有 `json` 包装：当作没有时间线，局本身保留
+    #[test]
+    fn should_treat_unwrapped_details_as_no_timeline_but_keep_game() {
+        let dir = tmp("unwrapped");
+        std::fs::write(dir.join("games.jsonl"), g(21, 420, 1200).to_string()).unwrap();
+        let wrapped: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/sgp_details_sample.json"
+        ))
+        .unwrap();
+        let inner = wrapped.get("json").expect("夹具带 json 包装").to_string();
+        gz(&dir.join("details/21.json.gz"), inner.as_bytes());
+        let c = load_corpus(&dir, InputMode::TsCompat, &LoadOptions::default()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(c.games.len(), 1);
+        assert_eq!(c.games[0].tl, None);
+        assert_eq!((c.stats.details_ok, c.stats.details_bad), (0, 1));
+    }
+
     #[test]
     fn should_keep_game_version_strip_nulls_and_reject_non_numeric_game_id() {
         let mut v = g(7, 420, 1200);
