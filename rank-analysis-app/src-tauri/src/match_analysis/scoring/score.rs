@@ -990,7 +990,7 @@ mod tests {
         assert_eq!(kinds, vec![DeathKind::Solo]);
     }
 
-    // ═════ regression.spec.ts（入库匿名回归局 + 入库基准） ═════
+    // ═════ regression.spec.ts（入库匿名回归局 + R₀ 基准数据 PARITY_SCORING_DATA） ═════
     const NEGATIVE: [VerdictLabel; 3] = [
         VerdictLabel::Crime,
         VerdictLabel::Stomped,
