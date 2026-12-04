@@ -5,13 +5,15 @@
 //! 被跳过的局按 queueId 计数输出。
 //!
 //! 用法（在 src-tauri/ 下）：
-//!   cargo run --release --example label_agreement -- <ablation 目录> [--mode sgp-inputs|app] [--fixes none|l1|f2|all] [--expect <agree-ts.json>] [--out <结果.json>] [--baseline <之前的 --out.json>]
+//!   cargo run --release --example label_agreement -- <ablation 目录> [--mode sgp-inputs|app] [--fixes none|l1|f2|all] [--scoring-data <目录>] [--expect <agree-ts.json>] [--out <结果.json>] [--baseline <之前的 --out.json>]
 //!
 //! - `sgp-inputs`（默认）：打分输入走 `scoring_inputs_from_summary`（TS `toScoringInputs` 的镜像），与 TS 评测同口径
 //! - `app`：走 `from_sgp` + `analyze`（Rust 生产装配：分路解析、地图取 SUMMARY），只作对照
 //! - `--fixes`：修复开关，`none`（= TS 纯行为）、`all`（默认，生产）或逗号分隔的编号（`l1` / `p3-l1`、`f2` / `p2-f2`）；未知编号退出码 2
 //! - `--expect`：与 TS 导出逐局逐人比总分（|差| ≤ 1e-9，NaN/null 仅在两侧都是 NaN 时算一致）、标签与命中标记
 //! - `--baseline`：读之前的 `--out` 文件前后对比，合计命中数下降或局 / 标注集合不同则退出码 1；基线与本次的 mode 不同、或 `fixes` 相同 / 缺失也退出码 1（防自比自过）。修复前后一律用 `--baseline`：先 `--fixes none --out before.json`，再 `--fixes l1 --baseline before.json`（P2-F2：先 `--fixes l1 --out`，再 `--fixes all --baseline`）
+//! - `--scoring-data`：用该目录的 `baseline.json` + `thresholds.json` 打分（默认编译进来的入库数据）；数据身份（两份 `meta.builtAt`）写进 `--out` 的 `scoringData`。
+//!   `--baseline` 对比时：数据相同则 fixes 必须不同（原规则）；数据不同则 fixes 必须相同（换基准复测，一次只变一个因素）；基线没记 `scoringData` 时按原规则
 //! - `--out`：写出逐局命中与总分（含 `mode` 与 `fixes`），供修复前后对比；所有检查通过后才写，失败的跑不留文件
 //!
 //! ⚠️ 标注与对局数据含个人信息，目录与输出都只能在仓库外。
@@ -25,11 +27,11 @@ use std::path::{Path, PathBuf};
 use flate2::read::GzDecoder;
 use rank_analysis_lib::lcu::api::timeline::{slim_from_raw, RawDetailsJson};
 use rank_analysis_lib::match_analysis::input::{from_sgp, NameTable, SgpSummary};
-use rank_analysis_lib::match_analysis::scoring::baseline::DEFAULT_SCORING_DATA;
+use rank_analysis_lib::match_analysis::scoring::baseline::{ScoringData, DEFAULT_SCORING_DATA};
 use rank_analysis_lib::match_analysis::scoring::score::{
     score_players_with, scoring_inputs_from_summary, ScoringContext,
 };
-use rank_analysis_lib::match_analysis::{analyze_with, Fixes};
+use rank_analysis_lib::match_analysis::{analyze_with_data, Fixes};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -116,6 +118,7 @@ fn evaluate(
     label: &Label,
     mode: Mode,
     fixes: Fixes,
+    data: &ScoringData,
 ) -> Result<Result<GameResult, i64>, String> {
     let id = format!("{}_{}", label.platform, label.game_id);
     let games = dir.join("games");
@@ -138,7 +141,7 @@ fn evaluate(
                 queue_id: summary.queue_id,
                 has_lanes: true,
             };
-            let scores = score_players_with(&s.inputs, ctx, &DEFAULT_SCORING_DATA, fixes);
+            let scores = score_players_with(&s.inputs, ctx, data, fixes);
             s.inputs
                 .iter()
                 .zip(&scores)
@@ -151,9 +154,10 @@ fn evaluate(
                 .collect()
         }
         Mode::App => {
-            let a = analyze_with(
+            let a = analyze_with_data(
                 &from_sgp(&summary, Some(&slim), &NameTable::default()),
                 fixes,
+                data,
             );
             a.snapshot
                 .players
@@ -440,6 +444,51 @@ fn baseline_precheck(
     None
 }
 
+/// 打分数据的身份：两份 JSON 的 `meta.builtAt`（同一次构建才相同；路径写法不同不会被当成不同数据）
+fn data_id(d: &ScoringData) -> String {
+    format!(
+        "{}|{}",
+        d.baseline.meta["builtAt"].as_str().unwrap_or("?"),
+        d.thresholds.meta["builtAt"].as_str().unwrap_or("?")
+    )
+}
+
+/// 带打分数据身份的前置检查：基线没记数据、或数据相同 → 原规则 [`baseline_precheck`]；
+/// 数据不同 → 基线须非空、mode 相同、fixes 可识别且与本次相同（换基准复测一次只变一个因素）
+#[allow(clippy::too_many_arguments)]
+fn baseline_precheck_with_data(
+    prev: &[Hits],
+    prev_mode: Option<&str>,
+    prev_fixes: Option<&str>,
+    prev_data: Option<&str>,
+    cur_mode: &str,
+    cur_fixes: &str,
+    cur_data: &str,
+) -> Option<String> {
+    if prev_data.is_none() || prev_data == Some(cur_data) {
+        return baseline_precheck(prev, prev_mode, prev_fixes, cur_mode, cur_fixes);
+    }
+    if prev.is_empty() {
+        return Some("基线没有任何局，拒绝通过".to_string());
+    }
+    if prev_mode != Some(cur_mode) {
+        return Some(format!(
+            "mode 不一致：基线 {} / 本次 {cur_mode}",
+            prev_mode.unwrap_or("缺失")
+        ));
+    }
+    match prev_fixes.map(|f| (f, parse_fixes(f))) {
+        None => {
+            Some("基线没有 fixes 字段，无法确认只换了基准；请用 --fixes 重新生成基线".to_string())
+        }
+        Some((f, None)) => Some(format!("基线的 fixes 值无法识别（{f}）")),
+        Some((f, Some(pf))) if Some(pf) != parse_fixes(cur_fixes) => Some(format!(
+            "换基准复测要求 fixes 相同：基线 {f} / 本次 {cur_fixes}（不能同时换基准与修复开关）"
+        )),
+        Some(_) => None,
+    }
+}
+
 /// 命令行参数
 #[derive(Debug, Default, PartialEq)]
 struct Args {
@@ -449,6 +498,7 @@ struct Args {
     expect: Option<PathBuf>,
     out: Option<PathBuf>,
     baseline: Option<PathBuf>,
+    scoring_data: Option<PathBuf>,
 }
 
 /// 解析参数；带值的开关缺值、未知形态、重复位置参数都返回 `Err`
@@ -468,6 +518,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, ()> {
             "--expect" => r.expect = Some(PathBuf::from(it.next().ok_or(())?)),
             "--out" => r.out = Some(PathBuf::from(it.next().ok_or(())?)),
             "--baseline" => r.baseline = Some(PathBuf::from(it.next().ok_or(())?)),
+            "--scoring-data" => r.scoring_data = Some(PathBuf::from(it.next().ok_or(())?)),
             s if s.starts_with("--") => return Err(()),
             _ if r.dir.is_none() => r.dir = Some(PathBuf::from(a)),
             _ => return Err(()),
@@ -477,7 +528,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, ()> {
 }
 
 fn usage() -> i32 {
-    eprintln!("用法：label_agreement <ablation 目录> [--mode sgp-inputs|app] [--fixes none|l1|f2|all] [--expect <agree-ts.json>] [--out <结果.json>] [--baseline <之前的 --out.json>]");
+    eprintln!("用法：label_agreement <ablation 目录> [--mode sgp-inputs|app] [--fixes none|l1|f2|all] [--scoring-data <目录>] [--expect <agree-ts.json>] [--out <结果.json>] [--baseline <之前的 --out.json>]");
     2
 }
 
@@ -490,6 +541,7 @@ fn out_body(
     results: &[GameResult],
     mode: Mode,
     fixes: Fixes,
+    data: &str,
     (key_hit, key_n): (usize, usize),
     (blame_hit, blame_n): (usize, usize),
     skipped_by_queue: &std::collections::BTreeMap<i64, usize>,
@@ -510,6 +562,7 @@ fn out_body(
     json!({
         "mode": mode_name(mode),
         "fixes": fixes_name(fixes),
+        "scoringData": data,
         "keyHit": key_hit, "keyN": key_n, "blameHit": blame_hit, "blameN": blame_n,
         "skippedQueue": skipped_by_queue.values().sum::<usize>(), "skippedByQueue": skipped_by_queue, "games": games,
     })
@@ -531,6 +584,21 @@ fn run(args: Vec<String>) -> i32 {
     let Some(dir) = parsed.dir else {
         return usage();
     };
+    let owned_data;
+    let data: &ScoringData = match &parsed.scoring_data {
+        Some(d) => {
+            owned_data = match ScoringData::from_dir(d) {
+                Ok(x) => x,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            &owned_data
+        }
+        None => &DEFAULT_SCORING_DATA,
+    };
+    let cur_data = data_id(data);
     let labels: Vec<Label> = match std::fs::read_to_string(dir.join("labels.json"))
         .map_err(|e| e.to_string())
         .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
@@ -545,7 +613,7 @@ fn run(args: Vec<String>) -> i32 {
     let (mut results, mut errors) = (Vec::new(), 0usize);
     let mut skipped_by_queue: std::collections::BTreeMap<i64, usize> = Default::default();
     for label in &labels {
-        match evaluate(&dir, label, mode, fixes) {
+        match evaluate(&dir, label, mode, fixes, data) {
             Ok(Ok(r)) => results.push(r),
             Ok(Err(q)) => *skipped_by_queue.entry(q).or_default() += 1,
             Err(e) => {
@@ -563,9 +631,10 @@ fn run(args: Vec<String>) -> i32 {
     let (blame_hit, blame_n) = count(|g| g.blame);
     let (hit, n) = (key_hit + blame_hit, key_n + blame_n);
     println!(
-        "[{} fixes={}] 关键 {key_hit}/{key_n}（{}）  犯罪 {blame_hit}/{blame_n}（{}）  合计 {hit}/{n} = {}  跳过非 420/440 {skipped}（按 queueId {skipped_by_queue:?}）  失败 {errors}",
+        "[{} fixes={} data={}] 关键 {key_hit}/{key_n}（{}）  犯罪 {blame_hit}/{blame_n}（{}）  合计 {hit}/{n} = {}  跳过非 420/440 {skipped}（按 queueId {skipped_by_queue:?}）  失败 {errors}",
         mode_name(mode),
         fixes_name(fixes),
+        cur_data,
         pct(key_hit, key_n),
         pct(blame_hit, blame_n),
         pct(hit, n)
@@ -603,10 +672,11 @@ fn run(args: Vec<String>) -> i32 {
         let prev_json = std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::from_str::<Value>(&t).map_err(|e| e.to_string()));
-        let (prev, prev_mode, prev_fixes) = match prev_json.and_then(|v| {
+        let (prev, prev_mode, prev_fixes, prev_data) = match prev_json.and_then(|v| {
             let mode = v["mode"].as_str().map(str::to_string);
             let fixes = v["fixes"].as_str().map(str::to_string);
-            hits_from_json(&v).map(|h| (h, mode, fixes))
+            let data = v["scoringData"].as_str().map(str::to_string);
+            hits_from_json(&v).map(|h| (h, mode, fixes, data))
         }) {
             Ok(p) => p,
             Err(e) => {
@@ -614,12 +684,14 @@ fn run(args: Vec<String>) -> i32 {
                 return 1;
             }
         };
-        if let Some(msg) = baseline_precheck(
+        if let Some(msg) = baseline_precheck_with_data(
             &prev,
             prev_mode.as_deref(),
             prev_fixes.as_deref(),
+            prev_data.as_deref(),
             mode_name(mode),
             &fixes_name(fixes),
+            &cur_data,
         ) {
             eprintln!("[baseline] {msg}");
             return 1;
@@ -663,6 +735,7 @@ fn run(args: Vec<String>) -> i32 {
             &results,
             mode,
             fixes,
+            &cur_data,
             (key_hit, key_n),
             (blame_hit, blame_n),
             &skipped_by_queue,
@@ -935,7 +1008,8 @@ mod tests {
     #[test]
     fn should_write_fixes_into_out_body() {
         let skipped = Default::default();
-        let body = |f: Fixes| out_body(&[], Mode::SgpInputs, f, (0, 0), (0, 0), &skipped);
+        let body =
+            |f: Fixes| out_body(&[], Mode::SgpInputs, f, "builtin", (0, 0), (0, 0), &skipped);
         assert_eq!(body(Fixes::NONE)["fixes"], "none");
         assert_eq!(body(Fixes::ALL)["fixes"], "p3-l1,p2-f2");
         assert_eq!(body(parse_fixes("l1").unwrap())["fixes"], "p3-l1");
@@ -971,5 +1045,64 @@ mod tests {
         assert!(pre(Some("bogus"), "p3-l1").is_some());
         assert!(pre(Some("p3-l1,f9"), "none").is_some());
         assert!(pre(Some(""), "none").is_some());
+    }
+
+    /// 换基准复测：数据不同则 fixes 必须相同（一次只变一个因素）；数据相同或基线没记数据则按原规则
+    #[test]
+    fn should_require_same_fixes_when_scoring_data_differs() {
+        let prev = vec![h("a", Some(true), None)];
+        let pre = |pd: Option<&str>, pf: Option<&str>, cf: &str, cd: &str| {
+            baseline_precheck_with_data(&prev, Some("app"), pf, pd, "app", cf, cd)
+        };
+        // 数据不同、fixes 相同：通过
+        assert!(pre(Some("r0|r0"), Some("p3-l1,p2-f2"), "p3-l1,p2-f2", "r1|r1").is_none());
+        assert!(pre(Some("r0|r0"), Some("all"), "p3-l1,p2-f2", "r1|r1").is_none());
+        // 数据不同、fixes 也不同：两个因素同时变，拒绝
+        assert!(pre(Some("r0|r0"), Some("none"), "p3-l1,p2-f2", "r1|r1").is_some());
+        // 数据不同但基线缺 fixes / fixes 无法识别：拒绝
+        assert!(pre(Some("r0|r0"), None, "p3-l1,p2-f2", "r1|r1").is_some());
+        assert!(pre(Some("r0|r0"), Some("bogus"), "p3-l1,p2-f2", "r1|r1").is_some());
+        // 数据相同：原规则（fixes 相同即自比自）
+        assert!(pre(Some("r0|r0"), Some("p3-l1,p2-f2"), "p3-l1,p2-f2", "r0|r0").is_some());
+        assert!(pre(Some("r0|r0"), Some("none"), "p3-l1,p2-f2", "r0|r0").is_none());
+        // 基线没记数据：按原规则，宁严勿松
+        assert!(pre(None, Some("p3-l1,p2-f2"), "p3-l1,p2-f2", "r1|r1").is_some());
+        // 空基线、mode 不同：照样拒绝
+        assert!(baseline_precheck_with_data(
+            &[],
+            Some("app"),
+            Some("all"),
+            Some("r0|r0"),
+            "app",
+            "all",
+            "r1|r1"
+        )
+        .is_some());
+        assert!(baseline_precheck_with_data(
+            &prev,
+            Some("sgp-inputs"),
+            Some("all"),
+            Some("r0|r0"),
+            "app",
+            "all",
+            "r1|r1"
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn should_parse_scoring_data_flag_and_name_data_by_built_at() {
+        assert_eq!(
+            parse_args(args(&["d", "--scoring-data", "x"]))
+                .unwrap()
+                .scoring_data,
+            Some(PathBuf::from("x"))
+        );
+        assert!(parse_args(args(&["d", "--scoring-data"])).is_err());
+        let id = data_id(&DEFAULT_SCORING_DATA);
+        assert!(id.contains('|') && !id.contains('?'), "{id}");
+        let skipped = Default::default();
+        let body = out_body(&[], Mode::App, Fixes::ALL, &id, (0, 0), (0, 0), &skipped);
+        assert_eq!(body["scoringData"], id.as_str());
     }
 }

@@ -22,7 +22,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::input::{from_lcu, LcuGame, MatchInput, NameTable, SgpSummary};
-use super::scoring::baseline::{lookup_thresholds, DEFAULT_SCORING_DATA};
+use super::scoring::baseline::{lookup_thresholds, ScoringData};
 use super::scoring::labels::{
     decide_label, decide_label_p3, LabelInput, VerdictLabel, P3_L1_TRANSITIONS,
 };
@@ -40,6 +40,19 @@ use super::timeline::{
 };
 use super::Fixes;
 use crate::lcu::api::timeline::{SlimEvent, SlimTimeline};
+
+/// 黄金生成时的打分数据：R₀ 入库基准与阈值（`builtAt` 2026-11-28T07:31:00.485Z，逐字节拷到 `tests/fixtures/scoring-data-r0/`）。
+/// 黄金是 TS 用这份数据算的；入库基准换到 R₁（子项目 3a）后，对拍仍必须用它，否则分数差异与移植错误混在一起
+static PARITY_SCORING_DATA: LazyLock<ScoringData> = LazyLock::new(|| ScoringData {
+    baseline: serde_json::from_str(include_str!(
+        "../../tests/fixtures/scoring-data-r0/baseline.json"
+    ))
+    .expect("对拍基准可解析"),
+    thresholds: serde_json::from_str(include_str!(
+        "../../tests/fixtures/scoring-data-r0/thresholds.json"
+    ))
+    .expect("对拍阈值可解析"),
+});
 
 /// 黄金格式版本（与 `scripts/parity/golden.eval.ts` / `sgpGolden.eval.ts` 的 `GOLDEN_VERSION` 同步）
 pub const GOLDEN_VERSION: u64 = 3;
@@ -851,7 +864,7 @@ fn recompute_labels(roots: &[(&str, &Value)], pid: i64) -> Option<RecomputedLabe
     }
     let has_timeline = p.timeline.is_some();
     let thresholds = lookup_thresholds(
-        &DEFAULT_SCORING_DATA.thresholds,
+        &PARITY_SCORING_DATA.thresholds,
         queue_id,
         p.position,
         has_lanes,
@@ -1397,7 +1410,7 @@ fn lcu_rust_roots(
             r.deaths = to_json(name, "阵亡归责", &t.deaths)?;
             r.metrics = to_json(name, "时间线指标", &t.metrics)?;
         }
-        let scores = score_snapshot_with(snap, snap_tl.as_ref(), &DEFAULT_SCORING_DATA, fixes);
+        let scores = score_snapshot_with(snap, snap_tl.as_ref(), &PARITY_SCORING_DATA, fixes);
         r.scores = to_json(name, "评分", &scores)?;
         r.scoring_inputs = json!({
             "queueId": snap.queue_id,
@@ -1432,7 +1445,7 @@ fn sgp_rust_roots(
         scores: to_json(
             name,
             "评分",
-            &score_players_with(&s.inputs, ctx, &DEFAULT_SCORING_DATA, fixes),
+            &score_players_with(&s.inputs, ctx, &PARITY_SCORING_DATA, fixes),
         )?,
         scoring_inputs: json!({
             "queueId": summary.queue_id,
@@ -3478,6 +3491,19 @@ mod tests {
                 .any(|d| d.registered.is_none() && d.path == "scores[0].label<未按新规则重算>"),
             "{:?}",
             report.diffs
+        );
+    }
+
+    /// 黄金是 TS 用 R₀ 入库数据算的：对拍钉住那份数据，入库基准换到 R₁ 后黄金仍成立
+    #[test]
+    fn should_pin_parity_scoring_data_to_r0_build() {
+        assert_eq!(
+            PARITY_SCORING_DATA.baseline.meta["builtAt"],
+            "2026-11-28T07:31:00.485Z"
+        );
+        assert_eq!(
+            PARITY_SCORING_DATA.thresholds.meta["builtAt"],
+            "2026-11-28T07:31:00.485Z"
         );
     }
 }
