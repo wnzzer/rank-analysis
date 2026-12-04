@@ -327,7 +327,7 @@ async fn run() -> i32 {
         tokio::spawn(async move {
             if tokio::signal::ctrl_c().await.is_ok() {
                 flag.store(true, Ordering::SeqCst);
-                wake.notify_waiters();
+                wake.notify_one();
                 eprintln!("收到 Ctrl-C，保存状态后退出");
             }
         });

@@ -78,6 +78,18 @@ const GAME_FIELDS: [&str; 6] = [
     "gameVersion",
 ];
 
+/// 响应体是否「空」：null / false / 0 / 空串（mjs 的 `!json`），外加没有内容的 `{}`
+fn is_empty_body(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Bool(b) => !b,
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::String(s) => s.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        Value::Array(_) => false,
+    }
+}
+
 /// 请求失败的分类（只带状态码，不带路径或响应体）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetError {
@@ -255,7 +267,8 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(path)?;
-    writeln!(f, "{line}")
+    // 整行（含换行）一次 write_all，中断时最多留半行，由续采时截断
+    f.write_all(format!("{line}\n").as_bytes())
 }
 
 /// gzip 写入（先写 `.tmp` 再改名，中断不留半个 gz）
@@ -394,8 +407,18 @@ impl<N: Net> Crawler<N> {
         if !file.exists() {
             return Ok(());
         }
-        let text =
-            std::fs::read_to_string(&file).map_err(|e| format!("读 games.jsonl 失败：{e}"))?;
+        let bytes = std::fs::read(&file).map_err(|e| format!("读 games.jsonl 失败：{e}"))?;
+        // 末行没换行 = 写到一半被中断：截回最后一个 \n（不补换行，Node 版也能接着读）
+        let keep = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        if keep < bytes.len() {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .and_then(|f| f.set_len(keep as u64))
+                .map_err(|e| format!("截断 games.jsonl 半行失败：{e}"))?;
+            log_line("games.jsonl 末行不完整，已截断");
+        }
+        let text = String::from_utf8_lossy(&bytes[..keep]).into_owned();
         let mut bad = 0usize;
         for line in text.lines() {
             if line.trim().is_empty() {
@@ -427,13 +450,6 @@ impl<N: Net> Crawler<N> {
         }
         if bad > 0 {
             log_line(&format!("games.jsonl 有 {bad} 行无法解析，已跳过"));
-        }
-        if !text.is_empty() && !text.ends_with('\n') {
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(&file)
-                .and_then(|mut f| f.write_all(b"\n"))
-                .map_err(|e| format!("补 games.jsonl 换行失败：{e}"))?;
         }
         Ok(())
     }
@@ -508,10 +524,10 @@ impl<N: Net> Crawler<N> {
             }
             // 响应体不是合法 JSON 按网络错误处理（同 mjs JSON.parse 抛错）
             let res = self.net.sgp_get(path).await.and_then(|b| {
-                if serde_json::from_str::<serde::de::IgnoredAny>(&b).is_ok() {
-                    Ok(b)
-                } else {
-                    Err(NetError::Network)
+                // 非法 JSON 或 falsy（null / {} / 空串 / 0 / false）都不算成功
+                match serde_json::from_str::<Value>(&b) {
+                    Ok(v) if !is_empty_body(&v) => Ok(b),
+                    _ => Err(NetError::Network),
                 }
             });
             let err = match res {
@@ -1221,5 +1237,180 @@ mod tests {
         assert!(a(&["--bogus", "1"]).is_err());
         assert!(a(&["--target-queues"]).is_err());
         assert!(a(&["--target-queues", "420,a"]).is_err());
+    }
+
+    fn kinds(c: &Crawler<MockNet>) -> Vec<&'static str> {
+        c.net
+            .requests
+            .iter()
+            .map(|(_, p)| if p.ends_with("/DETAILS") { "D" } else { "S" })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn should_stop_paging_when_max_target_games_reached() {
+        let dir = tmp("stop-target");
+        let a = ids("a");
+        let net = MockNet::new(page(vec![])).script(
+            &summary_path("s0"),
+            vec![page(vec![
+                game(101, 420, 1200, &a),
+                game(102, 420, 1200, &a),
+                game(103, 420, 1200, &a),
+            ])],
+        );
+        let mut c = crawler(net, params(0, &[420], Some(2)), &dir);
+        let out = c.run().await;
+        assert_eq!(
+            out,
+            Outcome {
+                reason: REACHED.into(),
+                exit_code: 0
+            }
+        );
+        assert_eq!(game_ids(&dir), vec![101, 102]);
+        assert_eq!(kinds(&c), vec!["S"], "达标后不再翻页");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn should_cap_total_with_max_games_when_no_target_queues() {
+        let dir = tmp("stop-max-games");
+        let a = ids("a");
+        let net = MockNet::new(page(vec![])).script(
+            &summary_path("s0"),
+            vec![page(vec![
+                game(101, 420, 1200, &a),
+                game(102, 2400, 1200, &a),
+                game(103, 450, 1200, &a),
+            ])],
+        );
+        let p = Params {
+            max_games: Some(2),
+            max_details: 0,
+            target_order: vec![],
+            max_target_games: None,
+            expand_only_targets: false,
+        };
+        let mut c = crawler(net, p, &dir);
+        let out = c.run().await;
+        assert_eq!(out.reason, REACHED);
+        assert_eq!(game_ids(&dir), vec![101, 102]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn should_stop_backfill_at_max_details() {
+        let dir = tmp("stop-details");
+        let a = ids("a");
+        let games: Vec<Value> = (101..=105).map(|i| game(i, 420, 1200, &a)).collect();
+        let net = MockNet::new(page(vec![])).script(&summary_path("s0"), vec![page(games)]);
+        let mut c = crawler(net, params(4, &[420], Some(5)), &dir);
+        let out = c.run().await;
+        assert_eq!(out.reason, REACHED);
+        assert_eq!(kinds(&c).iter().filter(|k| **k == "D").count(), 4);
+        assert_eq!(c.details_done.len(), 4);
+        assert_eq!(game_ids(&dir).len(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn should_fetch_at_most_two_details_per_page_while_crawling() {
+        let dir = tmp("two-per-page");
+        let mut who = vec!["t1".to_string()];
+        who.extend(vec![String::new(); 9]);
+        let games: Vec<Value> = (401..=405).map(|i| game(i, 420, 1200, &who)).collect();
+        let net = MockNet::new(page(vec![])).script(&summary_path("s0"), vec![page(games)]);
+        let mut c = crawler(net, params(5, &[420], Some(1000)), &dir);
+        let out = c.run().await;
+        assert_eq!(out.reason, EXHAUSTED);
+        let k = kinds(&c);
+        assert_eq!(
+            &k[..4],
+            ["S", "D", "D", "S"],
+            "翻页阶段每页最多补 2 个 DETAILS"
+        );
+        assert_eq!(k.iter().filter(|x| **x == "D").count(), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn should_stop_after_too_many_401_and_save_state() {
+        let dir = tmp("many401");
+        let mut c = crawler(
+            MockNet::new(Err(NetError::Status(401))),
+            params(0, &[420], None),
+            &dir,
+        );
+        let out = c.run().await;
+        assert_eq!(out.exit_code, 2);
+        assert!(out.reason.contains("401"), "{}", out.reason);
+        assert_eq!(c.net.refreshes as u64, MAX_401);
+        let st = read_state(&dir);
+        assert_eq!(st.n401, MAX_401 + 1);
+        assert_eq!(st.queue, vec!["s0".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn should_not_reset_consecutive_failures_on_401() {
+        let dir = tmp("401-between");
+        let f = || Err(NetError::Status(429));
+        let net = MockNet::new(page(vec![])).script(
+            &summary_path("s0"),
+            vec![f(), f(), f(), f(), Err(NetError::Status(401)), page(vec![])],
+        );
+        let mut c = crawler(net, params(0, &[420], None), &dir);
+        let out = c.run().await;
+        assert_eq!(out.exit_code, 0, "{}", out.reason);
+        assert_eq!((c.state.n429, c.state.n401), (4, 1));
+        assert_eq!(c.net.requests.len(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn should_truncate_partial_last_line_on_resume() {
+        let dir = tmp("partial");
+        std::fs::create_dir_all(&dir).unwrap();
+        let x = vec!["x1".to_string()];
+        let rec = summary_record(&game(301, 420, 1200, &x)["json"]);
+        std::fs::write(
+            dir.join("games.jsonl"),
+            format!("{rec}\n{{\"gameId\":9,\"par"),
+        )
+        .unwrap();
+        let net = MockNet::new(page(vec![])).script(
+            &summary_path("s0"),
+            vec![page(vec![game(302, 420, 1200, &x)])],
+        );
+        let mut c = crawler(net, params(0, &[420], Some(2)), &dir);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("games.jsonl")).unwrap(),
+            format!("{rec}\n"),
+            "半行被截掉，且不补换行"
+        );
+        assert_eq!(c.kept_refs.len(), 1);
+        let out = c.run().await;
+        assert_eq!(out.reason, REACHED);
+        assert_eq!(game_ids(&dir), vec![301, 302]);
+        let text = std::fs::read_to_string(dir.join("games.jsonl")).unwrap();
+        assert!(text.ends_with('\n') && text.lines().count() == 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn should_treat_null_or_empty_object_body_as_failure() {
+        let dir = tmp("empty-body");
+        let net = MockNet::new(page(vec![])).script(
+            &summary_path("s0"),
+            vec![Ok("null".into()), Ok("{}".into()), page(vec![])],
+        );
+        let mut c = crawler(net, params(0, &[420], None), &dir);
+        let out = c.run().await;
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(c.state.n_timeout, 2, "null / {{}} 按失败计");
+        assert_eq!(c.net.requests.len(), 3);
+        assert!(c.net.sleeps.contains(&30_000) && c.net.sleeps.contains(&60_000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
