@@ -13,7 +13,7 @@
 //! - `--expect`：与 TS 导出逐局逐人比总分（|差| ≤ 1e-9，NaN/null 仅在两侧都是 NaN 时算一致）、标签与命中标记
 //! - `--baseline`：读之前的 `--out` 文件前后对比，合计命中数下降或局 / 标注集合不同则退出码 1；基线与本次的 mode 不同、或 `fixes` 相同 / 缺失也退出码 1（防自比自过）。修复前后一律用 `--baseline`：先 `--fixes none --out before.json`，再 `--fixes l1 --baseline before.json`（P2-F2：先 `--fixes l1 --out`，再 `--fixes all --baseline`）
 //! - `--scoring-data`：用该目录的 `baseline.json` + `thresholds.json` 打分（默认编译进来的入库数据）；数据身份（两份 `meta.builtAt`）写进 `--out` 的 `scoringData`。
-//!   `--baseline` 对比时：数据相同则 fixes 必须不同（原规则）；数据不同则 fixes 必须相同（换基准复测，一次只变一个因素）；基线没记 `scoringData` 时按原规则
+//!   `--baseline` 对比时：数据相同则 fixes 必须不同（原规则）；数据不同则 fixes 必须相同（换基准复测，一次只变一个因素）；基线没记 `scoringData`（旧版 `--out`）直接拒绝，请重新生成
 //! - `--out`：写出逐局命中与总分（含 `mode` 与 `fixes`），供修复前后对比；所有检查通过后才写，失败的跑不留文件
 //!
 //! ⚠️ 标注与对局数据含个人信息，目录与输出都只能在仓库外。
@@ -445,15 +445,21 @@ fn baseline_precheck(
 }
 
 /// 打分数据的身份：两份 JSON 的 `meta.builtAt`（同一次构建才相同；路径写法不同不会被当成不同数据）
-fn data_id(d: &ScoringData) -> String {
-    format!(
+fn data_id(d: &ScoringData) -> Result<String, String> {
+    let at = |name: &str, v: &Value| {
+        v["builtAt"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("{name} 缺 meta.builtAt，无法识别打分数据身份"))
+    };
+    Ok(format!(
         "{}|{}",
-        d.baseline.meta["builtAt"].as_str().unwrap_or("?"),
-        d.thresholds.meta["builtAt"].as_str().unwrap_or("?")
-    )
+        at("baseline.json", &d.baseline.meta)?,
+        at("thresholds.json", &d.thresholds.meta)?
+    ))
 }
 
-/// 带打分数据身份的前置检查：基线没记数据、或数据相同 → 原规则 [`baseline_precheck`]；
+/// 带打分数据身份的前置检查：基线没记 `scoringData` 一律拒绝（旧文件可能数据与 fixes 同时变过，无从确认）；数据相同 → 原规则 [`baseline_precheck`]；
 /// 数据不同 → 基线须非空、mode 相同、fixes 可识别且与本次相同（换基准复测一次只变一个因素）
 #[allow(clippy::too_many_arguments)]
 fn baseline_precheck_with_data(
@@ -465,7 +471,10 @@ fn baseline_precheck_with_data(
     cur_fixes: &str,
     cur_data: &str,
 ) -> Option<String> {
-    if prev_data.is_none() || prev_data == Some(cur_data) {
+    let Some(prev_data) = prev_data else {
+        return Some("基线缺 scoringData，请用当前版本重新生成".to_string());
+    };
+    if prev_data == cur_data {
         return baseline_precheck(prev, prev_mode, prev_fixes, cur_mode, cur_fixes);
     }
     if prev.is_empty() {
@@ -598,7 +607,13 @@ fn run(args: Vec<String>) -> i32 {
         }
         None => &DEFAULT_SCORING_DATA,
     };
-    let cur_data = data_id(data);
+    let cur_data = match data_id(data) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     let labels: Vec<Label> = match std::fs::read_to_string(dir.join("labels.json"))
         .map_err(|e| e.to_string())
         .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
@@ -1047,7 +1062,7 @@ mod tests {
         assert!(pre(Some(""), "none").is_some());
     }
 
-    /// 换基准复测：数据不同则 fixes 必须相同（一次只变一个因素）；数据相同或基线没记数据则按原规则
+    /// 换基准复测：数据不同则 fixes 必须相同（一次只变一个因素）；数据相同则按原规则；基线没记数据一律拒绝
     #[test]
     fn should_require_same_fixes_when_scoring_data_differs() {
         let prev = vec![h("a", Some(true), None)];
@@ -1065,8 +1080,14 @@ mod tests {
         // 数据相同：原规则（fixes 相同即自比自）
         assert!(pre(Some("r0|r0"), Some("p3-l1,p2-f2"), "p3-l1,p2-f2", "r0|r0").is_some());
         assert!(pre(Some("r0|r0"), Some("none"), "p3-l1,p2-f2", "r0|r0").is_none());
-        // 基线没记数据：按原规则，宁严勿松
+        // 基线没记数据：一律拒绝（含 fixes 本可通过的组合）
         assert!(pre(None, Some("p3-l1,p2-f2"), "p3-l1,p2-f2", "r1|r1").is_some());
+        assert!(pre(None, Some("none"), "p3-l1,p2-f2", "r1|r1")
+            .unwrap()
+            .contains("缺 scoringData"));
+        assert!(pre(None, Some("none"), "p3-l1,p2-f2", "r0|r0")
+            .unwrap()
+            .contains("缺 scoringData"));
         // 空基线、mode 不同：照样拒绝
         assert!(baseline_precheck_with_data(
             &[],
@@ -1090,6 +1111,17 @@ mod tests {
         .is_some());
     }
 
+    /// 任一份 JSON 缺 `meta.builtAt` 就无法识别数据身份：报错而不是拼出 "?"
+    #[test]
+    fn should_error_when_built_at_is_missing() {
+        let mut d = DEFAULT_SCORING_DATA.clone();
+        d.baseline.meta = json!({});
+        assert!(data_id(&d).unwrap_err().contains("baseline.json"));
+        let mut d = DEFAULT_SCORING_DATA.clone();
+        d.thresholds.meta = Value::Null;
+        assert!(data_id(&d).unwrap_err().contains("thresholds.json"));
+    }
+
     #[test]
     fn should_parse_scoring_data_flag_and_name_data_by_built_at() {
         assert_eq!(
@@ -1099,7 +1131,7 @@ mod tests {
             Some(PathBuf::from("x"))
         );
         assert!(parse_args(args(&["d", "--scoring-data"])).is_err());
-        let id = data_id(&DEFAULT_SCORING_DATA);
+        let id = data_id(&DEFAULT_SCORING_DATA).unwrap();
         assert!(id.contains('|') && !id.contains('?'), "{id}");
         let skipped = Default::default();
         let body = out_body(&[], Mode::App, Fixes::ALL, &id, (0, 0), (0, 0), &skipped);

@@ -43,7 +43,7 @@ use crate::lcu::api::timeline::{SlimEvent, SlimTimeline};
 
 /// 黄金生成时的打分数据：R₀ 入库基准与阈值（`builtAt` 2026-11-28T07:31:00.485Z，逐字节拷到 `tests/fixtures/scoring-data-r0/`）。
 /// 黄金是 TS 用这份数据算的；入库基准换到 R₁（子项目 3a）后，对拍仍必须用它，否则分数差异与移植错误混在一起
-static PARITY_SCORING_DATA: LazyLock<ScoringData> = LazyLock::new(|| ScoringData {
+pub(crate) static PARITY_SCORING_DATA: LazyLock<ScoringData> = LazyLock::new(|| ScoringData {
     baseline: serde_json::from_str(include_str!(
         "../../tests/fixtures/scoring-data-r0/baseline.json"
     ))
