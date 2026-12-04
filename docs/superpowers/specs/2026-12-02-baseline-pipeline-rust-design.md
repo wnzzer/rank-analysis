@@ -38,10 +38,10 @@
 | `baseline_collect` | `collect.mjs` | SGP SUMMARY BFS 雪球采样 + DETAILS 补拉 |
 | `baseline_build` | `npm run baseline:build` | raw → `baseline.json`、`thresholds.json` |
 | `baseline_check` | `baseline:check` | 胜方均分 − 败方均分 > 0.3（排位 420/440、n ≥ 200 的格子不达标即失败） |
-| `baseline_dist` | `baseline:dist` + `examples/label_freq` | 标签分布；`label_freq` 并入 |
+| `baseline_dist` | `baseline:dist` + `examples/label_freq`（已删除） | 标签分布；`label_freq` 并入为 `--freq` |
 | `baseline_diagnose` | `baseline:diagnose` | 回归局 A/B 与 eval 夹具的校准报告 |
 
-共用计算在 `src-tauri/src/match_analysis/baseline_build/`（与 `scoring/baseline.rs` 读取侧同一子领域），语料读取（`games.jsonl` 解析、DETAILS gz 读取与 `slim_from_raw`）抽成一处，供 build / check / dist / `train_wp` / `label_freq` 共用。
+共用计算在 `src-tauri/src/match_analysis/baseline_build/`（与 `scoring/baseline.rs` 读取侧同一子领域），语料读取（`games.jsonl` 解析、DETAILS gz 读取与 `slim_from_raw`）抽成一处，供 build / check / dist / diagnose 共用（`train_wp` 保留自己的读取，未改）。
 
 ## 两阶段验收
 
@@ -57,7 +57,7 @@ R₀ 不通过不进入 R₁。
 
 ### R₁：切到 app 口径
 
-默认 `--input app`：走 `from_sgp` + `analyze`，即 app 复盘的同一条装配路径（分路解析、地图取 SUMMARY）。重建基准与阈值后验收：
+默认 `--input app`：走 `from_sgp` → 快照 → 时间线 → 打分输入，与 `analyze` 同一条装配链，但打分用正在构建的基准（`analyze` 写死入库数据），即 app 复盘的同一条装配路径（分路解析、地图取 SUMMARY）。重建基准与阈值后验收：
 
 1. `baseline_check` 通过
 2. 106 条标注一致率（`label_agreement`，`sgp-inputs` 与 `app` 两种 mode）不低于 R₀ 基准下的值（96/188）；下降即停下报告，不提交
@@ -67,7 +67,7 @@ R₀ 不通过不进入 R₁。
 
 ## 采集器 `baseline_collect`
 
-- **落盘格式不变**：`raw/games.jsonl`、`raw/details/<gameId>.json.gz`、`raw/state.json` 与 `collect.mjs` 一致；现有 raw、`train_wp`、`label_freq` 直接可用，Node 版中途停下的采集 Rust 版可续采
+- **落盘格式不变**：`raw/games.jsonl`、`raw/details/<gameId>.json.gz`、`raw/state.json` 与 `collect.mjs` 一致；现有 raw、`train_wp`、`baseline_dist --freq` 直接可用，Node 版中途停下的采集 Rust 版可续采
 - **凭据**：复用 app 的 lockfile / 进程参数解析；读不到时退回从 Ux 日志取 token（同 `lib.mjs#findCreds`）。SGP 用 entitlements token，每 10 分钟刷新，401 时刷新重试。**token 任何时候都不打印、不落盘**
 - **礼貌约束**（跑在用户自己的账号上）：全局 2 req/s 严格串行；429 / 5xx / 超时 / 网络错误指数退避 30s → 60s → … → 10min；连续失败 5 次保存状态并退出
 - **参数**：`--target-queues`、`--max-target-games`、`--max-details`；给了 `--target-queues` 时 BFS 只从目标队列的局扩散，且总量上限默认不封顶（修掉 `--max-games` 默认 2000 就停的坑）
@@ -75,8 +75,8 @@ R₀ 不通过不进入 R₁。
 
 ## 报告
 
-- `baseline_check`：判定同 `sanity.eval.ts`（含 `BASELINE_MIN_VERSION` 版本过滤、分项与胜负负相关只告警），写 `raw/sanity.md`；排位格子不达标退出码 1
-- `baseline_dist`：标签分布，合并 `label_freq` 的频率核对与转移白名单检查
+- `baseline_check`：判定同 `sanity.eval.ts`（含 `--min-version` 版本过滤，对应 TS 的 `BASELINE_MIN_VERSION`、分项与胜负负相关只告警），写 `raw/sanity.md`；排位格子不达标退出码 1
+- `baseline_dist`：标签分布；`--freq` 为原 `label_freq` 的频率核对与转移白名单检查
 - `baseline_diagnose`：回归局 A/B 与 eval 夹具两局，输出每人位置、胜负、KDA、总分 / 分档、分项、标签、减责证据、死亡归责计数；走 Rust `analyze`。报告写 `.superpowers/sdd/calibration-report.md`（不入库）
 
 ## 出错处理
@@ -99,3 +99,9 @@ R₀ 不通过不进入 R₁。
 
 - `package.json` 的 `baseline:*` 改为调用 cargo；TS `scripts/baseline/` 留到子项目 2 删除
 - 更新记忆「评分基准与评测管线」的重采 / 重建命令
+
+## 落地后注意（2026-12-04）
+
+- **对拍黄金仍是 R₀**：Rust 对拍与回归标签测试钉在 `src-tauri/tests/fixtures/scoring-data-r0/`；TS 黄金生成器 `scripts/parity/*.eval.ts` 读的是入库基准（现为 R₁）。子项目 2 删除对拍前若要重新生成黄金，必须临时换回 R₀ 数据生成，或把 `PARITY_SCORING_DATA` 与全部黄金一起迁到新数据，否则会表现为假的移植差异。
+- **采集器真机冒烟未做**：`baseline_collect` 目前只有 mock 测试；首次正式采集前先跑 `--max-target-games 50 --max-details 20` 的冒烟与续采，`collect.mjs` 在子项目 2 前仍可作后备。
+- **R₁ 实测**：67414 局 / 9252 DETAILS，格子 806 不变，最大偏移 0.03σ，`baseline_check` 通过，106 条标注两种 mode 均 96/188、0 处标签变化。
