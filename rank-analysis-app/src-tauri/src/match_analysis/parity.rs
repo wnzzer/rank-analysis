@@ -22,8 +22,10 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use super::input::{from_lcu, LcuGame, MatchInput, NameTable, SgpSummary};
-use super::scoring::baseline::{lookup_thresholds, DEFAULT_SCORING_DATA};
-use super::scoring::labels::{decide_label, decide_label_p3, LabelInput, VerdictLabel};
+use super::scoring::baseline::{lookup_thresholds, ScoringData};
+use super::scoring::labels::{
+    decide_label, decide_label_p3, LabelInput, VerdictLabel, P3_L1_TRANSITIONS,
+};
 use super::scoring::score::{
     score_players_with, score_snapshot_with, scoring_inputs_from_summary, snapshot_scoring_inputs,
     PlayerScore, PlayerScoringInput, ScoringContext, LANED_QUEUES,
@@ -38,6 +40,19 @@ use super::timeline::{
 };
 use super::Fixes;
 use crate::lcu::api::timeline::{SlimEvent, SlimTimeline};
+
+/// 黄金生成时的打分数据：R₀ 入库基准与阈值（`builtAt` 2026-11-28T07:31:00.485Z，逐字节拷到 `tests/fixtures/scoring-data-r0/`）。
+/// 黄金是 TS 用这份数据算的；入库基准换到 R₁（子项目 3a）后，对拍仍必须用它，否则分数差异与移植错误混在一起
+pub(crate) static PARITY_SCORING_DATA: LazyLock<ScoringData> = LazyLock::new(|| ScoringData {
+    baseline: serde_json::from_str(include_str!(
+        "../../tests/fixtures/scoring-data-r0/baseline.json"
+    ))
+    .expect("对拍基准可解析"),
+    thresholds: serde_json::from_str(include_str!(
+        "../../tests/fixtures/scoring-data-r0/thresholds.json"
+    ))
+    .expect("对拍阈值可解析"),
+});
 
 /// 黄金格式版本（与 `scripts/parity/golden.eval.ts` / `sgpGolden.eval.ts` 的 `GOLDEN_VERSION` 同步）
 pub const GOLDEN_VERSION: u64 = 3;
@@ -811,23 +826,6 @@ fn p2_f2_verify(roots: &[(&str, &Value)]) -> Vec<Diff> {
     out
 }
 
-/// P3-L1 允许的（旧标签, 新标签, 是否胜方）：规格「P3 附加：新标签体系 / 落地方式」逐条列出的转换（用户 2026-11-29 修订）。
-/// 败方「缚地灵 → 尽力」「犯罪 → 缚地灵」不在其中（规则保证不会发生）；每条仍须与 Rust 分数的重算一致
-const P3_L1_TRANSITIONS: [(&str, &str, bool); 12] = [
-    ("被连累", "甩锅", false),
-    ("尽力", "碾压", true),
-    ("尽力", "正常", true),
-    ("尽力", "缚地灵", true),
-    ("正常", "碾压", true),
-    ("缚地灵", "碾压", true),
-    ("被爆", "碾压", true),
-    ("被爆", "正常", true),
-    ("被爆", "缚地灵", true),
-    ("正常", "尽力", false),
-    ("被爆", "尽力", false),
-    ("被爆", "缚地灵", false),
-];
-
 fn p3_l1_transition_allowed(old: &str, new: &str, win: bool) -> bool {
     P3_L1_TRANSITIONS.contains(&(old, new, win))
 }
@@ -866,7 +864,7 @@ fn recompute_labels(roots: &[(&str, &Value)], pid: i64) -> Option<RecomputedLabe
     }
     let has_timeline = p.timeline.is_some();
     let thresholds = lookup_thresholds(
-        &DEFAULT_SCORING_DATA.thresholds,
+        &PARITY_SCORING_DATA.thresholds,
         queue_id,
         p.position,
         has_lanes,
@@ -951,11 +949,11 @@ pub const STAGED_FIXES: &[StagedFix] = &[StagedFix {
     rust: "（谓词直接复用 decide_label_p3 重算，所以它核对的是输入、管线接线与转换清单；规则本身是否正确由 labels::tests 的 P3-L1 单测钉住，含碾压 lane P90 / gd14 ≥1500、尽力 ≥P50、缚地灵 ≤P10 且 ≥P60 的两侧边界。）decide_label_p3：胜方 Carry → 碾压（对线 ≥ 同位置 P90 且 14 分钟对位经济差 ≥ +1500）→ 缚地灵（按条件）→ 正常；\
            败方 甩锅（原被连累）→ 缚地灵（按条件，原为犯罪时保持犯罪）→ 尽力（总分 ≥ 同位置 P50）→ 原判定（被爆 / 犯罪 / 正常）",
     reason: "用户 2026-11-29 决定的新标签体系（规格「P3 附加：新标签体系」）：败方打得不错的玩家缺少正面标签，胜方尽力与 Carry 区分度低。\
-             只改标签不改总分，106 条标注一致率（按总分）不受影响；大盘频率由 examples/label_freq 对规格表复现",
+             只改标签不改总分，106 条标注一致率（按总分）不受影响；大盘频率由 examples/baseline_dist --freq 对规格表复现",
     test: "labels::tests::should_*_under_p3_l1（规则本身）, labels::tests::should_pin_both_tethered_thresholds_under_p3_l1, parity::tests::should_flag_player_whose_label_failed_to_change_in_stage, score::tests::should_apply_p3_l1_only_when_fix_enabled, \
            parity::tests::should_attribute_label_changes_to_p3_l1_stage, \
            parity::tests::should_recompute_p3_l1_labels_and_reject_tampering, \
-           parity::tests::should_allow_only_listed_p3_l1_transitions, \n           parity::tests::should_accept_dominant_only_when_recomputed_from_lane_and_gold_diff, \n           parity::tests::should_not_absorb_wrong_p3_l1_labels_in_stage_report, \n           examples/label_freq（含 should_mirror_parity_transition_whitelist）",
+           parity::tests::should_allow_only_listed_p3_l1_transitions, \n           parity::tests::should_accept_dominant_only_when_recomputed_from_lane_and_gold_diff, \n           parity::tests::should_not_absorb_wrong_p3_l1_labels_in_stage_report, \n           examples/baseline_dist --freq 与 baseline_build::report::tests",
     affects_score: true,
 }, StagedFix {
     id: "P2-F2",
@@ -1412,7 +1410,7 @@ fn lcu_rust_roots(
             r.deaths = to_json(name, "阵亡归责", &t.deaths)?;
             r.metrics = to_json(name, "时间线指标", &t.metrics)?;
         }
-        let scores = score_snapshot_with(snap, snap_tl.as_ref(), &DEFAULT_SCORING_DATA, fixes);
+        let scores = score_snapshot_with(snap, snap_tl.as_ref(), &PARITY_SCORING_DATA, fixes);
         r.scores = to_json(name, "评分", &scores)?;
         r.scoring_inputs = json!({
             "queueId": snap.queue_id,
@@ -1447,7 +1445,7 @@ fn sgp_rust_roots(
         scores: to_json(
             name,
             "评分",
-            &score_players_with(&s.inputs, ctx, &DEFAULT_SCORING_DATA, fixes),
+            &score_players_with(&s.inputs, ctx, &PARITY_SCORING_DATA, fixes),
         )?,
         scoring_inputs: json!({
             "queueId": summary.queue_id,
@@ -3493,6 +3491,19 @@ mod tests {
                 .any(|d| d.registered.is_none() && d.path == "scores[0].label<未按新规则重算>"),
             "{:?}",
             report.diffs
+        );
+    }
+
+    /// 黄金是 TS 用 R₀ 入库数据算的：对拍钉住那份数据，入库基准换到 R₁ 后黄金仍成立
+    #[test]
+    fn should_pin_parity_scoring_data_to_r0_build() {
+        assert_eq!(
+            PARITY_SCORING_DATA.baseline.meta["builtAt"],
+            "2026-11-28T07:31:00.485Z"
+        );
+        assert_eq!(
+            PARITY_SCORING_DATA.thresholds.meta["builtAt"],
+            "2026-11-28T07:31:00.485Z"
         );
     }
 }

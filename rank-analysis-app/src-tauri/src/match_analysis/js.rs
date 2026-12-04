@@ -44,6 +44,7 @@ pub fn js_round(x: f64) -> f64 {
 /// - 按 double 的精确十进制展开取舍；下一位 ≥ 5 即进位（精确展开下等价于「平分取较大 n」）
 /// - 负数先取符号再对绝对值格式化：`(-0.001).toFixed(2)` 为 `"-0.00"`；`-0` 不带符号
 /// - `|x| ≥ 1e21`、`NaN`、`±Infinity` 与 JS 一样退回 `String(x)`
+/// - 实现：只有恰好平分（精确展开在第 `digits + 1` 位以 5 结尾）时走 1100 位精确展开，其余走 `format!` 快速路径（两路逐位一致，见性质测试）
 ///
 /// # 示例
 /// ```
@@ -59,6 +60,42 @@ pub fn js_to_fixed(x: f64, digits: usize) -> String {
     if x.is_infinite() || x.abs() >= 1e21 {
         return js_number_to_string(x);
     }
+    if fraction_digits(x) == digits + 1 {
+        // 恰好平分：JS 取较大的 n，只有精确路径能复刻
+        return js_to_fixed_exact(x, digits);
+    }
+    // 不可能平分：Rust `{:.N}` 按精确值正确舍入，与 JS 逐位相同；符号与 JS 一样后补（`-0` 不带符号）
+    let body = format!("{:.*}", digits, x.abs());
+    if x < 0.0 {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+/// `|x|` 精确十进制展开的小数位数：等于二进制小数位数（每个 2⁻ᵏ 恰好贡献 k 位、末位为 5）；整数（含 0）为 0
+fn fraction_digits(x: f64) -> usize {
+    let bits = x.abs().to_bits();
+    let biased = ((bits >> 52) & 0x7ff) as i64;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mantissa, exp) = if biased == 0 {
+        (frac, -1074)
+    } else {
+        (frac | (1u64 << 52), biased - 1075)
+    };
+    if mantissa == 0 {
+        return 0;
+    }
+    let lowest = exp + i64::from(mantissa.trailing_zeros());
+    if lowest >= 0 {
+        0
+    } else {
+        (-lowest) as usize
+    }
+}
+
+/// 精确路径：展开到 1100 位小数，下一位 ≥ 5 即进位。只在 `x` 有限且 `|x| < 1e21` 时调用
+fn js_to_fixed_exact(x: f64, digits: usize) -> String {
     let negative = x < 0.0;
     let exact = format!("{:.*}", EXACT_FRACTION_DIGITS, x.abs());
     let (int_part, frac_part) = exact.split_once('.').expect("精确展开必含小数点");
@@ -337,5 +374,99 @@ mod tests {
             js_sort_order(f64::INFINITY - f64::INFINITY),
             Ordering::Equal
         );
+    }
+
+    // ═════ 快速路径与精确路径的性质对拍 ═════
+
+    /// 确定性 xorshift64*（不引依赖），性质测试用
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    fn assert_fast_eq_exact(x: f64, d: usize) {
+        assert_eq!(
+            js_to_fixed(x, d),
+            js_to_fixed_exact(x, d),
+            "x = {x:e}（bits {:#018x}），digits = {d}",
+            x.to_bits()
+        );
+    }
+
+    #[test]
+    fn should_count_exact_fraction_digits() {
+        assert_eq!(fraction_digits(1.0), 0);
+        assert_eq!(fraction_digits(0.0), 0);
+        assert_eq!(fraction_digits(0.5), 1);
+        assert_eq!(fraction_digits(0.125), 3);
+        assert_eq!(fraction_digits(-0.75), 2);
+        // 0.1 的精确展开 0.1000000000000000055511151231257827021181583404541015625 有 55 位小数
+        assert_eq!(fraction_digits(0.1), 55);
+        assert_eq!(fraction_digits(5e-324), 1074);
+        assert_eq!(fraction_digits(1e20), 0);
+    }
+
+    #[test]
+    fn should_match_exact_path_on_random_bit_patterns() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut checked = 0;
+        while checked < 30_000 {
+            let x = f64::from_bits(rng.next());
+            if !x.is_finite() || x.abs() >= 1e21 {
+                continue;
+            }
+            assert_fast_eq_exact(x, rng.below(21) as usize);
+            checked += 1;
+        }
+    }
+
+    #[test]
+    fn should_match_exact_path_on_dyadic_ties_and_neighbours() {
+        let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+        let mut ties = 0;
+        for f in 0..=30u32 {
+            for _ in 0..300 {
+                let k = rng.below(1 << 20) as f64;
+                let sign = if rng.below(2) == 0 { 1.0 } else { -1.0 };
+                let x = sign * k / f64::from(2u32.pow(f.min(30)));
+                for d in f.saturating_sub(2)..=f + 1 {
+                    let d = d as usize;
+                    if d > 20 {
+                        continue;
+                    }
+                    if fraction_digits(x) == d + 1 {
+                        ties += 1;
+                    }
+                    assert_fast_eq_exact(x, d);
+                }
+            }
+        }
+        assert!(
+            ties > 1000,
+            "平分样本太少（{ties}），测试没有覆盖慢路径分支"
+        );
+    }
+
+    #[test]
+    fn should_match_exact_path_on_decimal_like_and_metric_like_values() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for _ in 0..30_000 {
+            let k = rng.below(7) as i32;
+            let x = rng.below(10_000_000) as f64 / 10f64.powi(k);
+            assert_fast_eq_exact(x, rng.below(7) as usize);
+            // 指标均值 / 标准差量级：±1e4，r4 口径
+            let m = (rng.below(2_000_000_000) as f64 - 1e9) / 1e5;
+            assert_fast_eq_exact(m, 4);
+        }
     }
 }

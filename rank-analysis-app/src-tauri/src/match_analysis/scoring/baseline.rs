@@ -74,7 +74,32 @@ pub fn cell_key(queue: i64, position: &str, champion: &str) -> String {
     format!("{queue}|{position}|{champion}")
 }
 
-/// 查某玩家某指标的基准统计（TS `lookupStats`，逐指标回退）；三级都没有时为 `None`（调用方改用本局相对统计）
+/// 格子键缓冲长度：基准队列最长 4 位 + `|` + 位置最长 7 字节 + `|` + i64 最长 20 字节 = 33，留余量
+const CELL_KEY_BUF: usize = 40;
+
+/// 在栈缓冲里写出格子键（同 [`cell_key`]；`champion` 为 `None` 时写 `*`），返回借用缓冲的 `&str`，不分配
+fn write_cell_key<'a>(
+    buf: &'a mut [u8; CELL_KEY_BUF],
+    queue: i64,
+    position: &str,
+    champion: Option<i64>,
+) -> &'a str {
+    use std::io::Write;
+    let len = {
+        let mut cur = std::io::Cursor::new(&mut buf[..]);
+        match champion {
+            Some(c) => write!(cur, "{queue}|{position}|{c}"),
+            None => write!(cur, "{queue}|{position}|*"),
+        }
+        .expect("格子键不超过 40 字节");
+        cur.position() as usize
+    };
+    std::str::from_utf8(&buf[..len]).expect("格子键是 ASCII")
+}
+
+/// 查某玩家某指标的基准统计（TS `lookupStats`，逐指标回退）；三级都没有时为 `None`（调用方改用本局相对统计）。
+///
+/// 键在栈上拼、按需回退（上一级命中即返回），不分配；结果与 TS「三键去重后依次查」相同（重复键查两次结果一样）
 pub fn lookup_stats(
     b: &Baseline,
     queue_id: i64,
@@ -85,17 +110,16 @@ pub fn lookup_stats(
 ) -> Option<MetricStats> {
     let q = baseline_queue(queue_id)?;
     let pos = position_key(position, has_lanes);
-    let keys = [
-        cell_key(q, pos, &champion_id.to_string()),
-        cell_key(q, pos, "*"),
-        cell_key(q, "*", "*"),
-    ];
-    keys.iter().find_map(|k| {
-        b.cells
-            .get(k)
-            .and_then(|c| c.metrics.get(metric.as_str()))
-            .copied()
-    })
+    let m = metric.as_str();
+    let find = |key: &str| b.cells.get(key).and_then(|c| c.metrics.get(m)).copied();
+    let mut buf = [0u8; CELL_KEY_BUF];
+    if let Some(s) = find(write_cell_key(&mut buf, q, pos, Some(champion_id))) {
+        return Some(s);
+    }
+    if let Some(s) = find(write_cell_key(&mut buf, q, pos, None)) {
+        return Some(s);
+    }
+    find(write_cell_key(&mut buf, q, "*", None))
 }
 
 /// 十分位：下标 0..8 对应 P10..P90（TS `Deciles`）
@@ -257,11 +281,27 @@ pub static DEFAULT_SCORING_DATA: LazyLock<ScoringData> = LazyLock::new(|| Scorin
     thresholds: serde_json::from_str(THRESHOLDS_JSON).expect("入库 thresholds.json 可解析"),
 });
 
+impl ScoringData {
+    /// 从目录读 `baseline.json` + `thresholds.json`（examples 的 `--data-dir` / `--scoring-data`：非入库或未编译进来的基准）
+    pub fn from_dir(dir: &std::path::Path) -> Result<ScoringData, String> {
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .map_err(|e| format!("读 {} 失败: {e}", dir.join(name).display()))
+        };
+        Ok(ScoringData {
+            baseline: serde_json::from_str(&read("baseline.json")?)
+                .map_err(|e| format!("解析 baseline.json 失败: {e}"))?,
+            thresholds: serde_json::from_str(&read("thresholds.json")?)
+                .map_err(|e| format!("解析 thresholds.json 失败: {e}"))?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::match_analysis::position::TeamPosition;
-    use crate::match_analysis::scoring::metrics::Metric;
+    use crate::match_analysis::scoring::metrics::{Metric, END_METRICS, TIMELINE_METRICS};
     use crate::match_analysis::scoring::test_helpers::assert_close;
 
     fn stats(mean: f64, std: f64) -> MetricStats {
@@ -423,5 +463,118 @@ mod tests {
             assert_eq!(c.total.len(), 9, "{key} 的 total 不是十分位");
         }
         assert_eq!(ScoringData::default().baseline.cells.len(), 0);
+    }
+
+    /// 改造前的实现（每次拼 3 个 String），作等价性参照
+    fn lookup_stats_reference(
+        b: &Baseline,
+        queue_id: i64,
+        position: TeamPosition,
+        champion_id: i64,
+        has_lanes: bool,
+        metric: Metric,
+    ) -> Option<MetricStats> {
+        let q = baseline_queue(queue_id)?;
+        let pos = position_key(position, has_lanes);
+        let keys = [
+            cell_key(q, pos, &champion_id.to_string()),
+            cell_key(q, pos, "*"),
+            cell_key(q, "*", "*"),
+        ];
+        keys.iter().find_map(|k| {
+            b.cells
+                .get(k)
+                .and_then(|c| c.metrics.get(metric.as_str()))
+                .copied()
+        })
+    }
+
+    #[test]
+    fn should_write_cell_keys_identical_to_cell_key() {
+        let mut buf = [0u8; CELL_KEY_BUF];
+        for q in [420, 440, 450, 2400] {
+            for pos in ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY", "*"] {
+                for c in [0, 1, 86, 99_999, -1, i64::MAX, i64::MIN] {
+                    let want = cell_key(q, pos, &c.to_string());
+                    assert_eq!(write_cell_key(&mut buf, q, pos, Some(c)), want);
+                }
+                assert_eq!(
+                    write_cell_key(&mut buf, q, pos, None),
+                    cell_key(q, pos, "*")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn should_lookup_stats_identically_to_string_key_reference() {
+        use std::collections::BTreeSet;
+        let positions = [
+            TeamPosition::Top,
+            TeamPosition::Jungle,
+            TeamPosition::Middle,
+            TeamPosition::Bottom,
+            TeamPosition::Utility,
+            TeamPosition::Unknown,
+        ];
+        let metrics: Vec<Metric> = END_METRICS
+            .iter()
+            .chain(TIMELINE_METRICS.iter())
+            .copied()
+            .collect();
+        let committed = DEFAULT_SCORING_DATA.baseline.clone();
+        let mut champs: BTreeSet<i64> = committed
+            .cells
+            .keys()
+            .filter_map(|k| k.rsplit('|').next()?.parse().ok())
+            .collect();
+        champs.extend([0, -1, 86, i64::MAX, i64::MIN]);
+        let mut checked = 0usize;
+        for data in [b(), committed] {
+            for q in [420, 440, 450, 2400, 400, 430, 490, 1700, 0, -1] {
+                for pos in positions {
+                    for lanes in [true, false] {
+                        for &c in &champs {
+                            for &m in &metrics {
+                                assert_eq!(
+                                    lookup_stats(&data, q, pos, c, lanes, m),
+                                    lookup_stats_reference(&data, q, pos, c, lanes, m),
+                                    "q={q} pos={pos:?} champ={c} lanes={lanes} metric={}",
+                                    m.as_str()
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "只比了 {checked} 次");
+    }
+
+    #[test]
+    fn should_load_scoring_data_from_dir_like_compiled_in_data() {
+        let d = ScoringData::from_dir(std::path::Path::new("../src/data/baseline")).unwrap();
+        assert_eq!(d, *DEFAULT_SCORING_DATA);
+        let err = ScoringData::from_dir(std::path::Path::new("../no/such/dir")).unwrap_err();
+        assert!(err.contains("baseline.json"), "{err}");
+    }
+
+    #[test]
+    fn should_fail_from_dir_on_invalid_json_or_missing_thresholds() {
+        let dir = std::env::temp_dir().join(format!("sd-from-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("baseline.json"), "{ not json").unwrap();
+        let bad = ScoringData::from_dir(&dir).unwrap_err();
+        std::fs::copy(
+            "../src/data/baseline/baseline.json",
+            dir.join("baseline.json"),
+        )
+        .unwrap();
+        let missing = ScoringData::from_dir(&dir).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bad.contains("解析 baseline.json"), "{bad}");
+        assert!(missing.contains("thresholds.json"), "{missing}");
     }
 }

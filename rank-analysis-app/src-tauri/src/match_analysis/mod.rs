@@ -10,10 +10,12 @@
 //! - `snapshot`：快照的玩家 / 队伍部分，P1 对外入口 `build_snapshot`
 //! - `timeline`：时间线事实卡片、队伍上下文、阵亡归责与时间线指标（入口 `build_snapshot_timeline`）
 //! - `scoring`：评分（指标、阵亡归责、分项、基准、标签、打分主流程）；最终入口 [`analyze`]
+//! - `baseline_build`：国服大盘基准的构建侧（子项目 3a，只被 examples 用）
 //! - `parity`：与 TS 黄金输出对拍、预期差异登记表
 //!
 //! 本模块暂无调用方（子项目 2 才接 command），线上行为不变。
 
+pub mod baseline_build;
 pub mod input;
 pub mod js;
 pub mod lane_facts;
@@ -31,7 +33,7 @@ pub use timeline::{build_snapshot_timeline, build_snapshot_timeline_with, Snapsh
 
 use serde::{Deserialize, Serialize};
 
-use scoring::baseline::DEFAULT_SCORING_DATA;
+use scoring::baseline::{ScoringData, DEFAULT_SCORING_DATA};
 use scoring::score::score_snapshot_with;
 
 /// 一局完整分析（TS `MatchSnapshot`（含 `timeline`）+ `PlayerScore[]`）：快照字段拍平在顶层，
@@ -87,9 +89,14 @@ pub fn analyze(input: &MatchInput) -> MatchAnalysis {
 
 /// 同 [`analyze`]，修复开关由调用方给（对拍 / 复测专用）
 pub fn analyze_with(input: &MatchInput, fixes: Fixes) -> MatchAnalysis {
+    analyze_with_data(input, fixes, &DEFAULT_SCORING_DATA)
+}
+
+/// 同 [`analyze_with`]，打分数据也由调用方给（基准复测：`label_agreement --scoring-data`）
+pub fn analyze_with_data(input: &MatchInput, fixes: Fixes, data: &ScoringData) -> MatchAnalysis {
     let snapshot = build_snapshot(input);
     let timeline = build_snapshot_timeline_with(input, &snapshot, fixes);
-    let scores = score_snapshot_with(&snapshot, timeline.as_ref(), &DEFAULT_SCORING_DATA, fixes);
+    let scores = score_snapshot_with(&snapshot, timeline.as_ref(), data, fixes);
     MatchAnalysis {
         snapshot,
         timeline,
@@ -103,7 +110,7 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::match_analysis::scoring::baseline::DEFAULT_SCORING_DATA;
+    use crate::match_analysis::scoring::baseline::{ScoringData, DEFAULT_SCORING_DATA};
     use crate::match_analysis::scoring::score::score_snapshot;
     use crate::match_analysis::test_support::regression_fixture;
 
@@ -152,5 +159,17 @@ mod tests {
         assert!(v["timeline"]["deaths"].is_array());
         assert!(v["timeline"]["metrics"]["1"].is_object());
         assert!(v["scores"][0]["label"].is_string());
+    }
+
+    #[test]
+    fn should_analyze_with_given_scoring_data() {
+        let input = regression_input(true);
+        assert_eq!(
+            analyze_with_data(&input, Fixes::ALL, &DEFAULT_SCORING_DATA),
+            analyze(&input)
+        );
+        let empty = analyze_with_data(&input, Fixes::ALL, &ScoringData::default());
+        assert_eq!(empty.snapshot, analyze(&input).snapshot);
+        assert_ne!(empty.scores, analyze(&input).scores, "换打分数据应改变分数");
     }
 }

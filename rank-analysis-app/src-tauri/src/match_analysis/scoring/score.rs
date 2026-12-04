@@ -517,7 +517,6 @@ pub fn select_verdicts(players: &[VerdictCandidate], scores: &[PlayerScore]) -> 
 mod tests {
     use super::*;
     use crate::match_analysis::input::{from_lcu, LcuGame, NameTable};
-    use crate::match_analysis::scoring::baseline::DEFAULT_SCORING_DATA;
     use crate::match_analysis::scoring::death_attribution::blame_of;
     use crate::match_analysis::scoring::death_attribution::DeathKind;
     use crate::match_analysis::scoring::test_helpers::{
@@ -991,7 +990,7 @@ mod tests {
         assert_eq!(kinds, vec![DeathKind::Solo]);
     }
 
-    // ═════ regression.spec.ts（入库匿名回归局 + 入库基准） ═════
+    // ═════ regression.spec.ts（入库匿名回归局 + R₀ 基准数据 PARITY_SCORING_DATA） ═════
     const NEGATIVE: [VerdictLabel; 3] = [
         VerdictLabel::Crime,
         VerdictLabel::Stomped,
@@ -1013,7 +1012,11 @@ mod tests {
     }
 
     fn scores_of(snap: &(MatchSnapshot, Option<SnapshotTimeline>)) -> Vec<PlayerScore> {
-        score_snapshot(&snap.0, snap.1.as_ref(), &DEFAULT_SCORING_DATA)
+        score_snapshot(
+            &snap.0,
+            snap.1.as_ref(),
+            &crate::match_analysis::parity::PARITY_SCORING_DATA,
+        )
     }
 
     fn label_of(snap: &(MatchSnapshot, Option<SnapshotTimeline>), pid: i64) -> VerdictLabel {
