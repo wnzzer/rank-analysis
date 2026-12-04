@@ -8,7 +8,7 @@
 //! 401 刷新 entitlements token 后重试（不计失败，累计超过 20 次停）；token 另每 10 分钟刷新。日志只写请求类别与状态码
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::write::GzEncoder;
@@ -78,15 +78,14 @@ const GAME_FIELDS: [&str; 6] = [
     "gameVersion",
 ];
 
-/// 响应体是否「空」：null / false / 0 / 空串（mjs 的 `!json`），外加没有内容的 `{}`
-fn is_empty_body(v: &Value) -> bool {
+/// JS 里的 falsy 响应体（mjs `fetchDetails` 的 `if (!d)`）：null / false / 0 / 空串；`{}` 是 truthy
+fn is_js_falsy(v: &Value) -> bool {
     match v {
         Value::Null => true,
         Value::Bool(b) => !b,
         Value::Number(n) => n.as_f64() == Some(0.0),
         Value::String(s) => s.is_empty(),
-        Value::Object(o) => o.is_empty(),
-        Value::Array(_) => false,
+        Value::Object(_) | Value::Array(_) => false,
     }
 }
 
@@ -408,17 +407,29 @@ impl<N: Net> Crawler<N> {
             return Ok(());
         }
         let bytes = std::fs::read(&file).map_err(|e| format!("读 games.jsonl 失败：{e}"))?;
-        // 末行没换行 = 写到一半被中断：截回最后一个 \n（不补换行，Node 版也能接着读）
+        // 末行没换行：能解析出 gameId 的是完整的一局（只缺换行），补 \n 保留；解析不了的是写到一半，截回最后一个 \n
         let keep = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        if keep < bytes.len() {
-            std::fs::OpenOptions::new()
+        let tail = String::from_utf8_lossy(&bytes[keep..]).into_owned();
+        let tail_complete = serde_json::from_str::<Value>(tail.trim())
+            .is_ok_and(|v| v.get("gameId").and_then(Value::as_i64).is_some());
+        if !tail.trim().is_empty() {
+            let mut f = std::fs::OpenOptions::new()
                 .write(true)
                 .open(&file)
-                .and_then(|f| f.set_len(keep as u64))
-                .map_err(|e| format!("截断 games.jsonl 半行失败：{e}"))?;
-            log_line("games.jsonl 末行不完整，已截断");
+                .map_err(|e| format!("修复 games.jsonl 末行失败：{e}"))?;
+            if tail_complete {
+                f.seek(SeekFrom::End(0))
+                    .and_then(|_| f.write_all(b"\n"))
+                    .map_err(|e| format!("补 games.jsonl 换行失败：{e}"))?;
+                log_line("games.jsonl 末行缺换行，已补上");
+            } else {
+                f.set_len(keep as u64)
+                    .map_err(|e| format!("截断 games.jsonl 半行失败：{e}"))?;
+                log_line("games.jsonl 末行不完整，已截断");
+            }
         }
-        let text = String::from_utf8_lossy(&bytes[..keep]).into_owned();
+        let text_end = if tail_complete { bytes.len() } else { keep };
+        let text = String::from_utf8_lossy(&bytes[..text_end]).into_owned();
         let mut bad = 0usize;
         for line in text.lines() {
             if line.trim().is_empty() {
@@ -522,13 +533,11 @@ impl<N: Net> Crawler<N> {
             if self.state.requests.is_multiple_of(PROGRESS_EVERY) {
                 self.progress();
             }
-            // 响应体不是合法 JSON 按网络错误处理（同 mjs JSON.parse 抛错）
+            // 响应体不是合法 JSON 按网络错误处理（同 mjs JSON.parse 抛错）；合法的任何内容都算成功（falsy 由调用方判断）
             let res = self.net.sgp_get(path).await.and_then(|b| {
-                // 非法 JSON 或 falsy（null / {} / 空串 / 0 / false）都不算成功
-                match serde_json::from_str::<Value>(&b) {
-                    Ok(v) if !is_empty_body(&v) => Ok(b),
-                    _ => Err(NetError::Network),
-                }
+                serde_json::from_str::<serde::de::IgnoredAny>(&b)
+                    .map(|_| b)
+                    .map_err(|_| NetError::Network)
             });
             let err = match res {
                 Ok(body) => {
@@ -617,12 +626,18 @@ impl<N: Net> Crawler<N> {
             .request(&details_path(&g.platform_id, g.game_id), "DETAILS")
             .await
         {
-            Some(body) => match write_gz_atomic(&file, &body) {
-                Ok(()) => {
-                    self.details_done.insert(g.game_id);
+            Some(body) => {
+                // 同 mjs `if (!d) return`：falsy 体不落盘、不算完成、不算跳过、不算失败
+                if serde_json::from_str::<Value>(&body).is_ok_and(|v| is_js_falsy(&v)) {
+                    return;
                 }
-                Err(e) => self.stop_reason = Some(format!("写 DETAILS 失败：{e}")),
-            },
+                match write_gz_atomic(&file, &body) {
+                    Ok(()) => {
+                        self.details_done.insert(g.game_id);
+                    }
+                    Err(e) => self.stop_reason = Some(format!("写 DETAILS 失败：{e}")),
+                }
+            }
             None => {
                 if self.last_skipped {
                     self.skipped.insert(g.game_id);
@@ -1358,12 +1373,14 @@ mod tests {
         let f = || Err(NetError::Status(429));
         let net = MockNet::new(page(vec![])).script(
             &summary_path("s0"),
-            vec![f(), f(), f(), f(), Err(NetError::Status(401)), page(vec![])],
+            vec![f(), f(), f(), f(), Err(NetError::Status(401)), f()],
         );
         let mut c = crawler(net, params(0, &[420], None), &dir);
         let out = c.run().await;
-        assert_eq!(out.exit_code, 0, "{}", out.reason);
-        assert_eq!((c.state.n429, c.state.n401), (4, 1));
+        // 401 既不计失败也不清零：第 5 次 429 就是连续第 5 次失败
+        assert_eq!(out.exit_code, 2);
+        assert!(out.reason.contains("连续失败 5 次"), "{}", out.reason);
+        assert_eq!((c.state.n429, c.state.n401), (5, 1));
         assert_eq!(c.net.requests.len(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1398,19 +1415,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 一行缺换行的完整记录 / 写到一半的半行：前者保留并补 \n，后者截掉
+    fn resume_with_tail(tag: &str, content: &str) -> (String, Vec<i64>) {
+        let dir = tmp(tag);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("games.jsonl"), content).unwrap();
+        let c = crawler(MockNet::new(page(vec![])), params(0, &[420], None), &dir);
+        drop(c);
+        let text = std::fs::read_to_string(dir.join("games.jsonl")).unwrap();
+        let ids = game_ids(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        (text, ids)
+    }
+
+    #[test]
+    fn should_keep_complete_last_line_without_newline_and_add_it() {
+        let x = vec!["x1".to_string()];
+        let r1 = summary_record(&game(301, 420, 1200, &x)["json"]);
+        let r2 = summary_record(&game(302, 420, 1200, &x)["json"]);
+        // 单行、无换行
+        let (text, ids) = resume_with_tail("one-line", &r1);
+        assert_eq!((text, ids), (format!("{r1}\n"), vec![301]));
+        // 多行，最后一行完整但缺换行
+        let (text, ids) = resume_with_tail("last-complete", &format!("{r1}\n{r2}"));
+        assert_eq!((text, ids), (format!("{r1}\n{r2}\n"), vec![301, 302]));
+    }
+
+    #[test]
+    fn should_truncate_only_unparseable_tail_and_handle_crlf() {
+        let x = vec!["x1".to_string()];
+        let r1 = summary_record(&game(301, 420, 1200, &x)["json"]);
+        let r2 = summary_record(&game(302, 420, 1200, &x)["json"]);
+        // 不可解析的尾巴被截掉；整个文件只有半行时截成空
+        let (text, ids) = resume_with_tail("half", &format!("{r1}\n{{\"gameId\":9,\"par"));
+        assert_eq!((text, ids), (format!("{r1}\n"), vec![301]));
+        let (text, ids) = resume_with_tail("only-half", "{\"gameId\":9,\"par");
+        assert_eq!((text, ids), (String::new(), vec![]));
+        // CRLF：完整行带 \r\n 原样保留；末行完整只缺 \n（带 \r）也保留
+        let (text, ids) = resume_with_tail("crlf", &format!("{r1}\r\n{r2}\r\n"));
+        assert_eq!((text, ids), (format!("{r1}\r\n{r2}\r\n"), vec![301, 302]));
+        let (text, ids) = resume_with_tail("crlf-tail", &format!("{r1}\r\n{r2}\r"));
+        assert_eq!((text, ids), (format!("{r1}\r\n{r2}\r\n"), vec![301, 302]));
+        let (text, ids) = resume_with_tail("crlf-half", &format!("{r1}\r\n{{\"gameId\":9,"));
+        assert_eq!((text, ids), (format!("{r1}\r\n"), vec![301]));
+    }
+
+    /// 合法 JSON 的 SUMMARY 体（含 null / {}）都算成功：玩家记为已访问、没有局，不计失败、不退避
     #[tokio::test]
-    async fn should_treat_null_or_empty_object_body_as_failure() {
-        let dir = tmp("empty-body");
-        let net = MockNet::new(page(vec![])).script(
-            &summary_path("s0"),
-            vec![Ok("null".into()), Ok("{}".into()), page(vec![])],
-        );
+    async fn should_treat_any_parsed_summary_body_as_success_with_no_games() {
+        let dir = tmp("summary-falsy");
+        let net = MockNet::new(page(vec![])).script(&summary_path("s0"), vec![Ok("null".into())]);
         let mut c = crawler(net, params(0, &[420], None), &dir);
         let out = c.run().await;
         assert_eq!(out.exit_code, 0);
-        assert_eq!(c.state.n_timeout, 2, "null / {{}} 按失败计");
-        assert_eq!(c.net.requests.len(), 3);
-        assert!(c.net.sleeps.contains(&30_000) && c.net.sleeps.contains(&60_000));
+        assert_eq!(c.net.requests.len(), 1);
+        assert_eq!((c.state.n_timeout, c.state.n429, c.state.n5xx), (0, 0, 0));
+        assert!(c.net.sleeps.iter().all(|ms| *ms < BACKOFF_START_MS));
+        assert!(c.visited.contains("s0"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// DETAILS：falsy（null / false / 0 / ""）不落盘、不算完成、不算跳过、不算失败；`{}` truthy，照写
+    #[tokio::test]
+    async fn should_not_write_falsy_details_but_write_empty_object() {
+        let dir = tmp("details-falsy");
+        let who = vec![String::new(); 10];
+        let net = MockNet::new(page(vec![]))
+            .script(
+                &summary_path("s0"),
+                vec![page(vec![
+                    game(501, 420, 1200, &who),
+                    game(502, 420, 1200, &who),
+                    game(503, 420, 1200, &who),
+                    game(504, 420, 1200, &who),
+                    game(505, 420, 1200, &who),
+                ])],
+            )
+            .script(&details_path("TJ100", 501), vec![Ok("null".into())])
+            .script(&details_path("TJ100", 502), vec![Ok("false".into())])
+            .script(&details_path("TJ100", 503), vec![Ok("0".into())])
+            .script(&details_path("TJ100", 504), vec![Ok("\"\"".into())])
+            .script(&details_path("TJ100", 505), vec![Ok("{}".into())]);
+        let mut c = crawler(net, params(5, &[420], None), &dir);
+        let out = c.run().await;
+        assert_eq!(out.reason, EXHAUSTED);
+        for id in 501..=504 {
+            assert!(!dir.join(format!("details/{id}.json.gz")).exists(), "{id}");
+        }
+        assert!(dir.join("details/505.json.gz").exists());
+        assert_eq!(c.details_done.len(), 1);
+        assert!(c.skipped.is_empty());
+        assert_eq!((c.state.n_timeout, c.state.n_other), (0, 0));
+        assert_eq!(c.consec_fail, 0);
+        assert!(
+            c.net.sleeps.iter().all(|ms| *ms < BACKOFF_START_MS),
+            "不退避"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
