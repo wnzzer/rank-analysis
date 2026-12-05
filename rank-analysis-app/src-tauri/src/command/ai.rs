@@ -27,8 +27,12 @@
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use tauri::ipc::Channel;
+use tokio::sync::watch;
 
 /// DashScope OpenAI 兼容接入点（到 `/v1` 为止）。内置服务用它；设置页也把它显示给用户看。
 /// 与前端 `services/ai/endpoint.ts` 的 `DASHSCOPE_BASE_URL` 保持一致。
@@ -120,7 +124,7 @@ pub(crate) fn http_client() -> &'static reqwest::Client {
 
 /// AI 服务提供方
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Provider {
+pub enum Provider {
     DashScope,
     Claude,
     /// 用户自填的 OpenAI 兼容接入点
@@ -130,7 +134,7 @@ enum Provider {
 impl Provider {
     /// 前端传 `"claude"` 走 Claude、`"custom"` 走自定义接入点，其余（含缺省）都走 DashScope，
     /// 老前端不受影响
-    fn parse(s: Option<&str>) -> Self {
+    pub fn parse(s: Option<&str>) -> Self {
         match s {
             Some("claude") => Provider::Claude,
             Some("custom") => Provider::Custom,
@@ -342,62 +346,192 @@ pub struct AiStreamEvent {
     pub data: Option<String>,
 }
 
-/// 流式 AI 分析命令
-///
-/// # 参数
-///
-/// - `request`: AI 请求参数（包含 prompt 和可选的 system_prompt）
-/// - `on_event`: Tauri Channel，用于向前端发送流式事件
-///
-/// # 返回值
-///
-/// - `Ok(())`: 流式传输完成
-/// - `Err(String)`: 请求失败，返回错误信息
-#[tauri::command]
-pub async fn stream_ai_analysis(
-    request: AiStreamRequest,
-    on_event: Channel<AiStreamEvent>,
-) -> Result<(), String> {
-    let provider = Provider::parse(request.provider.as_deref());
-    let model = request
-        .model
-        .as_deref()
-        .unwrap_or(DEFAULT_MODEL)
-        .to_string();
+/// `stream_ai_analysis` 缺省 systemPrompt 时的兜底（canonical 提示词在前端 `stream.ts`）
+const FALLBACK_SYSTEM_PROMPT: &str =
+    "你是一个LOL游戏分析师，擅长分析玩家战绩和给出游戏建议。请用简洁、专业、直接的中文回复。";
 
-    // 注意：canonical 系统提示词在前端 `stream.ts` 的 `DEFAULT_SYSTEM_PROMPT`，
-    // 所有调用路径都会带上非空 systemPrompt，下面仅是 systemPrompt 缺省时的兜底，
-    // 不要在此处维护"权威"提示词（避免与前端分叉）。
-    let system_prompt = request
-        .system_prompt
-        .unwrap_or_else(|| "你是一个LOL游戏分析师，擅长分析玩家战绩和给出游戏建议。请用简洁、专业、直接的中文回复。".to_string());
+/// 一次流式对话发往哪里（TS `stream.ts` 的 `RequestTarget`）。
+///
+/// - `api_key`: 用户自己的密钥；DashScope 留空走 env / 编译期注入，Claude 留空用中转内置 key，自定义留空不带
+/// - `base_url`: 仅自定义接入点使用（到 `/v1` 为止，由 [`stream_chat`] 校验）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTarget {
+    pub provider: Provider,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub base_url: Option<String>,
+}
+
+/// 流式对话失败的原因
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiError {
+    /// 没成：配置缺失、HTTP 错误、首字超时、流中断。文本即给用户看的错误
+    Failed(String),
+    /// 请求头含非法字符（密钥 / 设备 ID / 中转 token）：`stream_ai_analysis` 沿用原 `?` 行为让命令 reject
+    Rejected(String),
+    /// 被 [`cancel_ai_stream`] 取消
+    Cancelled,
+}
+
+impl AiError {
+    /// 给用户看的文本；取消为空串
+    pub fn message(&self) -> &str {
+        match self {
+            AiError::Failed(m) | AiError::Rejected(m) => m,
+            AiError::Cancelled => "",
+        }
+    }
+}
+
+/// 取消信号：[`register_stream`] 发出，[`cancel_stream`] 置位
+#[derive(Clone, Debug, Default)]
+pub struct CancelSignal(Option<watch::Receiver<bool>>);
+
+impl CancelSignal {
+    /// 永不取消
+    pub fn never() -> Self {
+        CancelSignal(None)
+    }
+
+    /// 是否已被取消
+    pub fn is_cancelled(&self) -> bool {
+        self.0.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    /// 等到被取消；永不取消（或发送端已注销）时永远挂起
+    pub async fn cancelled(&self) {
+        if let Some(rx) = &self.0 {
+            let mut rx = rx.clone();
+            if rx.wait_for(|v| *v).await.is_ok() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await
+    }
+}
+
+/// 流式对话的可选项
+#[derive(Clone, Debug, Default)]
+pub struct ChatOptions {
+    /// OpenAI 兼容 `response_format.type`（如 `json_object`）；Claude 下转为中转的 `jsonMode`
+    pub response_format: Option<String>,
+    /// 取消信号；缺省永不取消
+    pub cancel: CancelSignal,
+}
+
+/// requestId → (代际号, 取消发送端)
+type Registry = HashMap<String, (u64, watch::Sender<bool>)>;
+static STREAMS: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// 登记守卫：drop 时只注销自己那一代（同 id 被后来者覆盖时不误删）
+pub struct StreamRegistration {
+    id: String,
+    generation: u64,
+}
+
+impl Drop for StreamRegistration {
+    fn drop(&mut self) {
+        let mut map = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.id)
+            .is_some_and(|(g, _)| *g == self.generation)
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
+/// 登记一个进行中的请求，返回取消信号与登记守卫（守卫存活期间请求可被取消）
+pub fn register_stream(request_id: &str) -> (CancelSignal, StreamRegistration) {
+    let (tx, rx) = watch::channel(false);
+    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    STREAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(request_id.to_string(), (generation, tx));
+    (
+        CancelSignal(Some(rx)),
+        StreamRegistration {
+            id: request_id.to_string(),
+            generation,
+        },
+    )
+}
+
+/// 取消一个进行中的请求；返回是否找到
+pub fn cancel_stream(request_id: &str) -> bool {
+    let map = STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(request_id) {
+        Some((_, tx)) => {
+            tx.send_replace(true);
+            true
+        }
+        None => false,
+    }
+}
+
+/// 取消进行中的 AI 请求（目前只有 `analyze_match_ai` 登记）。被取消的请求不推终止事件、不写缓存。
+///
+/// # 返回
+/// 是否找到该请求（已结束或从未登记为 false）
+#[tauri::command]
+pub async fn cancel_ai_stream(request_id: String) -> bool {
+    cancel_stream(&request_id)
+}
+
+/// 等 `fut`，期间被取消则返回 [`AiError::Cancelled`]（取消优先）
+async fn or_cancel<T>(
+    cancel: &CancelSignal,
+    fut: impl std::future::Future<Output = T>,
+) -> Result<T, AiError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(AiError::Cancelled),
+        v = fut => Ok(v),
+    }
+}
+
+/// 一次流式对话：建请求 → 首块前重试 → 首字看门狗 → 逐行解析 SSE，每个增量调一次 `on_chunk`。
+///
+/// # 返回
+/// - `Ok(全文)`：流正常结束（各增量按序拼接）
+/// - `Err(Failed)`：配置缺失 / HTTP 错误 / 超时 / 流中断 / 流内错误；文本与改造前 `stream_ai_analysis` 的 error 事件逐字相同
+/// - `Err(Rejected)`：请求头非法（改造前在这些地方 `?` 直接 reject 命令）
+/// - `Err(Cancelled)`：`opts.cancel` 被置位（每个等待点都检查）
+///
+/// # 示例
+/// ```ignore
+/// let text = stream_chat(&target, "sys", "user", &ChatOptions::default(), &mut |c| print!("{c}")).await?;
+/// ```
+pub async fn stream_chat(
+    target: &ChatTarget,
+    system_prompt: &str,
+    user_prompt: &str,
+    opts: &ChatOptions,
+    on_chunk: &mut (dyn FnMut(&str) + Send),
+) -> Result<String, AiError> {
+    use futures::StreamExt;
+
+    let provider = target.provider;
+    let model = target.model.as_str();
+    let cancel = &opts.cancel;
+    let bad_key = |e: reqwest::header::InvalidHeaderValue| {
+        AiError::Rejected(format!("Invalid API key: {}", e))
+    };
 
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-    // 失败时发 error 事件并结束（不 reject 命令）
-    let fail = |msg: String| {
-        let _ = on_event.send(AiStreamEvent {
-            event: "error".to_string(),
-            data: Some(msg),
-        });
-    };
-
     let (url, mut body) = match provider {
         Provider::Custom => {
-            let base = match validate_base_url(request.base_url.as_deref().unwrap_or_default()) {
-                Ok(b) => b,
-                Err(e) => {
-                    fail(e);
-                    return Ok(());
-                }
-            };
+            let base = validate_base_url(target.base_url.as_deref().unwrap_or_default())
+                .map_err(AiError::Failed)?;
             if model.trim().is_empty() {
-                fail("未填写模型名".to_string());
-                return Ok(());
+                return Err(AiError::Failed("未填写模型名".to_string()));
             }
             // 密钥可空：本机模型（Ollama 等）不需要
-            if let Some(k) = request
+            if let Some(k) = target
                 .api_key
                 .as_deref()
                 .map(str::trim)
@@ -405,41 +539,29 @@ pub async fn stream_ai_analysis(
             {
                 headers.insert(
                     AUTHORIZATION,
-                    HeaderValue::from_str(&format!("Bearer {}", k))
-                        .map_err(|e| format!("Invalid API key: {}", e))?,
+                    HeaderValue::from_str(&format!("Bearer {}", k)).map_err(bad_key)?,
                 );
             }
             let body = build_request_body(
-                &model,
-                &system_prompt,
-                &request.prompt,
-                request.response_format.as_deref(),
+                model,
+                system_prompt,
+                user_prompt,
+                opts.response_format.as_deref(),
                 is_dashscope_host(&base),
             );
             (chat_url(&base), body)
         }
         Provider::DashScope => {
-            // 解析密钥（用户覆盖 → env → 编译期注入）。失败时发 error 事件并结束（不 reject 命令）。
-            let key = match api_key(request.api_key.as_deref()) {
-                Ok(k) => k,
-                Err(e) => {
-                    let _ = on_event.send(AiStreamEvent {
-                        event: "error".to_string(),
-                        data: Some(e),
-                    });
-                    return Ok(());
-                }
-            };
+            let key = api_key(target.api_key.as_deref()).map_err(AiError::Failed)?;
             headers.insert(
                 AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", key))
-                    .map_err(|e| format!("Invalid API key: {}", e))?,
+                HeaderValue::from_str(&format!("Bearer {}", key)).map_err(bad_key)?,
             );
             let body = build_request_body(
-                &model,
-                &system_prompt,
-                &request.prompt,
-                request.response_format.as_deref(),
+                model,
+                system_prompt,
+                user_prompt,
+                opts.response_format.as_deref(),
                 true,
             );
             (chat_url(DASHSCOPE_BASE_URL), body)
@@ -448,33 +570,29 @@ pub async fn stream_ai_analysis(
             headers.insert(
                 "X-Device-ID",
                 HeaderValue::from_str(&crate::observability::current_device_id())
-                    .map_err(|e| format!("Invalid device ID: {}", e))?,
+                    .map_err(|e| AiError::Rejected(format!("Invalid device ID: {}", e)))?,
             );
             // 用户自带 key 则随请求带给中转（不占内置额度）；留空用中转持有的官方 key
-            if let Some(k) = request
+            if let Some(k) = target
                 .api_key
                 .as_deref()
                 .map(str::trim)
                 .filter(|k| !k.is_empty())
             {
-                headers.insert(
-                    "X-User-Key",
-                    HeaderValue::from_str(k).map_err(|e| format!("Invalid API key: {}", e))?,
-                );
+                headers.insert("X-User-Key", HeaderValue::from_str(k).map_err(bad_key)?);
             }
-            // 中转鉴权 token 编译期注入（CI 读仓库 Secret）。本地 `tauri dev` 想用 Claude，
-            // 需在编译前 export CLAUDE_RELAY_TOKEN，否则中转回 401「客户端未授权」
+            // 中转鉴权 token 编译期注入（CI 读仓库 Secret）
             if let Some(token) = option_env!("CLAUDE_RELAY_TOKEN") {
                 headers.insert(
                     "X-Relay-Token",
-                    HeaderValue::from_str(token).map_err(|e| e.to_string())?,
+                    HeaderValue::from_str(token).map_err(|e| AiError::Rejected(e.to_string()))?,
                 );
             }
             let body = build_claude_relay_body(
-                &model,
-                &system_prompt,
-                &request.prompt,
-                request.response_format.is_some(),
+                model,
+                system_prompt,
+                user_prompt,
+                opts.response_format.is_some(),
             );
             (format!("{}/v1/chat", claude_relay_url()), body)
         }
@@ -482,37 +600,26 @@ pub async fn stream_ai_analysis(
 
     let client = http_client();
 
-    use futures::StreamExt;
-
-    // 首块到达前可重试：建连失败 / 可重试状态码 / 首字看门狗超时都算"流未开始"，
-    // 退避后再试。一旦拿到首个响应字节（已视为开始流），跳出循环，后续不再重试，
-    // 避免向前端重复 emit chunk。
+    // 首块到达前可重试：建连失败 / 可重试状态码 / 首字看门狗超时都算"流未开始"。
+    // 拿到首个响应字节后不再重试，避免重复输出
     let (mut stream, first_bytes) = {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-
-            let response = match client
+            let request = client
                 .post(&url)
-                // 总超时按 provider 收紧（含流式全程）
                 .timeout(provider.request_timeout())
                 .headers(headers.clone())
                 .json(&body)
-                .send()
-                .await
-            {
+                .send();
+            let response = match or_cancel(cancel, request).await? {
                 Ok(resp) => resp,
                 Err(e) => {
-                    // 建连 / 超时类错误：未开始流，可重试
                     if attempt < MAX_ATTEMPTS {
-                        tokio::time::sleep(backoff_delay(attempt)).await;
+                        or_cancel(cancel, tokio::time::sleep(backoff_delay(attempt))).await?;
                         continue;
                     }
-                    let _ = on_event.send(AiStreamEvent {
-                        event: "error".to_string(),
-                        data: Some(format!("HTTP request failed: {}", e)),
-                    });
-                    return Ok(());
+                    return Err(AiError::Failed(format!("HTTP request failed: {}", e)));
                 }
             };
 
@@ -522,12 +629,11 @@ pub async fn stream_ai_analysis(
                 let relay_limited = provider == Provider::Claude && status.as_u16() == 429;
                 if is_retryable_status(status.as_u16()) && !relay_limited && attempt < MAX_ATTEMPTS
                 {
-                    tokio::time::sleep(backoff_delay(attempt)).await;
+                    or_cancel(cancel, tokio::time::sleep(backoff_delay(attempt))).await?;
                     continue;
                 }
-                let error_text = response
-                    .text()
-                    .await
+                let error_text = or_cancel(cancel, response.text())
+                    .await?
                     .unwrap_or_else(|_| "Unknown error".to_string());
                 // 接入点不认 response_format：去掉重发一次（不占重试次数）。此时流尚未开始
                 if body.get("response_format").is_some()
@@ -539,85 +645,134 @@ pub async fn stream_ai_analysis(
                     attempt -= 1;
                     continue;
                 }
-                let _ = on_event.send(AiStreamEvent {
-                    event: "error".to_string(),
-                    data: Some(format_http_error(status.as_u16(), &error_text)),
-                });
-                return Ok(());
+                return Err(AiError::Failed(format_http_error(
+                    status.as_u16(),
+                    &error_text,
+                )));
             }
 
             // 首字看门狗：等首个响应字节，超时 / 流即报错 / 空流都判这次尝试失败
             let mut s = response.bytes_stream();
-            match tokio::time::timeout(provider.first_token_timeout(), s.next()).await {
+            let first = tokio::time::timeout(provider.first_token_timeout(), s.next());
+            match or_cancel(cancel, first).await? {
                 Ok(Some(Ok(bytes))) => break (s, bytes),
                 _ => {
                     if attempt < MAX_ATTEMPTS {
-                        tokio::time::sleep(backoff_delay(attempt)).await;
+                        or_cancel(cancel, tokio::time::sleep(backoff_delay(attempt))).await?;
                         continue;
                     }
-                    let _ = on_event.send(AiStreamEvent {
-                        event: "error".to_string(),
-                        data: Some(format!(
-                            "首响应超时或为空（{}s 内无数据）",
-                            provider.first_token_timeout().as_secs()
-                        )),
-                    });
-                    return Ok(());
+                    return Err(AiError::Failed(format!(
+                        "首响应超时或为空（{}s 内无数据）",
+                        provider.first_token_timeout().as_secs()
+                    )));
                 }
             }
         }
     };
 
-    // 消费流：先吃掉看门狗已取到的首块，再继续读后续（首块后不再重试）
+    // 消费流：先吃掉看门狗已取到的首块，再继续读后续
+    let mut full = String::new();
     let mut buffer = String::new();
     let mut pending = Some(first_bytes);
-
     loop {
         let bytes = match pending.take() {
             Some(b) => b,
-            None => match stream.next().await {
+            None => match or_cancel(cancel, stream.next()).await? {
                 Some(Ok(b)) => b,
-                Some(Err(e)) => {
-                    let _ = on_event.send(AiStreamEvent {
-                        event: "error".to_string(),
-                        data: Some(format!("Stream error: {}", e)),
-                    });
-                    return Ok(());
-                }
+                Some(Err(e)) => return Err(AiError::Failed(format!("Stream error: {}", e))),
                 None => break,
             },
         };
-
         buffer.push_str(&String::from_utf8_lossy(&bytes));
-
-        // 处理缓冲区的完整行
         while let Some(line_end) = buffer.find('\n') {
             let line = buffer[..line_end].trim().to_string();
             buffer = buffer[line_end + 1..].to_string();
-
             if let Some(err) = extract_stream_error(&line) {
-                let _ = on_event.send(AiStreamEvent {
-                    event: "error".to_string(),
-                    data: Some(err),
-                });
-                return Ok(());
+                return Err(AiError::Failed(err));
             }
             if let Some(content) = extract_delta_content(&line) {
-                let _ = on_event.send(AiStreamEvent {
-                    event: "chunk".to_string(),
-                    data: Some(content),
-                });
+                on_chunk(&content);
+                full.push_str(&content);
             }
         }
+        if cancel.is_cancelled() {
+            return Err(AiError::Cancelled);
+        }
     }
+    Ok(full)
+}
 
-    // 发送完成事件
-    let _ = on_event.send(AiStreamEvent {
-        event: "done".to_string(),
-        data: None,
-    });
+/// `stream_chat` 的结果 → `stream_ai_analysis` 的终止事件与命令返回值（纯函数，便于单测）
+fn finish_event(result: Result<String, AiError>) -> (Option<AiStreamEvent>, Result<(), String>) {
+    match result {
+        Ok(_) => (
+            Some(AiStreamEvent {
+                event: "done".to_string(),
+                data: None,
+            }),
+            Ok(()),
+        ),
+        Err(AiError::Failed(msg)) => (
+            Some(AiStreamEvent {
+                event: "error".to_string(),
+                data: Some(msg),
+            }),
+            Ok(()),
+        ),
+        Err(AiError::Rejected(msg)) => (None, Err(msg)),
+        Err(AiError::Cancelled) => (None, Ok(())),
+    }
+}
 
-    Ok(())
+/// 流式 AI 分析命令（选人建议、对局中分析、战绩搜索、标签等仍走它；AI 复盘改走 `analyze_match_ai`）
+///
+/// # 参数
+/// - `request`: AI 请求参数（包含 prompt 和可选的 system_prompt）
+/// - `on_event`: Tauri Channel，事件 `chunk` / `done` / `error`
+///
+/// # 返回值
+/// 失败以 `error` 事件告知（命令 Ok）；仅请求头非法时 `Err`（沿用原行为）
+#[tauri::command]
+pub async fn stream_ai_analysis(
+    request: AiStreamRequest,
+    on_event: Channel<AiStreamEvent>,
+) -> Result<(), String> {
+    let target = ChatTarget {
+        provider: Provider::parse(request.provider.as_deref()),
+        model: request
+            .model
+            .clone()
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
+        api_key: request.api_key.clone(),
+        base_url: request.base_url.clone(),
+    };
+    let system_prompt = request
+        .system_prompt
+        .clone()
+        .unwrap_or_else(|| FALLBACK_SYSTEM_PROMPT.to_string());
+    let opts = ChatOptions {
+        response_format: request.response_format.clone(),
+        cancel: CancelSignal::never(),
+    };
+    let mut on_chunk = |c: &str| {
+        let _ = on_event.send(AiStreamEvent {
+            event: "chunk".to_string(),
+            data: Some(c.to_string()),
+        });
+    };
+    let result = stream_chat(
+        &target,
+        &system_prompt,
+        &request.prompt,
+        &opts,
+        &mut on_chunk,
+    )
+    .await;
+    let (event, ret) = finish_event(result);
+    if let Some(e) = event {
+        let _ = on_event.send(e);
+    }
+    ret
 }
 
 /// Claude 区域检测结果（由中转按本机出口 IP 判定）
@@ -964,5 +1119,200 @@ mod tests {
     fn backoff_grows_with_attempt() {
         assert!(backoff_delay(2) > backoff_delay(1));
         assert!(backoff_delay(1) >= std::time::Duration::from_millis(1));
+    }
+
+    // ═════ stream_chat / 取消（本机假接入点） ═════
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 读完一个 HTTP 请求（头 + Content-Length 指定的体）
+    async fn read_request(sock: &mut tokio::net::TcpStream) {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                let len = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 本机假接入点：按顺序给每个连接回一段原始 HTTP 响应；`hold` 为 true 时发完不关连接（模拟流未结束）。
+    /// 返回可直接当 `base_url` 用的 `http://127.0.0.1:<port>/v1`（本机地址允许 http）
+    async fn mock_endpoint(responses: Vec<(String, bool)>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for (resp, hold) in responses {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                read_request(&mut sock).await;
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                if hold {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            }
+        });
+        format!("http://127.0.0.1:{port}/v1")
+    }
+
+    fn sse_line(content: &str) -> String {
+        format!(
+            "data: {}\n\n",
+            serde_json::json!({ "choices": [{ "delta": { "content": content } }] })
+        )
+    }
+
+    const SSE_HEAD: &str =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+
+    fn sse(chunks: &[&str]) -> String {
+        let body: String = chunks.iter().map(|c| sse_line(c)).collect();
+        format!("{SSE_HEAD}{body}data: [DONE]\n\n")
+    }
+
+    fn custom(base: &str) -> ChatTarget {
+        ChatTarget {
+            provider: Provider::Custom,
+            model: "m".to_string(),
+            api_key: None,
+            base_url: Some(base.to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_chat_should_forward_chunks_and_return_full_text() {
+        let base = mock_endpoint(vec![(sse(&["你", "好"]), false)]).await;
+        let mut got: Vec<String> = Vec::new();
+        let mut on = |c: &str| got.push(c.to_string());
+        let r = stream_chat(
+            &custom(&base),
+            "sys",
+            "user",
+            &ChatOptions::default(),
+            &mut on,
+        )
+        .await;
+        assert_eq!(r, Ok("你好".to_string()));
+        assert_eq!(got, vec!["你".to_string(), "好".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_should_map_http_error_body() {
+        let body = r#"{"error":{"message":"bad req"}}"#;
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let base = mock_endpoint(vec![(resp, false)]).await;
+        let mut on = |_: &str| {};
+        let r = stream_chat(&custom(&base), "s", "u", &ChatOptions::default(), &mut on).await;
+        assert_eq!(r, Err(AiError::Failed("bad req".to_string())));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_should_retry_once_on_5xx_before_stream_starts() {
+        let busy =
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let base = mock_endpoint(vec![(busy.to_string(), false), (sse(&["ok"]), false)]).await;
+        let mut on = |_: &str| {};
+        let r = stream_chat(&custom(&base), "s", "u", &ChatOptions::default(), &mut on).await;
+        assert_eq!(r, Ok("ok".to_string()));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_should_fail_without_request_when_custom_target_incomplete() {
+        let mut on = |_: &str| {};
+        let mut t = custom("");
+        t.base_url = None;
+        let r = stream_chat(&t, "s", "u", &ChatOptions::default(), &mut on).await;
+        assert_eq!(r, Err(AiError::Failed("未填写接入点地址".to_string())));
+        let mut t = custom("http://127.0.0.1:9/v1");
+        t.model = "  ".to_string();
+        let r = stream_chat(&t, "s", "u", &ChatOptions::default(), &mut on).await;
+        assert_eq!(r, Err(AiError::Failed("未填写模型名".to_string())));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_should_stop_promptly_when_cancelled_mid_stream() {
+        // 只发一块、不关连接：不取消会一直挂着
+        let base = mock_endpoint(vec![(format!("{SSE_HEAD}{}", sse_line("半")), true)]).await;
+        let (cancel, _reg) = register_stream("t-cancel-mid");
+        let opts = ChatOptions {
+            response_format: None,
+            cancel,
+        };
+        let mut got = String::new();
+        let mut on = |c: &str| {
+            got.push_str(c);
+            cancel_stream("t-cancel-mid");
+        };
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            stream_chat(&custom(&base), "s", "u", &opts, &mut on),
+        )
+        .await
+        .expect("取消后应在 5 秒内返回");
+        assert_eq!(r, Err(AiError::Cancelled));
+        assert_eq!(got, "半");
+    }
+
+    #[tokio::test]
+    async fn cancel_registry_should_signal_and_unregister_on_drop() {
+        let (sig, reg) = register_stream("t-reg");
+        assert!(!sig.is_cancelled());
+        assert!(cancel_stream("t-reg"));
+        assert!(sig.is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), sig.cancelled())
+            .await
+            .expect("已取消的信号应立即就绪");
+        drop(reg);
+        assert!(!cancel_stream("t-reg"), "守卫 drop 后应注销");
+        assert!(!CancelSignal::never().is_cancelled());
+    }
+
+    #[test]
+    fn re_registering_same_id_should_not_be_removed_by_old_guard() {
+        let (_old_sig, old) = register_stream("t-dup");
+        let (new_sig, _new) = register_stream("t-dup");
+        drop(old);
+        assert!(cancel_stream("t-dup"), "旧守卫不应删掉新登记");
+        assert!(new_sig.is_cancelled());
+    }
+
+    #[test]
+    fn finish_event_maps_results_like_the_old_command() {
+        let pair = |e: Option<AiStreamEvent>| e.map(|e| (e.event, e.data));
+        let (e, r) = finish_event(Ok("x".to_string()));
+        assert_eq!(pair(e), Some(("done".to_string(), None)));
+        assert_eq!(r, Ok(()));
+        let (e, r) = finish_event(Err(AiError::Failed("boom".to_string())));
+        assert_eq!(
+            pair(e),
+            Some(("error".to_string(), Some("boom".to_string())))
+        );
+        assert_eq!(r, Ok(()));
+        let (e, r) = finish_event(Err(AiError::Rejected("Invalid API key: x".to_string())));
+        assert!(e.is_none());
+        assert_eq!(r, Err("Invalid API key: x".to_string()));
+        let (e, r) = finish_event(Err(AiError::Cancelled));
+        assert!(e.is_none());
+        assert_eq!(r, Ok(()));
+        assert_eq!(AiError::Failed("m".into()).message(), "m");
+        assert_eq!(AiError::Cancelled.message(), "");
     }
 }
