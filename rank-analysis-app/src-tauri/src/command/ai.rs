@@ -319,7 +319,7 @@ fn backoff_delay(attempt: u32) -> Duration {
 ///
 /// `rename_all = "camelCase"`：前端 invoke 传 `systemPrompt` / `apiKey`（camelCase），
 /// 必须与 Rust snake_case 字段对齐，否则 serde 反序列化失败。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiStreamRequest {
     pub prompt: String,
@@ -335,6 +335,21 @@ pub struct AiStreamRequest {
     pub provider: Option<String>,
     /// 自定义接入点地址（到 `/v1` 为止）。`provider` 为 `custom` 时必填，其余忽略
     pub base_url: Option<String>,
+}
+
+/// 手写 `Debug`：密钥不进日志 / panic 信息
+impl std::fmt::Debug for AiStreamRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AiStreamRequest")
+            .field("prompt", &self.prompt)
+            .field("system_prompt", &self.system_prompt)
+            .field("model", &self.model)
+            .field("api_key", &redacted(&self.api_key))
+            .field("response_format", &self.response_format)
+            .field("provider", &self.provider)
+            .field("base_url", &self.base_url)
+            .finish()
+    }
 }
 
 /// AI 流式响应事件
@@ -354,12 +369,29 @@ const FALLBACK_SYSTEM_PROMPT: &str =
 ///
 /// - `api_key`: 用户自己的密钥；DashScope 留空走 env / 编译期注入，Claude 留空用中转内置 key，自定义留空不带
 /// - `base_url`: 仅自定义接入点使用（到 `/v1` 为止，由 [`stream_chat`] 校验）
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ChatTarget {
     pub provider: Provider,
     pub model: String,
     pub api_key: Option<String>,
     pub base_url: Option<String>,
+}
+
+/// 手写 `Debug`：密钥不进日志 / panic 信息
+impl std::fmt::Debug for ChatTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatTarget")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key", &redacted(&self.api_key))
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/// `Debug` 输出里代替密钥的占位
+fn redacted(key: &Option<String>) -> Option<&'static str> {
+    key.as_ref().map(|_| "<redacted>")
 }
 
 /// 流式对话失败的原因
@@ -417,6 +449,10 @@ pub struct ChatOptions {
     pub response_format: Option<String>,
     /// 取消信号；缺省永不取消
     pub cancel: CancelSignal,
+    /// 覆盖首字看门狗时长；缺省按 provider（20s / 自定义 60s）。主要给测试缩短等待
+    pub first_token_timeout: Option<Duration>,
+    /// 覆盖总请求超时；缺省按 provider（60s / 180s）。主要给测试缩短等待
+    pub request_timeout: Option<Duration>,
 }
 
 /// requestId → (代际号, 取消发送端)
@@ -443,6 +479,11 @@ impl Drop for StreamRegistration {
 }
 
 /// 登记一个进行中的请求，返回取消信号与登记守卫（守卫存活期间请求可被取消）
+///
+/// # 已知边界（有意保留）
+/// - 同一 `request_id` 重复登记：新登记覆盖旧发送端，旧信号再也收不到取消（旧守卫 drop 不会误删新登记）
+/// - 先 `cancel_stream` 后 `register_stream`：取消落空（返回 false），不会预先标记；
+///   调用方须保证先登记再让前端拿到 requestId
 pub fn register_stream(request_id: &str) -> (CancelSignal, StreamRegistration) {
     let (tx, rx) = watch::channel(false);
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -505,6 +546,29 @@ async fn or_cancel<T>(
 /// let text = stream_chat(&target, "sys", "user", &ChatOptions::default(), &mut |c| print!("{c}")).await?;
 /// ```
 pub async fn stream_chat(
+    target: &ChatTarget,
+    system_prompt: &str,
+    user_prompt: &str,
+    opts: &ChatOptions,
+    on_chunk: &mut (dyn FnMut(&str) + Send),
+) -> Result<String, AiError> {
+    stream_chat_with(
+        http_client(),
+        None,
+        target,
+        system_prompt,
+        user_prompt,
+        opts,
+        on_chunk,
+    )
+    .await
+}
+
+/// [`stream_chat`] 的可注入版本：`client` 可换成无代理客户端（测试用），
+/// `relay_base` 覆盖 Claude 中转地址（缺省读 `CLAUDE_RELAY_URL` 配置）
+async fn stream_chat_with(
+    client: &reqwest::Client,
+    relay_base: Option<&str>,
     target: &ChatTarget,
     system_prompt: &str,
     user_prompt: &str,
@@ -594,11 +658,23 @@ pub async fn stream_chat(
                 user_prompt,
                 opts.response_format.is_some(),
             );
-            (format!("{}/v1/chat", claude_relay_url()), body)
+            (
+                format!(
+                    "{}/v1/chat",
+                    relay_base
+                        .map_or_else(claude_relay_url, |b| b.trim_end_matches('/').to_string())
+                ),
+                body,
+            )
         }
     };
 
-    let client = http_client();
+    let request_timeout = opts
+        .request_timeout
+        .unwrap_or_else(|| provider.request_timeout());
+    let first_token_timeout = opts
+        .first_token_timeout
+        .unwrap_or_else(|| provider.first_token_timeout());
 
     // 首块到达前可重试：建连失败 / 可重试状态码 / 首字看门狗超时都算"流未开始"。
     // 拿到首个响应字节后不再重试，避免重复输出
@@ -608,7 +684,7 @@ pub async fn stream_chat(
             attempt += 1;
             let request = client
                 .post(&url)
-                .timeout(provider.request_timeout())
+                .timeout(request_timeout)
                 .headers(headers.clone())
                 .json(&body)
                 .send();
@@ -653,7 +729,7 @@ pub async fn stream_chat(
 
             // 首字看门狗：等首个响应字节，超时 / 流即报错 / 空流都判这次尝试失败
             let mut s = response.bytes_stream();
-            let first = tokio::time::timeout(provider.first_token_timeout(), s.next());
+            let first = tokio::time::timeout(first_token_timeout, s.next());
             match or_cancel(cancel, first).await? {
                 Ok(Some(Ok(bytes))) => break (s, bytes),
                 _ => {
@@ -663,7 +739,7 @@ pub async fn stream_chat(
                     }
                     return Err(AiError::Failed(format!(
                         "首响应超时或为空（{}s 内无数据）",
-                        provider.first_token_timeout().as_secs()
+                        first_token_timeout.as_secs()
                     )));
                 }
             }
@@ -672,7 +748,7 @@ pub async fn stream_chat(
 
     // 消费流：先吃掉看门狗已取到的首块，再继续读后续
     let mut full = String::new();
-    let mut buffer = String::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut pending = Some(first_bytes);
     loop {
         let bytes = match pending.take() {
@@ -683,14 +759,20 @@ pub async fn stream_chat(
                 None => break,
             },
         };
-        buffer.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(line_end) = buffer.find('\n') {
-            let line = buffer[..line_end].trim().to_string();
-            buffer = buffer[line_end + 1..].to_string();
+        // 按字节缓冲、按行再解码：多字节字符可能被切在两个网络块之间
+        buffer.extend_from_slice(&bytes);
+        while let Some(line_end) = buffer.iter().position(|b| *b == b'\n') {
+            let line = String::from_utf8_lossy(&buffer[..line_end])
+                .trim()
+                .to_string();
+            buffer.drain(..=line_end);
             if let Some(err) = extract_stream_error(&line) {
                 return Err(AiError::Failed(err));
             }
             if let Some(content) = extract_delta_content(&line) {
+                if cancel.is_cancelled() {
+                    return Err(AiError::Cancelled);
+                }
                 on_chunk(&content);
                 full.push_str(&content);
             }
@@ -753,6 +835,7 @@ pub async fn stream_ai_analysis(
     let opts = ChatOptions {
         response_format: request.response_format.clone(),
         cancel: CancelSignal::never(),
+        ..ChatOptions::default()
     };
     let mut on_chunk = |c: &str| {
         let _ = on_event.send(AiStreamEvent {
@@ -1126,13 +1209,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// 读完一个 HTTP 请求（头 + Content-Length 指定的体）
-    async fn read_request(sock: &mut tokio::net::TcpStream) {
+    async fn read_request(sock: &mut tokio::net::TcpStream) -> Vec<u8> {
         let mut buf: Vec<u8> = Vec::new();
         let mut tmp = [0u8; 4096];
         loop {
             let n = sock.read(&mut tmp).await.unwrap_or(0);
             if n == 0 {
-                return;
+                return buf;
             }
             buf.extend_from_slice(&tmp[..n]);
             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -1143,7 +1226,7 @@ mod tests {
                     .and_then(|v| v.trim().parse::<usize>().ok())
                     .unwrap_or(0);
                 if buf.len() >= pos + 4 + len {
-                    return;
+                    return buf;
                 }
             }
         }
@@ -1199,7 +1282,7 @@ mod tests {
         let base = mock_endpoint(vec![(sse(&["你", "好"]), false)]).await;
         let mut got: Vec<String> = Vec::new();
         let mut on = |c: &str| got.push(c.to_string());
-        let r = stream_chat(
+        let r = chat(
             &custom(&base),
             "sys",
             "user",
@@ -1220,7 +1303,7 @@ mod tests {
         );
         let base = mock_endpoint(vec![(resp, false)]).await;
         let mut on = |_: &str| {};
-        let r = stream_chat(&custom(&base), "s", "u", &ChatOptions::default(), &mut on).await;
+        let r = chat(&custom(&base), "s", "u", &ChatOptions::default(), &mut on).await;
         assert_eq!(r, Err(AiError::Failed("bad req".to_string())));
     }
 
@@ -1230,7 +1313,7 @@ mod tests {
             "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
         let base = mock_endpoint(vec![(busy.to_string(), false), (sse(&["ok"]), false)]).await;
         let mut on = |_: &str| {};
-        let r = stream_chat(&custom(&base), "s", "u", &ChatOptions::default(), &mut on).await;
+        let r = chat(&custom(&base), "s", "u", &ChatOptions::default(), &mut on).await;
         assert_eq!(r, Ok("ok".to_string()));
     }
 
@@ -1239,11 +1322,11 @@ mod tests {
         let mut on = |_: &str| {};
         let mut t = custom("");
         t.base_url = None;
-        let r = stream_chat(&t, "s", "u", &ChatOptions::default(), &mut on).await;
+        let r = chat(&t, "s", "u", &ChatOptions::default(), &mut on).await;
         assert_eq!(r, Err(AiError::Failed("未填写接入点地址".to_string())));
         let mut t = custom("http://127.0.0.1:9/v1");
         t.model = "  ".to_string();
-        let r = stream_chat(&t, "s", "u", &ChatOptions::default(), &mut on).await;
+        let r = chat(&t, "s", "u", &ChatOptions::default(), &mut on).await;
         assert_eq!(r, Err(AiError::Failed("未填写模型名".to_string())));
     }
 
@@ -1255,6 +1338,7 @@ mod tests {
         let opts = ChatOptions {
             response_format: None,
             cancel,
+            ..ChatOptions::default()
         };
         let mut got = String::new();
         let mut on = |c: &str| {
@@ -1263,7 +1347,7 @@ mod tests {
         };
         let r = tokio::time::timeout(
             Duration::from_secs(5),
-            stream_chat(&custom(&base), "s", "u", &opts, &mut on),
+            chat(&custom(&base), "s", "u", &opts, &mut on),
         )
         .await
         .expect("取消后应在 5 秒内返回");
@@ -1314,5 +1398,374 @@ mod tests {
         assert_eq!(r, Ok(()));
         assert_eq!(AiError::Failed("m".into()).message(), "m");
         assert_eq!(AiError::Cancelled.message(), "");
+    }
+
+    // ═════ 无代理客户端 + 脚本化假接入点 ═════
+
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    /// 测试用客户端：不读 HTTP(S)_PROXY，请求不会离开本机
+    fn test_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    async fn chat(
+        target: &ChatTarget,
+        system_prompt: &str,
+        user_prompt: &str,
+        opts: &ChatOptions,
+        on_chunk: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<String, AiError> {
+        stream_chat_with(
+            &test_client(),
+            None,
+            target,
+            system_prompt,
+            user_prompt,
+            opts,
+            on_chunk,
+        )
+        .await
+    }
+
+    /// 连接脚本的一步
+    enum Act {
+        Write(Vec<u8>),
+        Sleep(u64),
+        /// 挂住连接（模拟流未结束）
+        Hold,
+    }
+
+    fn w(s: &str) -> Act {
+        Act::Write(s.as_bytes().to_vec())
+    }
+
+    struct Mock {
+        /// `http://127.0.0.1:<port>`（无 `/v1`）
+        root: String,
+        /// 已接受的连接数
+        count: Arc<AtomicUsize>,
+        /// 每个连接收到的原始请求
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Mock {
+        fn attempts(&self) -> usize {
+            self.count.load(Ordering::SeqCst)
+        }
+        fn v1(&self) -> String {
+            format!("{}/v1", self.root)
+        }
+    }
+
+    /// 脚本化假接入点：第 i 个连接执行第 i 段脚本（读完请求后），脚本跑完即断开；
+    /// 超出脚本数量的连接立即断开（但会计数）
+    async fn mock_script(scripts: Vec<Vec<Act>>) -> Mock {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let count = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (c, r) = (count.clone(), requests.clone());
+        tokio::spawn(async move {
+            let mut scripts = scripts.into_iter();
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                c.fetch_add(1, Ordering::SeqCst);
+                let script = scripts.next().unwrap_or_default();
+                let r = r.clone();
+                tokio::spawn(async move {
+                    let _ = sock.set_nodelay(true);
+                    let req = read_request(&mut sock).await;
+                    r.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&req).to_string());
+                    for act in script {
+                        match act {
+                            Act::Write(b) => {
+                                let _ = sock.write_all(&b).await;
+                                let _ = sock.flush().await;
+                            }
+                            Act::Sleep(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                            Act::Hold => tokio::time::sleep(Duration::from_secs(30)).await,
+                        }
+                    }
+                });
+            }
+        });
+        Mock {
+            root: format!("http://127.0.0.1:{port}"),
+            count,
+            requests,
+        }
+    }
+
+    fn collect() -> (Arc<Mutex<String>>, impl FnMut(&str) + Send) {
+        let got = Arc::new(Mutex::new(String::new()));
+        let g = got.clone();
+        (got, move |c: &str| g.lock().unwrap().push_str(c))
+    }
+
+    #[tokio::test]
+    async fn first_token_watchdog_should_fire_with_injected_timeout() {
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n";
+        let m = mock_script(vec![vec![w(head), Act::Hold], vec![w(head), Act::Hold]]).await;
+        let opts = ChatOptions {
+            first_token_timeout: Some(Duration::from_secs(1)),
+            ..ChatOptions::default()
+        };
+        let mut on = |_: &str| {};
+        let r = chat(&custom(&m.v1()), "s", "u", &opts, &mut on).await;
+        assert_eq!(
+            r,
+            Err(AiError::Failed(
+                "首响应超时或为空（1s 内无数据）".to_string()
+            ))
+        );
+        assert_eq!(m.attempts(), 2, "看门狗超时按 MAX_ATTEMPTS 重试一次");
+    }
+
+    #[tokio::test]
+    async fn total_timeout_should_fire_before_headers() {
+        let m = mock_script(vec![vec![Act::Hold], vec![Act::Hold]]).await;
+        let opts = ChatOptions {
+            request_timeout: Some(Duration::from_millis(300)),
+            ..ChatOptions::default()
+        };
+        let mut on = |_: &str| {};
+        let r = chat(&custom(&m.v1()), "s", "u", &opts, &mut on).await;
+        match r {
+            Err(AiError::Failed(m)) => assert!(m.starts_with("HTTP request failed"), "{m}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(m.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn total_timeout_should_fire_mid_stream_without_retry() {
+        let first = format!("{SSE_HEAD}{}", sse_line("a"));
+        let m = mock_script(vec![vec![w(&first), Act::Hold]]).await;
+        let opts = ChatOptions {
+            request_timeout: Some(Duration::from_millis(500)),
+            ..ChatOptions::default()
+        };
+        let (got, mut on) = collect();
+        let r = chat(&custom(&m.v1()), "s", "u", &opts, &mut on).await;
+        match r {
+            Err(AiError::Failed(m)) => assert!(m.starts_with("Stream error"), "{m}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(*got.lock().unwrap(), "a");
+        assert_eq!(m.attempts(), 1);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_should_not_retry_after_first_byte() {
+        // 分块编码只发一个完整块就断连：对端异常中断，响应体读取报错
+        let line = sse_line("x");
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{line}\r\n",
+            line.len()
+        );
+        let m = mock_script(vec![vec![w(&resp)], vec![w(&sse(&["dup"]))]]).await;
+        let (got, mut on) = collect();
+        let r = chat(&custom(&m.v1()), "s", "u", &ChatOptions::default(), &mut on).await;
+        match r {
+            Err(AiError::Failed(m)) => assert!(m.starts_with("Stream error"), "{m}"),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(*got.lock().unwrap(), "x");
+        assert_eq!(m.attempts(), 1, "首字节后不得重试");
+    }
+
+    #[tokio::test]
+    async fn stream_chat_should_reassemble_lines_and_utf8_split_across_writes() {
+        let full = format!(
+            "{SSE_HEAD}{}{}data: [DONE]\n\n",
+            sse_line("你好"),
+            sse_line("!")
+        );
+        let bytes = full.as_bytes();
+        let find = |needle: &str| {
+            full.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
+        // 切点：行内 JSON 中间；「好」的第 1 个字节之后（字符被劈开）
+        let cut1 = find("ces\"");
+        let cut2 = find("好") + 1;
+        let acts = vec![
+            Act::Write(bytes[..cut1].to_vec()),
+            Act::Sleep(40),
+            Act::Write(bytes[cut1..cut2].to_vec()),
+            Act::Sleep(40),
+            Act::Write(bytes[cut2..].to_vec()),
+        ];
+        let m = mock_script(vec![acts]).await;
+        let mut got: Vec<String> = Vec::new();
+        let mut on = |c: &str| got.push(c.to_string());
+        let r = chat(&custom(&m.v1()), "s", "u", &ChatOptions::default(), &mut on).await;
+        assert_eq!(r, Ok("你好!".to_string()));
+        assert_eq!(got, vec!["你好".to_string(), "!".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn stream_chat_should_surface_in_stream_error() {
+        let body = format!(
+            "{SSE_HEAD}{}data: {{\"error\":{{\"message\":\"relay boom\"}}}}\n\n",
+            sse_line("a")
+        );
+        let m = mock_script(vec![vec![w(&body)]]).await;
+        let (got, mut on) = collect();
+        let r = chat(&custom(&m.v1()), "s", "u", &ChatOptions::default(), &mut on).await;
+        assert_eq!(r, Err(AiError::Failed("relay boom".to_string())));
+        assert_eq!(*got.lock().unwrap(), "a");
+    }
+
+    #[tokio::test]
+    async fn relay_429_should_not_be_retried() {
+        let body = r#"{"error":{"message":"rate limited"}}"#;
+        let resp = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let m = mock_script(vec![vec![w(&resp)], vec![w(&sse(&["dup"]))]]).await;
+        let target = ChatTarget {
+            provider: Provider::Claude,
+            model: "m".to_string(),
+            api_key: None,
+            base_url: None,
+        };
+        let mut on = |_: &str| {};
+        let r = stream_chat_with(
+            &test_client(),
+            Some(&m.root),
+            &target,
+            "s",
+            "u",
+            &ChatOptions::default(),
+            &mut on,
+        )
+        .await;
+        assert_eq!(r, Err(AiError::Failed("rate limited".to_string())));
+        assert_eq!(m.attempts(), 1, "中转 429 不重试");
+        assert!(m.requests.lock().unwrap()[0].starts_with("POST /v1/chat "));
+    }
+
+    #[tokio::test]
+    async fn response_format_rejection_should_resend_once_without_field() {
+        let body = r#"{"error":{"message":"unknown field response_format"}}"#;
+        let resp = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let m = mock_script(vec![vec![w(&resp)], vec![w(&sse(&["ok"]))]]).await;
+        let opts = ChatOptions {
+            response_format: Some("json_object".to_string()),
+            ..ChatOptions::default()
+        };
+        let mut on = |_: &str| {};
+        let r = chat(&custom(&m.v1()), "s", "u", &opts, &mut on).await;
+        assert_eq!(r, Ok("ok".to_string()));
+        assert_eq!(m.attempts(), 2);
+        let reqs = m.requests.lock().unwrap();
+        assert!(reqs[0].contains("response_format"));
+        assert!(!reqs[1].contains("response_format"));
+    }
+
+    #[tokio::test]
+    async fn cancel_during_backoff_should_return_promptly_and_unregister() {
+        let busy =
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+        let m = mock_script(vec![vec![w(busy)], vec![w(&sse(&["late"]))]]).await;
+        let (cancel, reg) = register_stream("t-cancel-backoff");
+        let opts = ChatOptions {
+            cancel,
+            ..ChatOptions::default()
+        };
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            cancel_stream("t-cancel-backoff");
+        });
+        let started = Instant::now();
+        let mut on = |_: &str| {};
+        let r = chat(&custom(&m.v1()), "s", "u", &opts, &mut on).await;
+        assert_eq!(r, Err(AiError::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_millis(700),
+            "应在退避（800ms）结束前返回"
+        );
+        assert_eq!(m.attempts(), 1, "取消后不得再发请求");
+        drop(reg);
+        assert!(!cancel_stream("t-cancel-backoff"), "登记应已注销");
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_for_next_bytes_should_return_promptly() {
+        let first = format!("{SSE_HEAD}{}", sse_line("a"));
+        let m = mock_script(vec![vec![w(&first), Act::Hold]]).await;
+        let (cancel, reg) = register_stream("t-cancel-wait");
+        let opts = ChatOptions {
+            cancel,
+            ..ChatOptions::default()
+        };
+        tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel_stream("t-cancel-wait");
+        });
+        let started = Instant::now();
+        let (got, mut on) = collect();
+        let r = chat(&custom(&m.v1()), "s", "u", &opts, &mut on).await;
+        assert_eq!(r, Err(AiError::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(*got.lock().unwrap(), "a");
+        drop(reg);
+        assert!(!cancel_stream("t-cancel-wait"), "登记应已注销");
+    }
+
+    #[tokio::test]
+    async fn cancel_should_stop_remaining_lines_of_the_same_batch() {
+        // 三块在同一个网络批次里到达；第一块回调里取消后，后两块不得再回调
+        let m = mock_script(vec![vec![w(&sse(&["a", "b", "c"]))]]).await;
+        let (cancel, _reg) = register_stream("t-cancel-batch");
+        let opts = ChatOptions {
+            cancel,
+            ..ChatOptions::default()
+        };
+        let mut got = String::new();
+        let mut on = |c: &str| {
+            got.push_str(c);
+            cancel_stream("t-cancel-batch");
+        };
+        let r = chat(&custom(&m.v1()), "s", "u", &opts, &mut on).await;
+        assert_eq!(r, Err(AiError::Cancelled));
+        assert_eq!(got, "a");
+    }
+
+    #[test]
+    fn debug_output_should_redact_api_key() {
+        let t = ChatTarget {
+            provider: Provider::Custom,
+            model: "m".to_string(),
+            api_key: Some("sk-very-secret".to_string()),
+            base_url: Some("http://127.0.0.1/v1".to_string()),
+        };
+        let s = format!("{t:?}");
+        assert!(!s.contains("sk-very-secret"), "{s}");
+        assert!(s.contains("<redacted>"), "{s}");
+        let req = AiStreamRequest {
+            prompt: "p".to_string(),
+            system_prompt: None,
+            model: None,
+            api_key: Some("sk-very-secret".to_string()),
+            response_format: None,
+            provider: None,
+            base_url: None,
+        };
+        let s = format!("{req:?}");
+        assert!(!s.contains("sk-very-secret"), "{s}");
+        assert!(s.contains("<redacted>"), "{s}");
     }
 }
