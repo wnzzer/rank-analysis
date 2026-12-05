@@ -8,7 +8,9 @@
 //! - `io`：生产 IO 后端
 //! - `parity`：与 TS 黄金逐字对拍（子项目 2 删除）
 
+pub mod cache;
 pub mod grounding;
+pub mod io;
 pub mod parity;
 pub mod prompt;
 
@@ -282,6 +284,9 @@ async fn run_review_with_data(
     let input = from_lcu(&game, slim.as_ref(), &names, game.queried_puuid());
     let analysis = analyze_with_data(&input, AI_REVIEW_FIXES, data);
     if analysis.snapshot.players.is_empty() {
+        if cancel.is_cancelled() {
+            return;
+        }
         let _ = emit(ReviewEvent::Cards {
             cards: None,
             status,
@@ -912,6 +917,16 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_game_without_players_emits_nothing() {
+        let game = serde_json::json!({ "gameId": 1, "gameDuration": 1800, "mapId": 11, "queueId": 420, "gameMode": "CLASSIC" });
+        let b = Fake::new(None, TimelineStatus::Unavailable, OUT);
+        let (cancel, _reg) = crate::command::ai::register_stream("t-cancel-no-players");
+        crate::command::ai::cancel_stream("t-cancel-no-players");
+        let events = run(&request(game, ReviewModeArg::Overview, None), &b, &cancel).await;
+        assert!(events.is_empty(), "{:?}", kinds(&events));
     }
 
     #[tokio::test]
