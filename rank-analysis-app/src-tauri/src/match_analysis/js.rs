@@ -247,6 +247,38 @@ pub fn js_trim(s: &str) -> &str {
     s.trim_matches(js_is_space)
 }
 
+/// JS `String(x)`：模板字符串 `${x}` 与 `JSON.stringify` 的数字写法（最短往返位数；
+/// `|x| ≥ 1e21` 与 `0 < |x| < 1e-6` 用科学计数法；`-0` 写 `0`）
+///
+/// # 示例
+/// ```
+/// use rank_analysis_lib::match_analysis::js::js_num_string;
+/// assert_eq!(js_num_string(7.0), "7");
+/// assert_eq!(js_num_string(1e-7), "1e-7");
+/// assert_eq!(js_num_string(1e21), "1e+21");
+/// ```
+pub fn js_num_string(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".to_string();
+    }
+    if x == 0.0 {
+        return "0".to_string();
+    }
+    let a = x.abs();
+    if a.is_infinite() || a >= 1e21 {
+        return js_number_to_string(x);
+    }
+    if a < 1e-6 {
+        return format!("{x:e}");
+    }
+    format!("{x}")
+}
+
+/// JS `String.prototype.length`（UTF-16 码元数）
+pub fn u16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,5 +517,39 @@ mod tests {
             let m = (rng.below(2_000_000_000) as f64 - 1e9) / 1e5;
             assert_fast_eq_exact(m, 4);
         }
+    }
+
+    #[test]
+    fn js_num_string_matches_js_string_conversion() {
+        for (x, s) in [
+            (2.5, "2.5"),
+            (7.0, "7"),
+            (-0.0, "0"),
+            (0.0, "0"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (3045.0, "3045"),
+            (-1209.4, "-1209.4"),
+            (1e21, "1e+21"),
+            (1.5e22, "1.5e+22"),
+            (1e20, "100000000000000000000"),
+            (0.000001, "0.000001"),
+            (1e-7, "1e-7"),
+            (-1.5e-7, "-1.5e-7"),
+            (5e-324, "5e-324"),
+            (f64::INFINITY, "Infinity"),
+            (f64::NEG_INFINITY, "-Infinity"),
+            (f64::NAN, "NaN"),
+        ] {
+            assert_eq!(js_num_string(x), s, "x={x}");
+        }
+    }
+
+    #[test]
+    fn js_trim_and_u16_len_follow_js() {
+        assert_eq!(js_trim(" \t\u{a0}\u{3000}\u{feff}中\u{2028}"), "中");
+        assert_eq!(js_trim("\u{85}x\u{85}"), "\u{85}x\u{85}");
+        assert!(js_is_space('\u{feff}') && !js_is_space('\u{85}'));
+        assert_eq!(u16_len("ab中"), 3);
+        assert_eq!(u16_len("😀"), 2);
     }
 }
