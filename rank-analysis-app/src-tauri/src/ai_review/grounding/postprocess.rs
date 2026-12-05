@@ -167,7 +167,7 @@ pub fn dedupe_section_mentions(markdown: &str) -> String {
             continue;
         }
         if in_person {
-            if let Some(m) = PLAYER_ID_PATTERN.find(line).ok().flatten() {
+            if let Some(m) = re_captures_at(&PLAYER_ID_PATTERN, line, 0).and_then(|c| c.get(0)) {
                 if !seen.insert(m.as_str().to_string()) {
                     continue;
                 }
@@ -275,6 +275,7 @@ pub fn strip_score_jargon(markdown: &str) -> String {
 /// 卡片引用（TS `CITATION_TOKEN = /\[([LDISVFT]\d+)\]/g`）
 static CITATION_TOKEN: LazyLock<Regex> = LazyLock::new(|| js_re(r"\[([LDISVFT]\d+)\]"));
 /// 带空格 / 小写的卡片引用（TS `LOOSE_CITATION`）
+/// 注：TS 导出的 `BOGUS_TAG`（全局纯字母标记，评测指标共用）本任务未移植；3b-2 迁 ai-eval 指标时再加（Minor 4）
 static LOOSE_CITATION: LazyLock<Regex> = LazyLock::new(|| js_re(r"\[\s*([A-Za-z])(\d+)\s*\]"));
 /// 行首的纯字母标记（TS `BOGUS_TAG_LINE_START`，`m` 标志：行首还包括 `\r` / U+2028 / U+2029 之后）
 static BOGUS_TAG_LINE_START: LazyLock<Regex> = LazyLock::new(|| {
@@ -341,7 +342,8 @@ pub fn time_tokens(s: &str) -> Vec<&str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CitationSegment<'a> {
     pub id: &'a str,
-    /// `[ID]` 在句中的起始字节下标
+    /// `[ID]` 在句中的起始**字节**下标。TS 是 UTF-16 码元下标；二者只在本模块内部切片时一致使用，
+    /// 对拍或跨语言传递下标前必须换算（Minor 3，Task 8 对拍不比较该字段）
     pub index: usize,
     /// `[ID]` 起到下一个引用前；首个引用之前的文字并入第一段
     pub segment: &'a str,
@@ -538,6 +540,43 @@ mod tests {
     fn normalize_treats_cr_and_line_separator_as_line_start() {
         assert_eq!(normalize_citations("a\r  [TS] b"), "a\r  b");
         assert_eq!(normalize_citations("a\u{2028}[TS] b"), "a\u{2028}b");
+    }
+
+    // ── 回溯上限（fancy-regex 默认 1M，长空白会让 `[ \t]*\[…` 超限；JS 无上限）──
+
+    #[test]
+    fn normalize_survives_long_whitespace_runs_like_js() {
+        for ws in [" ", "\t"] {
+            for n in [1415, 10_000] {
+                let lead = ws.repeat(n);
+                let start = std::time::Instant::now();
+                let out = normalize_citations(&format!("{lead}x [TS] y"));
+                eprintln!("{n} x {ws:?}: {:?}", start.elapsed());
+                // JS: BOGUS_TAG_INLINE 吃掉标签及其前导空白，得到 `lead + "x" + " y"`
+                assert_eq!(out, format!("{lead}x y"));
+            }
+        }
+    }
+
+    #[test]
+    fn normalize_later_tags_still_removed_after_long_whitespace_run() {
+        let lead = " ".repeat(10_000);
+        let out = normalize_citations(&format!("{lead}x [TS] y\n第二行 [ ab ] z [d3]"));
+        assert_eq!(out, format!("{lead}x y\n第二行 z [D3]"));
+    }
+
+    #[test]
+    fn replace_all_continues_past_an_erroring_start_position() {
+        // 上限压到极低时某些起点会出错；出错的起点被跳过，后面的匹配仍替换（不整体中止）
+        let re = fancy_regex::RegexBuilder::new(&crate::ai_review::grounding::js_pattern(
+            r"[ \t]*\[\s*[A-Za-z]{1,4}\s*\](?!\()",
+        ))
+        .backtrack_limit(50)
+        .build()
+        .unwrap();
+        let s = format!("{}x [TS] y [ab] z", " ".repeat(200));
+        let out = crate::ai_review::grounding::re_replace_all(&re, &s, |_| String::new());
+        assert!(!out.contains("[ab]"), "{out}");
     }
 
     // ── resectionByLabels ──

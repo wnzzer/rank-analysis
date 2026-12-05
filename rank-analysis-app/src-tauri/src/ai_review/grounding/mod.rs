@@ -56,25 +56,69 @@ pub(crate) fn js_pattern(pattern: &str) -> String {
     out
 }
 
+/// 回溯步数上限。fancy-regex 默认 1M，`[ \t]*\[…` 这类模式遇到上千个连续空白就会二次回溯超限
+/// （1415 个空格即超），而 JS 没有上限。2 亿步可覆盖约 1 万个连续空白（约 5 千万步）。
+/// 超限不 panic（release 为 panic=abort，会让整个 app 崩溃），按「无匹配」降级并告警。
+pub(crate) const BACKTRACK_LIMIT: usize = 200_000_000;
+
 /// 编译一个 JS 写法的模式；模式写死在源码里，编译失败即代码错误
 pub(crate) fn js_re(pattern: &str) -> Regex {
-    Regex::new(&js_pattern(pattern)).unwrap_or_else(|e| panic!("正则 {pattern} 无效: {e}"))
+    fancy_regex::RegexBuilder::new(&js_pattern(pattern))
+        .backtrack_limit(BACKTRACK_LIMIT)
+        .build()
+        .unwrap_or_else(|e| panic!("正则 {pattern} 无效: {e}"))
 }
 
-/// `re.test(s)`；回溯超限按不匹配（JS 无此限制，只在病态输入上出现）
-pub(crate) fn re_is_match(re: &Regex, s: &str) -> bool {
-    re.is_match(s).unwrap_or(false)
-}
-
-/// 从字节位置 `pos` 起找第一处匹配（后顾断言能看到 `pos` 之前的文本，同 JS `lastIndex`）
-pub(crate) fn re_captures_at<'t>(re: &Regex, s: &'t str, pos: usize) -> Option<Captures<'t>> {
-    if pos > s.len() {
-        return None;
+/// 匹配出错（回溯超限）时只告警一次，且只记录模式、不记录文本（文本含玩家数据）
+fn warn_regex_error(re: &Regex, e: &fancy_regex::Error) {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!(
+            "ai_review 正则匹配出错，按无匹配降级: pattern={} err={e}",
+            re.as_str()
+        );
     }
-    re.captures_from_pos(s, pos).ok().flatten()
 }
 
-/// JS `s.replace(/…/g, fn)`：自左向右、互不重叠；空匹配后前进一个字符
+/// `re.test(s)`；回溯超限按不匹配并告警（JS 无此限制，只在极端病态输入上出现）
+pub(crate) fn re_is_match(re: &Regex, s: &str) -> bool {
+    match re.is_match(s) {
+        Ok(b) => b,
+        Err(e) => {
+            warn_regex_error(re, &e);
+            false
+        }
+    }
+}
+
+/// 从字节位置 `pos` 起找第一处匹配（后顾断言能看到 `pos` 之前的文本，同 JS `lastIndex`）；
+/// 出错与无匹配区分开：`Err` 表示该起点之后的搜索被放弃（回溯超限）
+fn re_try_at<'t>(
+    re: &Regex,
+    s: &'t str,
+    pos: usize,
+) -> Result<Option<Captures<'t>>, Box<fancy_regex::Error>> {
+    if pos > s.len() {
+        return Ok(None);
+    }
+    re.captures_from_pos(s, pos).map_err(Box::new)
+}
+
+/// 从字节位置 `pos` 起找第一处匹配；回溯超限按无匹配并告警
+pub(crate) fn re_captures_at<'t>(re: &Regex, s: &'t str, pos: usize) -> Option<Captures<'t>> {
+    match re_try_at(re, s, pos) {
+        Ok(c) => c,
+        Err(e) => {
+            warn_regex_error(re, &e);
+            None
+        }
+    }
+}
+
+/// JS `s.replace(/…/g, fn)`：自左向右、互不重叠；空匹配后前进一个字符。
+///
+/// 某起点回溯超限时不中止整个替换：该起点视为无匹配，从下一个字符继续找（后面的匹配仍会被替换，
+/// 只有该起点上的那一处可能漏掉）。
 pub(crate) fn re_replace_all(
     re: &Regex,
     s: &str,
@@ -83,7 +127,21 @@ pub(crate) fn re_replace_all(
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     let mut pos = 0;
-    while let Some(caps) = re_captures_at(re, s, pos) {
+    loop {
+        let caps = match re_try_at(re, s, pos) {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => {
+                warn_regex_error(re, &e);
+                match s.get(pos..).and_then(|t| t.chars().next()) {
+                    Some(c) => {
+                        pos += c.len_utf8();
+                        continue;
+                    }
+                    None => break,
+                }
+            }
+        };
         let m = caps.get(0).expect("整体匹配必在");
         out.push_str(&s[last..m.start()]);
         out.push_str(&f(&caps));
