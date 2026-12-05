@@ -9,4 +9,10 @@
 //! - `parity`：与 TS 黄金逐字对拍（子项目 2 删除）
 
 pub mod grounding;
+pub mod parity;
 pub mod prompt;
+
+use crate::match_analysis::Fixes;
+
+/// AI 复盘的评分修复开关：本期 `NONE`（与 TS 复盘页同口径，计划决定 1）；子项目 2 切评分时改为 `ALL`
+pub const AI_REVIEW_FIXES: Fixes = Fixes::NONE;

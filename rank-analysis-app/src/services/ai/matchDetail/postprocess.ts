@@ -7,6 +7,8 @@
  * 关键证据章节不去重（复述数字属正常）。纯函数，流式中途的不完整 markdown 也安全。
  */
 
+import { stripMisattributedSentences, type MisattributionMaterial } from './misattribution'
+
 /** 人物章节标题（出现顺序即保留优先级） */
 const PERSON_SECTIONS = ['谁尽力了', '谁要背锅', '谁被打爆 / 被连累', '谁被打爆']
 
@@ -396,4 +398,47 @@ export function stripInvalidCitations(markdown: string, validIds: Set<string>): 
     if (joined) out.push(prefix + joined)
   }
   return out.join('\n')
+}
+
+/**
+ * 清洗选项（与 Rust ai_review::grounding::CleanContext 同义）
+ * @property verdicts - 整局复盘名册；传入时按 label 重排人物章节
+ * @property allowedNumbers - 材料数字白名单；非空时剔除含材料外数字的句子
+ * @property cards - 模型可见的时间线卡片；非空时规整 / 修复 / 剔除无效引用
+ * @property entityFacts - 玩家身份与指标；传入时剔除张冠李戴的句子
+ */
+export interface CleanOptions {
+  verdicts?: SectionVerdict[]
+  allowedNumbers?: Set<number>
+  cards?: Array<{ id: string; text: string }>
+  entityFacts?: MisattributionMaterial
+}
+
+/**
+ * 清洗模型输出：评分黑话 → 引用规范化 / 修复 / 剔除 → 张冠李戴 → 材料外数字 → 章节重排 → 去重。
+ * 原 renderAnalysisReport 的清洗段原样抽出；AI 复盘的生产清洗已在 Rust（ai_review::grounding::clean_report），
+ * 这里保留给对局页 AI 分析、ai-eval 与对拍黄金生成（3b-2 / 子项目 2 删除）。
+ * @param markdown - 模型输出（可为流式中间态）
+ * @param opts - 清洗材料；缺省只做黑话剔除与去重
+ * @returns 清洗后的 markdown；空输入返回空串
+ * @example
+ * ```ts
+ * cleanReportMarkdown('- 张三：总分 -0.2。补刀差 39。') // '- 张三：补刀差 39。'
+ * ```
+ */
+export function cleanReportMarkdown(markdown: string, opts: CleanOptions = {}): string {
+  if (!markdown) return ''
+  const plain = stripScoreJargon(markdown)
+  const cited = opts.cards?.length
+    ? stripInvalidCitations(
+        repairCitations(normalizeCitations(plain), opts.cards),
+        new Set(opts.cards.map(c => c.id))
+      )
+    : plain
+  const attributed = opts.entityFacts ? stripMisattributedSentences(cited, opts.entityFacts) : cited
+  const grounded = opts.allowedNumbers?.size
+    ? stripUngroundedSentences(attributed, opts.allowedNumbers)
+    : attributed
+  const sectioned = opts.verdicts?.length ? resectionByLabels(grounded, opts.verdicts) : grounded
+  return dedupeSectionMentions(sectioned)
 }

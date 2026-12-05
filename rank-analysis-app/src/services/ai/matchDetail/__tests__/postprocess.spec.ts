@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { normalizeCitations, repairCitations, resectionByLabels } from '../postprocess'
+import {
+  cleanReportMarkdown,
+  normalizeCitations,
+  repairCitations,
+  resectionByLabels
+} from '../postprocess'
 
 describe('normalizeCitations', () => {
   it('trims inner spaces and uppercases the card prefix', () => {
@@ -294,5 +299,19 @@ describe('stripScoreJargon(评分黑话兜底)', () => {
 
   it('空串原样返回', () => {
     expect(stripScoreJargon('')).toBe('')
+  })
+})
+
+describe('cleanReportMarkdown', () => {
+  it('缺省只剔黑话与去重；空串原样', () => {
+    expect(cleanReportMarkdown('- 张三：总分 -0.2。补刀差 39。')).toBe('- 张三：补刀差 39。')
+    expect(cleanReportMarkdown('')).toBe('')
+  })
+
+  it('按 Rust clean_report 同一顺序生效（重排后去重）', () => {
+    const md = '## 谁尽力了\n- 甲#111：开团机器\n## 谁要背锅\n- 无'
+    expect(cleanReportMarkdown(md, { verdicts: [{ name: '甲#111', label: '犯罪' }] })).toBe(
+      '## 谁尽力了\n- 本局都是混子局，没人称得上扛把子\n## 谁要背锅\n- 甲#111：开团机器\n- 无'
+    )
   })
 })

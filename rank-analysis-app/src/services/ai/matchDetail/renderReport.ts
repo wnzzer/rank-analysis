@@ -11,18 +11,9 @@
  */
 
 import MarkdownIt from 'markdown-it'
-import {
-  dedupeSectionMentions,
-  resectionByLabels,
-  normalizeCitations,
-  repairCitations,
-  stripInvalidCitations,
-  stripScoreJargon,
-  stripUngroundedSentences,
-  type SectionVerdict
-} from './postprocess'
+import { cleanReportMarkdown, type SectionVerdict } from './postprocess'
 import type { TimelineCard } from '../shared/timeline'
-import { stripMisattributedSentences, type MisattributionMaterial } from './misattribution'
+import type { MisattributionMaterial } from './misattribution'
 
 // html:false 阻断 AI/外部数据中夹带 raw HTML（XSS 防线，CSP 之外的纵深防御）
 const md = new MarkdownIt({ html: false, breaks: true, linkify: true })
@@ -80,22 +71,8 @@ export function renderAnalysisReport(
   entityFacts?: MisattributionMaterial
 ): string {
   if (!markdown) return ''
-  // 评分黑话兜底始终生效：材料里没有分数时它什么也不删
-  const plain = stripScoreJargon(markdown)
-  const cited = cards?.length
-    ? stripInvalidCitations(
-        repairCitations(normalizeCitations(plain), cards),
-        new Set(cards.map(c => c.id))
-      )
-    : plain
-  // 张冠李戴：数字在材料里存在但属于别人，白名单拦不住，按「数字属于谁」逐句核对
-  const attributed = entityFacts ? stripMisattributedSentences(cited, entityFacts) : cited
-  const grounded = allowedNumbers?.size
-    ? stripUngroundedSentences(attributed, allowedNumbers)
-    : attributed
-  const sectioned = verdicts?.length ? resectionByLabels(grounded, verdicts) : grounded
-  // 确定性去重：模型偶发把同一玩家写进两个人物章节，代码层兜底（见 postprocess.ts）
-  return enhance(md.render(dedupeSectionMentions(sectioned)), cards)
+  const cleaned = cleanReportMarkdown(markdown, { verdicts, allowedNumbers, cards, entityFacts })
+  return enhance(md.render(cleaned), cards)
 }
 
 /** DOM 走查：名字加粗 + 数字高亮，仅改文本节点。 */
