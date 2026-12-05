@@ -552,4 +552,24 @@ mod tests {
         assert_eq!(u16_len("ab中"), 3);
         assert_eq!(u16_len("😀"), 2);
     }
+
+    /// serde_json 需开 `float_roundtrip`，否则部分 17 位小数会差 1 ULP，与 JS `JSON.parse` 不一致
+    #[test]
+    fn json_decimals_parse_bit_exact_like_js() {
+        for text in [
+            "1.9696969696969697",
+            "1.3333333333333335",
+            "1.5297619047619047",
+        ] {
+            let want: f64 = text.parse().unwrap();
+            let direct = serde_json::from_str::<f64>(text).unwrap();
+            let value = serde_json::from_str::<serde_json::Value>(text)
+                .unwrap()
+                .as_f64()
+                .unwrap();
+            assert_eq!(direct.to_bits(), want.to_bits(), "{text}");
+            assert_eq!(value.to_bits(), want.to_bits(), "{text}");
+            assert_eq!(js_num_string(direct), text);
+        }
+    }
 }

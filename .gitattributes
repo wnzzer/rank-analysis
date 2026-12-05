@@ -8,6 +8,7 @@
 *.ts text eol=lf
 *.vue text eol=lf
 *.js text eol=lf
+*.snap text eol=lf
 *.json text eol=lf
 
 # Force LF for configuration files

@@ -131,16 +131,11 @@ mod tests {
 
     /// 取 vitest 快照：`exports[\`<名>\`] = \`\n"<内容>"\n\`;`，反转义模板字符串里的 `\\` `\`` `\$`
     fn snap(name: &str) -> String {
-        // 提示词本身不含 CR；Windows 检出（autocrlf）会把 .snap 换成 CRLF，先还原
-        let snap_src = SNAP.replace("\r\n", "\n");
         let key = format!("exports[`无时间线 prompt 逐字基线（d4a10c7） > {name}`] = `\n\"");
-        let start = snap_src
-            .find(&key)
-            .unwrap_or_else(|| panic!("快照缺 {name}"))
-            + key.len();
-        let end = start + snap_src[start..].find("\"\n`;").expect("快照结尾");
+        let start = SNAP.find(&key).unwrap_or_else(|| panic!("快照缺 {name}")) + key.len();
+        let end = start + SNAP[start..].find("\"\n`;").expect("快照结尾");
         let mut out = String::new();
-        let mut chars = snap_src[start..end].chars();
+        let mut chars = SNAP[start..end].chars();
         while let Some(c) = chars.next() {
             if c == '\\' {
                 if let Some(n) = chars.next() {
