@@ -565,10 +565,10 @@ pub async fn stream_chat(
 }
 
 /// [`stream_chat`] 的可注入版本：`client` 可换成无代理客户端（测试用），
-/// `relay_base` 覆盖 Claude 中转地址（缺省读 `CLAUDE_RELAY_URL` 配置）
+/// `relay` 为 `(中转地址, 设备 ID)`，覆盖 Claude 中转的两项来源（缺省读 `CLAUDE_RELAY_URL` 配置与本机设备 ID）
 async fn stream_chat_with(
     client: &reqwest::Client,
-    relay_base: Option<&str>,
+    relay: Option<(&str, &str)>,
     target: &ChatTarget,
     system_prompt: &str,
     user_prompt: &str,
@@ -633,8 +633,12 @@ async fn stream_chat_with(
         Provider::Claude => {
             headers.insert(
                 "X-Device-ID",
-                HeaderValue::from_str(&crate::observability::current_device_id())
-                    .map_err(|e| AiError::Rejected(format!("Invalid device ID: {}", e)))?,
+                HeaderValue::from_str(
+                    &relay.map_or_else(crate::observability::current_device_id, |(_, id)| {
+                        id.to_string()
+                    }),
+                )
+                .map_err(|e| AiError::Rejected(format!("Invalid device ID: {}", e)))?,
             );
             // 用户自带 key 则随请求带给中转（不占内置额度）；留空用中转持有的官方 key
             if let Some(k) = target
@@ -661,8 +665,9 @@ async fn stream_chat_with(
             (
                 format!(
                     "{}/v1/chat",
-                    relay_base
-                        .map_or_else(claude_relay_url, |b| b.trim_end_matches('/').to_string())
+                    relay.map_or_else(claude_relay_url, |(b, _)| b
+                        .trim_end_matches('/')
+                        .to_string())
                 ),
                 body,
             )
@@ -1641,7 +1646,7 @@ mod tests {
         let mut on = |_: &str| {};
         let r = stream_chat_with(
             &test_client(),
-            Some(&m.root),
+            Some((&m.root, "test-device")),
             &target,
             "s",
             "u",
@@ -1651,7 +1656,12 @@ mod tests {
         .await;
         assert_eq!(r, Err(AiError::Failed("rate limited".to_string())));
         assert_eq!(m.attempts(), 1, "中转 429 不重试");
-        assert!(m.requests.lock().unwrap()[0].starts_with("POST /v1/chat "));
+        let req = m.requests.lock().unwrap()[0].clone();
+        assert!(req.starts_with("POST /v1/chat "));
+        assert!(
+            req.to_lowercase().contains("x-device-id: test-device\r\n"),
+            "{req}"
+        );
     }
 
     #[tokio::test]
