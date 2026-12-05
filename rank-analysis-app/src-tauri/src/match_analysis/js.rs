@@ -230,6 +230,23 @@ fn js_number_to_string(x: f64) -> String {
     format!("{mantissa}e{sign}{}", exp.abs())
 }
 
+/// JS 正则 `\s` / `String.prototype.trim` 认的空白：Unicode White_Space 去掉 U+0085、加上 U+FEFF
+pub fn js_is_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
+
+/// JS `String.prototype.trim`
+///
+/// # 示例
+/// ```
+/// use rank_analysis_lib::match_analysis::js::js_trim;
+/// assert_eq!(js_trim("\u{feff} a \u{3000}"), "a");
+/// assert_eq!(js_trim("\u{85}a"), "\u{85}a");
+/// ```
+pub fn js_trim(s: &str) -> &str {
+    s.trim_matches(js_is_space)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

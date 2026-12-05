@@ -1,4 +1,5 @@
 pub mod ai_config;
+pub mod ai_model;
 pub mod automation;
 pub mod bp_decision;
 pub mod cn_patch_notes;
