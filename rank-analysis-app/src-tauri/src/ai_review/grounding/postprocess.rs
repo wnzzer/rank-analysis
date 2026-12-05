@@ -281,9 +281,32 @@ static LOOSE_CITATION: LazyLock<Regex> = LazyLock::new(|| js_re(r"\[\s*([A-Za-z]
 static BOGUS_TAG_LINE_START: LazyLock<Regex> = LazyLock::new(|| {
     js_re("(?m)(?:^|(?<=[\r\u{2028}\u{2029}]))([ \t]*)\\[\\s*[A-Za-z]{1,4}\\s*\\](?!\\()[ \t]*")
 });
-/// 行内的纯字母标记（TS `BOGUS_TAG_INLINE`）
-static BOGUS_TAG_INLINE: LazyLock<Regex> =
-    LazyLock::new(|| js_re(r"[ \t]*\[\s*[A-Za-z]{1,4}\s*\](?!\()"));
+/// 纯字母标记本体（TS `BOGUS_TAG_INLINE` 去掉前导 `[ \t]*`）
+static BOGUS_TAG_ONLY: LazyLock<Regex> = LazyLock::new(|| js_re(r"\[\s*[A-Za-z]{1,4}\s*\](?!\()"));
+
+/// TS `s.replace(/[ \t]*\[\s*[A-Za-z]{1,4}\s*\](?!\()/g, '')` 的线性实现。
+///
+/// 为什么手写：带前导 `[ \t]*` 的原式在每个起点都先吃满空白再失败，连续 N 个空白是 O(N²) 回溯；
+/// 而本函数每收到一个 chunk 都要对累积全文重跑。等价性：JS 取最左起点，该起点必在「最左的标记本体」
+/// 之前紧邻的那段 `[ \t]` 的开头，但不会越过上一次匹配的结尾（`lastIndex`）；标记本体后面的
+/// `(?!\()` 已含在本体模式里，之后从标记结尾继续。
+fn remove_inline_bogus_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0; // 上一次匹配的结尾，也是下一次搜索的起点
+    while let Some(caps) = re_captures_at(&BOGUS_TAG_ONLY, s, last) {
+        let m = caps.get(0).expect("整体匹配必在");
+        // 向前吃掉紧邻的空格 / 制表符，下界是 last
+        let ws = s[last..m.start()]
+            .bytes()
+            .rev()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        out.push_str(&s[last..m.start() - ws]);
+        last = m.end();
+    }
+    out.push_str(&s[last..]);
+    out
+}
 
 /// 规整卡片引用：`[ I4 ]` / `[i4]` → `[I4]`；删除发明的纯字母标记并收拢空格（TS `normalizeCitations`）
 pub fn normalize_citations(markdown: &str) -> String {
@@ -302,7 +325,7 @@ pub fn normalize_citations(markdown: &str) -> String {
     let start = re_replace_all(&BOGUS_TAG_LINE_START, &loose, |c| {
         c.get(1).map_or(String::new(), |m| m.as_str().to_string())
     });
-    re_replace_all(&BOGUS_TAG_INLINE, &start, |_| String::new())
+    remove_inline_bogus_tags(&start)
 }
 
 /// 句内 `mm:ss`（TS `TIME_TOKEN = /\b\d{1,2}:\d{2}\b/g`，ASCII 词边界）
@@ -556,6 +579,28 @@ mod tests {
                 assert_eq!(out, format!("{lead}x y"));
             }
         }
+    }
+
+    #[test]
+    fn normalize_inline_tag_removal_matches_js_leftmost_semantics() {
+        // 期望值按原 JS 正则 /[ \t]*\[\s*[A-Za-z]{1,4}\s*\](?!\()/g 推导
+        // 相邻标记：[D1] 含数字不是纯字母标记，保留；[TS] 连同前导空格被吃
+        assert_eq!(normalize_citations("x [TS][D1] y"), "x[D1] y");
+        // 两个纯字母标记紧挨：第二个前面没有空白可吃（不越过上一次匹配结尾）
+        assert_eq!(normalize_citations("x [TS][ab] y"), "x y");
+        // 行首标记（行首规则连同标记后的空白一起吃）
+        assert_eq!(normalize_citations("a\n[TS] b"), "a\nb");
+        assert_eq!(normalize_citations("a\n  [TS]  b"), "a\n  b");
+        // 制表符 + 空格混合的前导空白整段被吃
+        assert_eq!(normalize_citations("x\t \t [TS] y"), "x y");
+        // 两个标记只隔空格：各自吃掉自己前面的空白
+        assert_eq!(normalize_citations("x [TS]  [ab] y"), "x y");
+        // 紧跟在上一次替换（loose 规整）之后
+        assert_eq!(normalize_citations("a [ I4 ] [TS] b"), "a [I4] b");
+        // Markdown 链接与前导空白不动
+        assert_eq!(normalize_citations("x  [ab](u) y"), "x  [ab](u) y");
+        // 非空白字符（换行）不被前导吃掉
+        assert_eq!(normalize_citations("x \n[TS] y"), "x \ny");
     }
 
     #[test]
