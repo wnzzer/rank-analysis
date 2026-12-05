@@ -3,6 +3,7 @@
 //! 全部是纯函数，流式中途的不完整 markdown 也安全。JS 正则语义的模拟见计划决定 10：
 //! `\s` 用 [`JS_WS`]，`\d` 用 `[0-9]`，`.` 用 [`JS_DOT`]；回溯与前后断言交给 fancy-regex。
 
+pub mod misattribution;
 pub mod postprocess;
 
 use std::sync::LazyLock;
@@ -206,6 +207,66 @@ pub fn number_tokens(s: &str) -> Vec<f64> {
         .collect()
 }
 
+use crate::match_analysis::timeline::TimelineCard;
+use misattribution::{strip_misattributed_sentences, MisattributionMaterial};
+use postprocess::{
+    dedupe_section_mentions, normalize_citations, repair_citations, resection_by_labels,
+    strip_invalid_citations, strip_score_jargon, strip_ungrounded_sentences, SectionVerdict,
+};
+
+/// 一次复盘的清洗材料（TS `cleanReportMarkdown` 的选项）
+///
+/// - `verdicts`: 名册（仅整局复盘传，单人为空）
+/// - `allowed`: 材料数字白名单（提示词里的全部数字）；空 = 不做数字接地
+/// - `cards`: 模型可见的时间线卡片；空 = 无时间线，不处理引用
+/// - `entities`: 玩家身份与指标；`None` = 不做张冠李戴过滤
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CleanContext {
+    pub verdicts: Vec<SectionVerdict>,
+    pub allowed: Vec<f64>,
+    pub cards: Vec<TimelineCard>,
+    pub entities: Option<MisattributionMaterial>,
+}
+
+/// 清洗模型输出（TS `renderAnalysisReport` 的清洗段，顺序不可改）：
+/// 评分黑话 → 引用规整 / 修复 / 剔除无效引用 → 张冠李戴 → 材料外数字 → 章节重排 → 去重
+///
+/// # 示例
+/// ```
+/// use rank_analysis_lib::ai_review::grounding::{clean_report, CleanContext};
+/// assert_eq!(clean_report("- 张三：总分 -0.2。补刀差 39。", &CleanContext::default()), "- 张三：补刀差 39。");
+/// ```
+pub fn clean_report(markdown: &str, ctx: &CleanContext) -> String {
+    if markdown.is_empty() {
+        return String::new();
+    }
+    let plain = strip_score_jargon(markdown);
+    let cited = if ctx.cards.is_empty() {
+        plain
+    } else {
+        let ids = ctx.cards.iter().map(|c| c.id.clone()).collect();
+        strip_invalid_citations(
+            &repair_citations(&normalize_citations(&plain), &ctx.cards),
+            &ids,
+        )
+    };
+    let attributed = match &ctx.entities {
+        Some(m) => strip_misattributed_sentences(&cited, m),
+        None => cited,
+    };
+    let grounded = if ctx.allowed.is_empty() {
+        attributed
+    } else {
+        strip_ungrounded_sentences(&attributed, &ctx.allowed)
+    };
+    let sectioned = if ctx.verdicts.is_empty() {
+        grounded
+    } else {
+        resection_by_labels(&grounded, &ctx.verdicts)
+    };
+    dedupe_section_mentions(&sectioned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -250,5 +311,135 @@ mod tests {
             vec![3045.0, 3045.0, 1.78]
         );
         assert!(number_tokens("无数字").is_empty());
+    }
+
+    use crate::match_analysis::timeline::{CardKind, TimelineCard};
+    use misattribution::{EntityFacts, EntityStats, MisattributionMaterial};
+    use postprocess::SectionVerdict;
+
+    fn card(id: &str, text: &str) -> TimelineCard {
+        TimelineCard {
+            id: id.into(),
+            kind: CardKind::Death,
+            subjects: vec![],
+            minute: 0.0,
+            text: text.into(),
+            numbers: vec![],
+            weight: 0.0,
+        }
+    }
+
+    fn gold_facts() -> MisattributionMaterial {
+        let p = |pid: i64, alias: &str, gold: f64| EntityFacts {
+            participant_id: pid,
+            aliases: vec![alias.into()],
+            stats: EntityStats {
+                gold: Some(gold),
+                ..Default::default()
+            },
+            numbers: vec![gold],
+        };
+        MisattributionMaterial {
+            players: vec![p(2, "赵信", 9500.0), p(7, "男枪", 15000.0)],
+            subject_id: None,
+        }
+    }
+
+    #[test]
+    fn clean_normalizes_and_repairs_citations_only_with_cards() {
+        let ctx = CleanContext {
+            cards: vec![card("D1", "1:34 死"), card("D2", "1:59 死")],
+            ..Default::default()
+        };
+        // [ d1 ] → [D1] → 按时间修成 [D2]；[TS] 删掉，其后空格留下（同 TS BOGUS_TAG_INLINE 只吃前导空白）
+        assert_eq!(
+            clean_report("## 关键证据\n1:59 死了 [ d1 ]。[TS] 标记。", &ctx),
+            "## 关键证据\n1:59 死了 [D2]。 标记。"
+        );
+        assert_eq!(
+            clean_report("## 一句话定论\n保留 [TS] 原样。", &CleanContext::default()),
+            "## 一句话定论\n保留 [TS] 原样。"
+        );
+    }
+
+    #[test]
+    fn clean_strips_unknown_citations_against_visible_set() {
+        let ctx = CleanContext {
+            cards: vec![card("T1", "18:00-20:00 经济转折"), card("D1", "D1 原文")],
+            ..Default::default()
+        };
+        assert_eq!(
+            clean_report("## 一句话定论\n蓝方赢在 [T1]。卡莎 [D2] 又送了。", &ctx),
+            "## 一句话定论\n蓝方赢在 [T1]。"
+        );
+    }
+
+    #[test]
+    fn clean_grounds_numbers_only_when_material_given() {
+        let md = "## 责任归因\n你 8 杀。14 次死亡。";
+        let ctx = CleanContext {
+            allowed: vec![8.0, 3.0, 18.0, 75.0],
+            ..Default::default()
+        };
+        assert_eq!(clean_report(md, &ctx), "## 责任归因\n你 8 杀。");
+        assert_eq!(clean_report(md, &CleanContext::default()), md);
+    }
+
+    #[test]
+    fn clean_always_strips_score_jargon() {
+        assert_eq!(
+            clean_report(
+                "- 张三：总分 -0.2（P30~P40）。补刀差 39。",
+                &CleanContext::default()
+            ),
+            "- 张三：补刀差 39。"
+        );
+    }
+
+    #[test]
+    fn clean_strips_misattribution_and_keeps_citations() {
+        let ctx = CleanContext {
+            cards: vec![card("D1", "1:34 赵信 死于河道")],
+            entities: Some(gold_facts()),
+            ..Default::default()
+        };
+        let md = "## 关键证据\n\n- 赵信：1:34 被抓 [D1]。男枪只有 9500 金币。";
+        assert_eq!(
+            clean_report(md, &ctx),
+            "## 关键证据\n\n- 赵信：1:34 被抓 [D1]。"
+        );
+    }
+
+    #[test]
+    fn clean_resections_then_dedupes() {
+        let ctx = CleanContext {
+            verdicts: vec![SectionVerdict {
+                name: "甲#111".into(),
+                label: "犯罪".into(),
+            }],
+            ..Default::default()
+        };
+        let md = "## 谁尽力了\n- 甲#111：开团机器\n## 谁要背锅\n- 无";
+        // 犯罪玩家先被遇到、搬进「谁要背锅」桶；原章节里认不出是谁的「- 无」后进桶；清空的「谁尽力了」补空态文案
+        assert_eq!(clean_report(md, &ctx), "## 谁尽力了\n- 本局都是混子局，没人称得上扛把子\n## 谁要背锅\n- 甲#111：开团机器\n- 无");
+        assert_eq!(clean_report("", &ctx), "");
+    }
+
+    #[test]
+    fn js_pattern_expands_classes_inside_and_outside_brackets() {
+        assert_eq!(js_pattern(r"a\d"), "a[0-9]");
+        assert_eq!(js_pattern(r"[\d,]"), "[0-9,]");
+        assert!(js_pattern(r"[^\s#]").starts_with("[^\t\n"));
+        assert!(js_pattern(r"x\s*").starts_with("x[\t\n"));
+        assert_eq!(js_pattern(r"\[\(\\"), r"\[\(\\");
+    }
+
+    #[test]
+    fn split_bullet_matches_js_regex() {
+        assert_eq!(split_bullet("- a"), Some(("- ", "a")));
+        assert_eq!(split_bullet("  *  b c"), Some(("  *  ", "b c")));
+        assert_eq!(split_bullet("-a"), None);
+        assert_eq!(split_bullet("x - a"), None);
+        assert_eq!(split_bullet("- - x"), Some(("- ", "- x")));
     }
 }

@@ -9,3 +9,4 @@
 //! - `parity`：与 TS 黄金逐字对拍（子项目 2 删除）
 
 pub mod grounding;
+pub mod prompt;
