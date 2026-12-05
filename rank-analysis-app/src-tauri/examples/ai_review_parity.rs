@@ -46,8 +46,18 @@ fn main() {
             format!("#{i}")
         };
         let result = std::fs::read_to_string(f)
-            .map_err(|e| e.to_string())
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string()))
+            .map_err(|e| format!("读取失败（{:?}）", e.kind()))
+            .and_then(|s| {
+                // serde 原文可能引用个人黄金里的值：只报错误类别与行列
+                serde_json::from_str::<serde_json::Value>(&s).map_err(|e| {
+                    format!(
+                        "JSON 解析失败（{:?}，第 {} 行第 {} 列）",
+                        e.classify(),
+                        e.line(),
+                        e.column()
+                    )
+                })
+            })
             .and_then(|g| check_golden(&g));
         match result {
             Ok(diffs) if diffs.is_empty() => ok += 1,
