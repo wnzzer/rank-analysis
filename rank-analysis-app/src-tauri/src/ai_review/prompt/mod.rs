@@ -2,6 +2,7 @@
 
 pub mod attribution;
 pub mod plain_score;
+pub mod profile;
 
 #[cfg(test)]
 pub(crate) mod fixtures {
