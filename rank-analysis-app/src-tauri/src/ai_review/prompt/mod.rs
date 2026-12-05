@@ -1,5 +1,8 @@
 //! # AI 复盘提示词（TS `matchDetail/critique.ts`、`prompts/*`、`scoredAttribution.ts`、`plainScore.ts`、`shared/recentProfile*`）
 
+pub mod attribution;
+pub mod plain_score;
+
 #[cfg(test)]
 pub(crate) mod fixtures {
     use crate::match_analysis::input::LcuGame;

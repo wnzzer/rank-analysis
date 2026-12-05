@@ -3,6 +3,7 @@
 //! 全部是纯函数，流式中途的不完整 markdown 也安全。JS 正则语义的模拟见计划决定 10：
 //! `\s` 用 [`JS_WS`]，`\d` 用 `[0-9]`，`.` 用 [`JS_DOT`]；回溯与前后断言交给 fancy-regex。
 
+pub mod fallback;
 pub mod misattribution;
 pub mod postprocess;
 
