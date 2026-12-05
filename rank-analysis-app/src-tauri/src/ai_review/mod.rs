@@ -45,6 +45,10 @@ pub const REMAKE_MAX_SECONDS: i64 = 300;
 pub const REMAKE_MARKDOWN: &str =
     "## 一句话定论\n本局为重开局(时长不足 5 分钟),没有可分析的对局数据,AI 复盘跳过。";
 
+// 以下三个常量是 TS `matchDetail/index.ts` 里 `resolveModel('matchCritique', STAGE2_MODEL)` 的调用点参数，
+// 固定为字面量（不读 TS 文件）；与 TS 的对账在 `src/services/ai/__tests__/modelConfig.spec.ts`
+// （`AI_SCENES` 的 matchCritique 项、`STAGE2_MODEL`、`BUILTIN_DEFAULT_MODEL`），改这里要同步改那边。
+
 /// 复盘点评的模型场景（TS `resolveModel('matchCritique', STAGE2_MODEL)` 的第一个参数）
 pub const MATCH_CRITIQUE_SCENE: &str = "matchCritique";
 
@@ -162,6 +166,8 @@ pub trait ReviewBackend: Send + Sync {
         cancel: &'a CancelSignal,
         on_chunk: &'a mut (dyn FnMut(&str) + Send),
     ) -> BoxFuture<'a, Result<String, AiError>>;
+    /// 中断该请求在飞的模型流（前端通道已断时调用；生产实现 = `cancel_stream(request_id)`）
+    fn abort_stream(&self, request_id: &str);
     /// 读缓存（原始模型输出）
     fn cache_read(&self, key: &str) -> Option<String>;
     /// 写缓存
@@ -218,9 +224,10 @@ async fn run_review_with_data(
 ) {
     let game: LcuGame = match serde_json::from_value(req.game.clone()) {
         Ok(g) => g,
-        Err(e) => {
+        Err(_) => {
             emit(ReviewEvent::Error {
-                message: format!("对局数据无法解析: {e}"),
+                // 不带 serde 错误文本：它可能引用玩家名等原文
+                message: "对局数据无法解析".to_string(),
             });
             return;
         }
@@ -301,14 +308,22 @@ async fn run_review_with_data(
         players: build_entity_facts(&analysis.snapshot, analysis.timeline.as_ref()),
         subject_id: if is_player { req.participant_id } else { None },
     };
+    // 每个事件前都查取消：取消之后不再发任何事件
+    if cancel.is_cancelled() {
+        return;
+    }
     if !(emit(ReviewEvent::Cards {
         cards: visible.clone(),
         status,
-    }) && emit(ReviewEvent::Attribution {
-        attribution: attribution.clone(),
-    }) && emit(ReviewEvent::Entities {
-        material: material.clone(),
-    })) {
+    }) && !cancel.is_cancelled()
+        && emit(ReviewEvent::Attribution {
+            attribution: attribution.clone(),
+        })
+        && !cancel.is_cancelled()
+        && emit(ReviewEvent::Entities {
+            material: material.clone(),
+        }))
+    {
         return;
     }
 
@@ -389,6 +404,10 @@ async fn run_review_with_data(
                     alive = emit(ReviewEvent::Content {
                         markdown: clean_report(&raw, &ctx),
                     });
+                    if !alive {
+                        // 通道已断：中断 HTTP 流，别让模型白跑到结束
+                        backend.abort_stream(&req.request_id);
+                    }
                 }
             };
             backend
@@ -398,6 +417,10 @@ async fn run_review_with_data(
     };
     if !alive {
         return; // 前端通道已断：按取消处理
+    }
+    // 流可能在取消置位之后才返回 Ok / Failed（如取消落在最后一块之后）：取消优先，不发终止、不写缓存
+    if cancel.is_cancelled() {
+        return;
     }
     match result {
         Ok(text) => {
@@ -446,6 +469,11 @@ mod tests {
         stream_calls: AtomicUsize,
         timeline_calls: AtomicUsize,
         profile_calls: AtomicUsize,
+        /// 为 true 时假流不检查取消（模拟「取消落在流返回前」）
+        ignore_cancel: bool,
+        aborts: Mutex<Vec<String>>,
+        aborted: std::sync::atomic::AtomicBool,
+        chunks_sent: AtomicUsize,
         model_args: Mutex<Vec<(String, String, bool)>>,
     }
 
@@ -465,6 +493,10 @@ mod tests {
                 stream_calls: AtomicUsize::new(0),
                 timeline_calls: AtomicUsize::new(0),
                 profile_calls: AtomicUsize::new(0),
+                ignore_cancel: false,
+                aborts: Mutex::new(Vec::new()),
+                aborted: std::sync::atomic::AtomicBool::new(false),
+                chunks_sent: AtomicUsize::new(0),
                 model_args: Mutex::new(Vec::new()),
             }
         }
@@ -520,9 +552,12 @@ mod tests {
             Box::pin(async move {
                 let mut full = String::new();
                 for c in &self.chunks {
-                    if cancel.is_cancelled() {
+                    if (!self.ignore_cancel && cancel.is_cancelled())
+                        || self.aborted.load(Ordering::SeqCst)
+                    {
                         return Err(AiError::Cancelled);
                     }
+                    self.chunks_sent.fetch_add(1, Ordering::SeqCst);
                     on_chunk(c);
                     full.push_str(c);
                 }
@@ -531,6 +566,10 @@ mod tests {
                     None => Ok(full),
                 }
             })
+        }
+        fn abort_stream(&self, request_id: &str) {
+            self.aborts.lock().unwrap().push(request_id.to_string());
+            self.aborted.store(true, Ordering::SeqCst);
         }
         fn cache_read(&self, key: &str) -> Option<String> {
             self.cache.lock().unwrap().get(key).cloned()
@@ -910,31 +949,108 @@ mod tests {
         );
     }
 
-    /// 与 TS `AI_SCENES` 的 `matchCritique` 项、`STAGE2_MODEL` 对账（场景表本身未移植，在调用点钉住）
+    /// 调用点参数固定为字面量；与 TS 的对账在 `modelConfig.spec.ts`
     #[test]
-    fn match_critique_scene_args_match_ts_scene_table() {
-        const MODEL_CONFIG: &str = include_str!("../../../src/services/ai/modelConfig.ts");
-        const CRITIQUE: &str = include_str!("../../../src/services/ai/matchDetail/critique.ts");
-        let quoted = |src: &str, prefix: &str| -> String {
-            let rest =
-                &src[src.find(prefix).unwrap_or_else(|| panic!("TS 缺 {prefix}")) + prefix.len()..];
-            rest.split('\'').next().unwrap().to_string()
-        };
-        let builtin = quoted(MODEL_CONFIG, "export const BUILTIN_DEFAULT_MODEL = '");
-        let stage2 = quoted(CRITIQUE, "export const STAGE2_MODEL = '");
-        assert_eq!(MATCH_CRITIQUE_FALLBACK, stage2);
-        assert_eq!(MATCH_CRITIQUE_FALLBACK, builtin);
-        let line = MODEL_CONFIG
-            .lines()
-            .find(|l| l.contains("key: 'matchCritique'"))
-            .expect("AI_SCENES 有 matchCritique");
-        assert!(line.contains("fallback: BUILTIN_DEFAULT_MODEL"), "{line}");
-        assert!(
-            !line.contains("sceneOnly"),
-            "TS 该场景没有 sceneOnly: {line}"
-        );
+    fn match_critique_call_site_literals_are_pinned() {
         assert_eq!(MATCH_CRITIQUE_SCENE, "matchCritique");
+        assert_eq!(MATCH_CRITIQUE_FALLBACK, "deepseek-v4.1-flash-1017");
         const { assert!(!MATCH_CRITIQUE_SCENE_ONLY) };
+    }
+
+    /// 取消落在流返回之前：假流无视取消，返回 Ok / Failed，也不能发终止事件或写缓存
+    async fn cancel_then_stream_returns(fail: Option<AiError>, tag: &str) {
+        let (game, slim) = fixture();
+        let game_id = game["gameId"].as_i64().unwrap();
+        let mut b = Fake::new(Some(slim), TimelineStatus::Ok, OUT);
+        b.ignore_cancel = true;
+        b.fail = fail;
+        let (cancel, _reg) = crate::command::ai::register_stream(tag);
+        let req = request(game, ReviewModeArg::Overview, None);
+        let mut events = Vec::new();
+        let mut emit = |e: ReviewEvent| {
+            if e.kind() == "content" {
+                crate::command::ai::cancel_stream(tag);
+            }
+            events.push(e);
+            true
+        };
+        run_review(&req, &b, &cancel, &mut emit).await;
+        assert_eq!(terminal_count(&events), 0, "{:?}", kinds(&events));
+        assert!(b
+            .cache_read(&cache_key(game_id, "ranked", None, true, "m1"))
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_before_stream_ok_returns_no_done_and_no_cache() {
+        cancel_then_stream_returns(None, "t-cancel-then-ok").await;
+    }
+
+    #[tokio::test]
+    async fn cancel_before_stream_failed_returns_no_fallback() {
+        cancel_then_stream_returns(Some(AiError::Failed("x".into())), "t-cancel-then-failed").await;
+    }
+
+    #[tokio::test]
+    async fn closed_channel_mid_stream_aborts_model_stream() {
+        let (game, slim) = fixture();
+        let game_id = game["gameId"].as_i64().unwrap();
+        let b = Fake::new(Some(slim), TimelineStatus::Ok, OUT);
+        let mut n = 0;
+        let mut emitted = Vec::new();
+        let mut emit = |e: ReviewEvent| {
+            n += 1;
+            let ok = n <= 4; // cards / attribution / entities / 第一块 content 之后断开
+            if ok {
+                emitted.push(e.kind());
+            }
+            ok
+        };
+        run_review(
+            &request(game, ReviewModeArg::Overview, None),
+            &b,
+            &CancelSignal::never(),
+            &mut emit,
+        )
+        .await;
+        assert_eq!(emitted, ["cards", "attribution", "entities", "content"]);
+        assert_eq!(*b.aborts.lock().unwrap(), ["r"]);
+        // 第二块 content 发送失败即中断，第三块不再送出
+        assert_eq!(b.chunks_sent.load(Ordering::SeqCst), 2);
+        assert!(b
+            .cache_read(&cache_key(game_id, "ranked", None, true, "m1"))
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_during_analysis_emits_nothing() {
+        let (game, slim) = fixture();
+        let b = Fake::new(Some(slim), TimelineStatus::Ok, OUT);
+        let (cancel, _reg) = crate::command::ai::register_stream("t-cancel-analysis");
+        crate::command::ai::cancel_stream("t-cancel-analysis");
+        let events = run(&request(game, ReviewModeArg::Overview, None), &b, &cancel).await;
+        assert!(events.is_empty(), "{:?}", kinds(&events));
+    }
+
+    #[tokio::test]
+    async fn unparseable_game_error_is_generic() {
+        let b = Fake::new(None, TimelineStatus::Unavailable, OUT);
+        let events = run(
+            &request(
+                serde_json::json!({ "gameId": "不是数字-某玩家名" }),
+                ReviewModeArg::Overview,
+                None,
+            ),
+            &b,
+            &CancelSignal::never(),
+        )
+        .await;
+        assert_eq!(
+            events,
+            vec![ReviewEvent::Error {
+                message: "对局数据无法解析".to_string()
+            }]
+        );
     }
 
     /// 归因与提示词必须出自同一份评分数据：换一份数据时，事件里的归因要等于「同一份数据」算出的归因，
