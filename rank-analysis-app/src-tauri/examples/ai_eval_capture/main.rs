@@ -4,6 +4,8 @@
 //!   cargo run --release --example ai_eval_capture -- (--auto | --ids <id,id,...>) [--max N] [--out <fixtures 目录>]
 //!
 //! - 凭据同 `baseline_collect`：`LCU_PORT` / `LCU_TOKEN` → lockfile / 进程参数 → WeGame Ux 日志；token 不打印、不落盘
+//! - `index.json` 是**合并**写入的（保留仍有对局文件的旧项、同 id 以新采集为准），重复 `--auto` 会累积；`ai_eval_import` 才是整体替换
+//! - 重采时 DETAILS 失败不覆盖已有的更完整数据
 //! - 写 `games/<id>.json`（`{ platformId, game, details }`）、`slim/<id>.json`、`index.json`、`champions.json`、`items.json`
 //! - 只打印序号与计数，不打印 gameId / 玩家名
 //!
@@ -24,7 +26,8 @@ use rank_analysis_lib::ai_review::eval::CliArgs;
 use rank_analysis_lib::constant::game::get_sgp_host;
 
 const USAGE: &str =
-    "用法：ai_eval_capture (--auto | --ids <id,id,...>) [--max N] [--out <fixtures 目录>]";
+    "用法：ai_eval_capture (--auto | --ids <id,id,...>) [--max N（>=1）] [--out <fixtures 目录>]
+注意：index.json 是合并写入的，重复 --auto 会累积（import 才是整体替换）";
 
 /// 真实网络层（错误信息不含 URL / token）
 struct RealNet {
@@ -100,9 +103,9 @@ async fn run(args: &[String]) -> i32 {
     };
     let max = match cli.get("max").map(|m| m.trim().parse::<usize>()) {
         None => None,
-        Some(Ok(n)) => Some(n),
-        Some(Err(_)) => {
-            eprintln!("--max 需要非负整数\n{USAGE}");
+        Some(Ok(n)) if n >= 1 => Some(n),
+        Some(_) => {
+            eprintln!("--max 需要不小于 1 的整数\n{USAGE}");
             return 2;
         }
     };
@@ -147,6 +150,9 @@ async fn run(args: &[String]) -> i32 {
     .await
     {
         Ok(r) => {
+            if r.item_table_failed {
+                println!("警告：物品表解析失败，时间线装备信息缺失");
+            }
             if !r.quota_left.is_empty() {
                 println!("配额剩余（>0 表示该类不足）：{:?}", r.quota_left);
             }
