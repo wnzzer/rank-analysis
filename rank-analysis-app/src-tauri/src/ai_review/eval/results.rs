@@ -129,8 +129,9 @@ pub fn results_file(dir: &Path, variant: &str) -> PathBuf {
 
 /// 读一个结果文件；文件不存在为空（TS `load` 同）。空行忽略（TS `filter(Boolean)`），解析失败计坏行
 pub fn load_rows(path: &Path) -> Result<LoadedRows, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    // 宽松 UTF-8（同 Node utf8 读取）：截断在多字节字符中间时变 U+FFFD，该半行解析失败计坏行
+    let text = match std::fs::read(path) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LoadedRows::default()),
         Err(e) => return Err(format!("读结果文件 {} 失败：{e}", path.display())),
     };
@@ -258,6 +259,17 @@ mod tests {
         assert_eq!((l.rows.len(), l.bad_lines), (2, 1));
         assert_eq!(l.rows[0].cards_slice().len(), 1);
         assert_eq!(l.rows[0].output_str(), "输出");
+    }
+
+    #[test]
+    fn load_rows_tolerates_truncated_utf8_tail() {
+        let d = tmp("utf8");
+        let good = serde_json::to_string(&row(true)).unwrap();
+        let mut bytes = format!("{good}\n{{\"output\":\"").into_bytes();
+        bytes.push(0xE6); // “提” 的首字节，被截断
+        std::fs::write(results_file(&d, "S"), bytes).unwrap();
+        let l = load_rows(&results_file(&d, "S")).unwrap();
+        assert_eq!((l.rows.len(), l.bad_lines), (1, 1));
     }
 
     #[test]

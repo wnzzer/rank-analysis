@@ -226,6 +226,7 @@ pub fn fmt_num(x: f64) -> String {
     }
 }
 
+/// 注：ASCII 标点按码点序，与 ICU 标点序不完全一致；变体名限定字母数字（计划决定 7），不受影响。
 /// ICU 根排序（Node `localeCompare` 无参）在 ASCII 字母数字上的复刻：主键（标点 < 数字 < 字母，字母不分大小写），
 /// 主键全同再比大小写（小写在前），最后按码点（计划决定 7）
 fn locale_compare(a: &str, b: &str) -> Ordering {
@@ -507,6 +508,50 @@ mod tests {
         let empty_v0 = VariantStats::default();
         let md = render_markdown(&["V0".to_string(), "S".to_string()], &[empty_v0, s]);
         assert!(md.ends_with("## 门槛\n\n⚠️ V0 无成功样本，无法判定门槛\n"));
+    }
+
+    #[test]
+    fn gates_pass_at_exact_boundaries() {
+        let v0 = VariantStats {
+            ok_rows: 10.0,
+            fabricated_rate: 0.1,
+            stage1_fail_rate: 0.0,
+            stage2_fail_rate: 0.1,
+            p50_ms: 1000.0,
+            ..Default::default()
+        };
+        let s = VariantStats {
+            ok_rows: 10.0,
+            fabricated_rate: 0.1,
+            rendered_citation_error_rate: 0.02,
+            uncited_process_per_doc: 1.0,
+            stage1_fail_rate: 0.0,
+            stage2_fail_rate: 0.1,
+            p50_ms: 1500.0,
+            ..Default::default()
+        };
+        let md = render_markdown(&["V0".to_string(), "S".to_string()], &[v0, s]);
+        assert!(md.ends_with("## 门槛\n\n### S\n- ✅ 编造数字率不高于V0\n- ✅ 引用错误率不高于2\n- ✅ 无引用过程句每篇不超过1\n- ✅ Stage1失败率不高于V0\n- ✅ Stage2失败率不高于V0\n- ✅ P50耗时增幅不超过50\n"), "{md}");
+    }
+
+    #[test]
+    fn v0_only_yields_empty_gate_list() {
+        let v0 = VariantStats {
+            ok_rows: 3.0,
+            ..Default::default()
+        };
+        let md = render_markdown(&["V0".to_string()], &[v0]);
+        assert!(md.ends_with("## 门槛\n\n\n"), "{md}");
+    }
+
+    #[test]
+    fn summarize_empty_input_is_all_nan() {
+        let s = summarize(&[]);
+        assert_eq!((s.n, s.ok_rows, s.empty_outputs), (0.0, 0.0, 0.0));
+        for (k, v) in s.entries().iter().skip(3) {
+            assert!(v.is_nan(), "{k}");
+            assert_eq!(fmt_num(*v), "—");
+        }
     }
 
     #[test]
