@@ -95,3 +95,19 @@
 
 - 删除 TS `matchDetail/` 中除展示（`renderReport` 的 markdown 渲染与 DOM 装饰）外的代码与测试、`stage2Cache.ts`；前端 composable 改为订阅 Channel 事件
 - 3b-2 复用本期的提示词与后处理；对拍脚本随子项目 2 删除
+
+## 落地备注（3b-1，2026-12）
+
+- Rust 模块：`ai_review/{grounding,prompt,cache,io,parity}`、`ai_model.rs`；命令 `analyze_match_ai`、`cancel_ai_stream` 注册在 `main.rs`
+- 评分口径 `ai_review::AI_REVIEW_FIXES = Fixes::NONE`（与 TS 复盘页一致）；子项目 2 切评分时改为 `ALL`
+- 事件：`cards` 额外带时间线状态 `status`；数字白名单不再下发前端
+- 正则：新增依赖 `fancy-regex`（JS 回溯与前后断言语义）
+- TS `matchDetail/` 只删了编排（`analyzeMatchDetail`）与 `stage2Cache`；提示词 / 清洗 / 归因代码仍被复盘页、对局页 AI 分析、`scripts/ai-eval` 与对拍生成器使用，3b-2 迁完 ai-eval 后删除；清洗抽成 TS `cleanReportMarkdown`，`renderAnalysisReport` 只剩渲染
+- 对拍：`scripts/parity/aiReviewGolden.eval.ts` 生成，`examples/ai_review_parity.rs` 比对；入库 7 份匿名 / 合成黄金，本人 50 局在 scratchpad；7 份无时间线快照由 Rust 测试直接读 .snap
+- 已知 TS 既有缺陷（本期不修，原样迁移）：近期画像 / 备注在生产中从未进入提示词——`ParticipantIdentity` 不序列化 `participantId`、`Participant` 没有 `teamPosition`，画像请求恒为空。修复需另开任务（会改变提示词内容）
+- **Queue 400**：AI 复盘使用 P1-F1 修复后的模式分类，queue 400 按有分路处理；子项目 2 之前，复盘页 TS 评分卡仍把 queue 400 当无分路。普通匹配对局的 AI 点评可能与评分卡不一致，用户已于 2026-12-06 接受
+- **SSE 修复已进生产**：`stream_chat` 改为从字节缓冲按行解码；此前跨网络分片的多字节字符会变成 U+FFFD。所有使用 `stream_ai_analysis` 的 AI 功能都受益
+- **`serde_json` 已开启 `float_roundtrip`**：JSON 小数解析逐位精确
+- **真机验收（Task 12）推迟**：当时客户端处于 EndOfGame / InProgress，发版前必须补跑
+- **后续：配置日志泄露 API key**：`config.rs:145`、`config.rs:502` 以 debug 级别打印配置值（含 API key）。早于 3b-1，另行修复
+- **后续（3b-2）**：删除 `critique.ts` 须改 `src/services/ai/__tests__/modelConfig.spec.ts` 中 `STAGE2_MODEL` 的导入；`BOGUS_TAG` 尚未移植，ai-eval 指标需要它
