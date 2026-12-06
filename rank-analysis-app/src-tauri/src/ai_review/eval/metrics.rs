@@ -439,3 +439,98 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+mod golden {
+    use super::*;
+
+    const GOLDEN: &str = include_str!("../../../tests/fixtures/ai-eval/metrics.golden.json");
+
+    #[derive(Deserialize)]
+    struct Golden {
+        version: u32,
+        kind: String,
+        cases: Vec<Case>,
+        #[serde(rename = "labelAgreement")]
+        label_agreement: Vec<AgreementCase>,
+        percentile: Vec<PercentileCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct Case {
+        output: String,
+        prompt: String,
+        cards: Vec<CardRef>,
+        expected: Expected,
+    }
+
+    #[derive(Deserialize, Debug, PartialEq)]
+    struct Expected {
+        fabricated: Fabricated,
+        citation: CitationTally,
+        rendered: CitationTally,
+        uncited: usize,
+        specificity: Specificity,
+        bogus: usize,
+        jargon: usize,
+    }
+
+    #[derive(Deserialize)]
+    struct AgreementCase {
+        a: Vec<LabelVote>,
+        b: Vec<LabelVote>,
+        expected: f64,
+    }
+
+    #[derive(Deserialize)]
+    struct PercentileCase {
+        xs: Vec<f64>,
+        p: f64,
+        expected: f64,
+    }
+
+    fn golden() -> Golden {
+        let g: Golden = serde_json::from_str(GOLDEN).expect("黄金可解析");
+        assert_eq!((g.version, g.kind.as_str()), (1, "ai-eval-metrics"));
+        g
+    }
+
+    #[test]
+    fn metrics_match_ts_golden() {
+        let g = golden();
+        assert!(g.cases.len() >= 420, "用例太少：{}", g.cases.len());
+        for (i, c) in g.cases.iter().enumerate() {
+            let got = Expected {
+                fabricated: fabricated_number_rate(&c.output, &c.prompt),
+                citation: citation_errors(&c.output, &c.cards),
+                rendered: rendered_citation_errors(&c.output, &c.cards),
+                uncited: uncited_process_sentences(&c.output),
+                specificity: specificity(&c.output),
+                bogus: bogus_tag_count(&c.output),
+                jargon: score_jargon_count(&c.output),
+            };
+            assert_eq!(got, c.expected, "metrics 用例 #{i}");
+        }
+    }
+
+    #[test]
+    fn label_agreement_and_percentile_match_ts_golden() {
+        let g = golden();
+        assert!(g.label_agreement.len() >= 200 && g.percentile.len() >= 200);
+        for (i, c) in g.label_agreement.iter().enumerate() {
+            let got = label_agreement(&c.a, &c.b);
+            assert!(
+                (got - c.expected).abs() <= 1e-9,
+                "labelAgreement #{i}: {got} vs {}",
+                c.expected
+            );
+        }
+        for (i, c) in g.percentile.iter().enumerate() {
+            let got = percentile(&c.xs, c.p);
+            assert!(
+                (got - c.expected).abs() <= 1e-9,
+                "percentile #{i}: {got} vs {}",
+                c.expected
+            );
+        }
+    }
+}

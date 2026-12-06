@@ -594,3 +594,65 @@ mod tests {
         assert!(r.markdown.starts_with("# A/B 自动指标\n\n| 指标 | S |"));
     }
 }
+#[cfg(test)]
+mod golden {
+    use super::*;
+    use serde::Deserialize;
+    use std::collections::BTreeMap;
+
+    const GOLDEN: &str = include_str!("../../../tests/fixtures/ai-eval/summary.golden.json");
+
+    #[derive(Deserialize)]
+    struct Golden {
+        version: u32,
+        kind: String,
+        scenarios: Vec<Scenario>,
+    }
+
+    #[derive(Deserialize)]
+    struct Scenario {
+        name: String,
+        files: BTreeMap<String, String>,
+        variants: Vec<String>,
+        stats: BTreeMap<String, BTreeMap<String, Option<f64>>>,
+        markdown: String,
+    }
+
+    #[test]
+    fn summary_matches_ts_golden() {
+        let g: Golden = serde_json::from_str(GOLDEN).expect("黄金可解析");
+        assert_eq!((g.version, g.kind.as_str()), (1, "ai-eval-summary"));
+        assert_eq!(g.scenarios.len(), 3);
+        for sc in &g.scenarios {
+            let dir = std::env::temp_dir().join(format!(
+                "aie-summary-golden-{}-{}",
+                sc.name,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            for (v, text) in &sc.files {
+                std::fs::write(dir.join(format!("{v}.jsonl")), text).unwrap();
+            }
+            let r = summarize_dir(&dir).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(r.variants, sc.variants, "场景 {} 变体顺序", sc.name);
+            assert_eq!(r.bad_lines, 0, "场景 {}", sc.name);
+            for (v, stats) in r.variants.iter().zip(&r.stats) {
+                let want = &sc.stats[v];
+                assert_eq!(want.len(), 19, "场景 {} 变体 {v} 键数", sc.name);
+                for (k, got) in stats.entries() {
+                    match want[k] {
+                        None => assert!(got.is_nan(), "场景 {} {v}.{k}: {got} 应为 NaN", sc.name),
+                        Some(e) => assert!(
+                            (got - e).abs() <= 1e-9,
+                            "场景 {} {v}.{k}: {got} vs {e}",
+                            sc.name
+                        ),
+                    }
+                }
+            }
+            assert_eq!(r.markdown, sc.markdown, "场景 {} summary.md", sc.name);
+        }
+    }
+}

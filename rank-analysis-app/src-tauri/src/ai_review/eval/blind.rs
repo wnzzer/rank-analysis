@@ -419,3 +419,159 @@ mod tests {
         assert!(r.lines[0].starts_with("S 对 V0 盲评胜率：100.0%（3 对已投）→ ✅ 达标"));
     }
 }
+#[cfg(test)]
+mod golden {
+    use super::*;
+
+    const METRICS: &str = include_str!("../../../tests/fixtures/ai-eval/metrics.golden.json");
+    const BLIND: &str = include_str!("../../../tests/fixtures/ai-eval/blind.golden.json");
+
+    #[derive(Deserialize)]
+    struct Golden {
+        mulberry32: Seq,
+    }
+
+    #[derive(Deserialize)]
+    struct Seq {
+        seed: u32,
+        values: Vec<f64>,
+    }
+
+    #[derive(Deserialize)]
+    struct BlindGolden {
+        version: u32,
+        kind: String,
+        pairing: Vec<PairingCase>,
+        unblind: Vec<UnblindCase>,
+    }
+
+    #[derive(Deserialize)]
+    struct PairingCase {
+        name: String,
+        base: String,
+        best: String,
+        #[serde(rename = "baseRows")]
+        base_rows: Vec<ResultRow>,
+        #[serde(rename = "bestRows")]
+        best_rows: Vec<ResultRow>,
+        expected: PairingExpected,
+    }
+
+    #[derive(Deserialize)]
+    struct PairingExpected {
+        picked: Vec<i64>,
+        pairs: Vec<ExpectedPair>,
+    }
+
+    #[derive(Deserialize)]
+    struct ExpectedPair {
+        #[serde(rename = "gameIndex")]
+        game_index: usize,
+        mode: String,
+        #[serde(rename = "leftIs")]
+        left_is: String,
+        left: String,
+        right: String,
+    }
+
+    #[derive(Deserialize)]
+    struct UnblindCase {
+        name: String,
+        key: BlindKey,
+        votes: Vec<Vote>,
+        expected: UnblindExpected,
+    }
+
+    #[derive(Deserialize)]
+    struct UnblindExpected {
+        rate: f64,
+        voted: usize,
+        unknown: usize,
+        passed: bool,
+        lines: Vec<String>,
+    }
+
+    #[test]
+    fn mulberry32_matches_ts_golden() {
+        let g: Golden = serde_json::from_str(METRICS).expect("黄金可解析");
+        assert_eq!(g.mulberry32.seed, BLIND_SEED);
+        assert_eq!(g.mulberry32.values.len(), 64);
+        let mut r = Mulberry32::new(g.mulberry32.seed);
+        for (i, v) in g.mulberry32.values.iter().enumerate() {
+            assert_eq!(r.next_f64(), *v, "第 {i} 个");
+        }
+    }
+
+    #[test]
+    fn blind_pairing_matches_ts_golden() {
+        let g: BlindGolden = serde_json::from_str(BLIND).expect("黄金可解析");
+        assert_eq!((g.version, g.kind.as_str()), (1, "ai-eval-blind"));
+        assert_eq!(g.pairing.len(), 4);
+        let (mut flipped, mut kept) = (0, 0);
+        for c in &g.pairing {
+            let a = eligible(&c.base_rows);
+            assert_eq!(pick_games(&a), c.expected.picked, "{} 抽局", c.name);
+            let pairs = blind_pairs(&c.base_rows, &c.best_rows, &c.base, &c.best);
+            assert_eq!(pairs.len(), c.expected.pairs.len(), "{} 对数", c.name);
+            for (i, (got, want)) in pairs.iter().zip(&c.expected.pairs).enumerate() {
+                let id = format!("{} #{i}", c.name);
+                assert_eq!(
+                    got.pair_id,
+                    format!("g{}-{}", want.game_index, want.mode),
+                    "{id}"
+                );
+                assert_eq!(got.left_is, want.left_is, "{id} left_is");
+                assert_eq!(got.left.output_str(), want.left, "{id} 左");
+                assert_eq!(got.right.output_str(), want.right, "{id} 右");
+                if want.left_is == c.best {
+                    flipped += 1;
+                } else {
+                    kept += 1;
+                }
+            }
+        }
+        // 翻转分支与不翻转分支都被覆盖
+        assert!(flipped > 0 && kept > 0, "flipped={flipped} kept={kept}");
+        // 满语料：层上限 6/2/2/2 → 至多 12 局 24 对；空语料零对
+        let full = g
+            .pairing
+            .iter()
+            .find(|c| c.name == "full-corpus-caps")
+            .unwrap();
+        assert_eq!(
+            (full.expected.picked.len(), full.expected.pairs.len()),
+            (12, 24)
+        );
+        let empty = g.pairing.iter().find(|c| c.name == "empty-corpus").unwrap();
+        assert!(blind_pairs(&empty.base_rows, &empty.best_rows, "V0", "S").is_empty());
+    }
+
+    #[test]
+    fn unblind_matches_ts_golden() {
+        let g: BlindGolden = serde_json::from_str(BLIND).expect("黄金可解析");
+        assert_eq!(g.unblind.len(), 8);
+        for c in &g.unblind {
+            let r = unblind_report(&c.key, &c.votes);
+            assert_eq!(r.lines, c.expected.lines, "{}", c.name);
+            assert_eq!(r.rate, c.expected.rate, "{} rate", c.name);
+            assert_eq!(
+                (r.voted, r.unknown, r.passed),
+                (c.expected.voted, c.expected.unknown, c.expected.passed),
+                "{}",
+                c.name
+            );
+        }
+        let by_name = |n: &str| g.unblind.iter().find(|c| c.name == n).unwrap();
+        assert!(
+            unblind_report(
+                &by_name("exactly-65-13of20").key,
+                &by_name("exactly-65-13of20").votes
+            )
+            .passed
+        );
+        let zero = by_name("zero-votes");
+        let r = unblind_report(&zero.key, &zero.votes);
+        assert_eq!(r.rate, 0.0);
+        assert!(r.lines[0].contains("0.0%"));
+    }
+}
