@@ -39,7 +39,7 @@ use rank_analysis_lib::match_analysis::{analyze_with_data, from_lcu, NameTable};
 /// 并发数（同 TS `CONCURRENCY`）
 pub const CONCURRENCY: usize = 3;
 /// 远程模型配置（相对 `src-tauri/`，同 TS `../../../data/ai-config.json` 相对 `scripts/ai-eval/`）
-pub const AI_CONFIG_PATH: &str = "../../data/ai-config.json";
+pub const AI_CONFIG_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/ai-config.json");
 /// 已知变体：S = 带时间线，S0 = 不带
 pub const VARIANTS: [&str; 2] = ["S", "S0"];
 const MODES: [&str; 2] = ["overview", "player"];
@@ -122,6 +122,8 @@ pub fn prepare(
         .iter()
         .find(|p| p.is_me)
         .map(|p| p.participant_id);
+    // s1Ms 只计 build_scored_attribution 的一次耗时；同一（局, 模式, 变体）的多轮共用这份准备结果，
+    // 所以各轮 s1Ms 相同（缓存，不逐轮重算）
     let t0 = Instant::now();
     let attribution = build_scored_attribution(&analysis, &DEFAULT_SCORING_DATA);
     let s1_ms = t0.elapsed().as_millis() as u64;
@@ -195,7 +197,13 @@ pub fn config_from_args(cli: &CliArgs) -> Result<RunConfig, String> {
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .collect();
+        .fold(Vec::<String>::new(), |mut acc, v| {
+            // 去重保序：重复变体会让同一结果文件被准备两次
+            if !acc.contains(&v) {
+                acc.push(v);
+            }
+            acc
+        });
     if variants.is_empty() || variants.iter().any(|v| !VARIANTS.contains(&v.as_str())) {
         return Err("--variants 只能是 S、S0（逗号分隔）".to_string());
     }
@@ -254,6 +262,31 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
 /// 已完成任务的 `(gameId, mode, run)`
 type DoneKey = (i64, &'static str, u32);
 
+/// 续跑前置检查：结果文件里已有其他模型的成功行则拒绝（`--fresh` 不检查）。
+/// 信息里只带模型名；调用方应在任何改写文件之前调用
+pub fn check_resume_models(cfg: &RunConfig) -> Result<(), String> {
+    if cfg.fresh {
+        return Ok(());
+    }
+    for v in &cfg.variants {
+        let path = results_file(&cfg.results, &format!("{v}{}", cfg.tag));
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let other = text
+            .split('\n')
+            .filter_map(|l| serde_json::from_str::<ResultRow>(l).ok())
+            .filter(|r| r.ok)
+            .find_map(|r| r.model.filter(|m| *m != cfg.model));
+        if let Some(m) = other {
+            return Err(format!(
+                "结果文件已有其他模型（{m}）的结果，请换 --tag 或加 --fresh"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 续跑准备：`fresh` 清空；否则只留成功行（失败行 / 坏行删掉以便重跑）。
 /// 返回已完成的 `(gameId, mode, run)` 与删掉的行数
 fn prepare_results_file(path: &Path, fresh: bool) -> Result<(Vec<DoneKey>, usize), String> {
@@ -263,6 +296,8 @@ fn prepare_results_file(path: &Path, fresh: bool) -> Result<(Vec<DoneKey>, usize
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("读结果文件失败：{e}"))?;
     let (mut kept, mut keys, mut dropped) = (String::new(), Vec::new(), 0);
+    // 末行缺换行（Ctrl-C 截断）时也重写，免得下一次追加粘到末行上
+    let needs_rewrite = !text.is_empty() && !text.ends_with('\n');
     for line in text.split('\n').filter(|l| !l.is_empty()) {
         let parsed = serde_json::from_str::<ResultRow>(line)
             .ok()
@@ -280,7 +315,7 @@ fn prepare_results_file(path: &Path, fresh: bool) -> Result<(Vec<DoneKey>, usize
             None => dropped += 1,
         }
     }
-    if dropped > 0 {
+    if dropped > 0 || needs_rewrite {
         write_atomic(path, &kept)?;
     }
     Ok((keys, dropped))
@@ -299,6 +334,7 @@ pub async fn run_eval(
     model: &dyn EvalModel,
     log: &(dyn Fn(String) + Sync),
 ) -> Result<RunStats, String> {
+    check_resume_models(cfg)?;
     let corpus = Corpus::new(&cfg.fixtures);
     let index = corpus.index()?;
     let names = corpus.names()?;
@@ -399,6 +435,10 @@ pub async fn run_eval(
             let (writers, finished, ok, failed, write_error) =
                 (&writers, &finished, &ok, &failed, &write_error);
             async move {
+                // 结果文件写失败后不再调模型（避免白花钱）
+                if write_error.lock().expect("错误槽").is_some() {
+                    return;
+                }
                 let p = &job.prepared;
                 let t0 = Instant::now();
                 let result = model
@@ -501,7 +541,15 @@ mod tests {
     }
 
     /// 临时语料：导入回归局 A（gameId 1）/ B（gameId 2）；返回 (fixtures, results)
-    fn corpus(tag: &str) -> (PathBuf, PathBuf) {
+    /// 测试结束时删掉临时根目录
+    struct TempRoot(PathBuf);
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn corpus(tag: &str) -> (PathBuf, PathBuf, TempRoot) {
         let root = std::env::temp_dir().join(format!("aie-run-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let src = root.join("src");
@@ -516,7 +564,7 @@ mod tests {
         let fixtures = root.join("fixtures");
         let s = import_corpus(&src, &Corpus::new(&fixtures)).unwrap();
         assert_eq!(s.imported, 2);
-        (fixtures, root.join("results"))
+        (fixtures, root.join("results"), TempRoot(root))
     }
 
     fn cfg(fixtures: &Path, results: &Path, variants: &[&str], runs: u32) -> RunConfig {
@@ -580,7 +628,7 @@ mod tests {
 
     /// 驱动生产 `run_review` 的探针后端：记下发给模型的提示词
     struct ProdProbe {
-        slim: SlimTimeline,
+        slim: Option<SlimTimeline>,
         names: HashMap<i64, String>,
         user: Mutex<Option<String>>,
     }
@@ -591,7 +639,12 @@ mod tests {
             _game: &'a LcuGame,
         ) -> BoxFuture<'a, (Option<SlimTimeline>, TimelineStatus)> {
             let s = self.slim.clone();
-            async move { (Some(s), TimelineStatus::Ok) }.boxed()
+            let st = if s.is_some() {
+                TimelineStatus::Ok
+            } else {
+                TimelineStatus::Unavailable
+            };
+            async move { (s, st) }.boxed()
         }
         fn champion_names(&self) -> HashMap<i64, String> {
             self.names.clone()
@@ -642,15 +695,13 @@ mod tests {
         fn cache_write(&self, _key: &str, _markdown: &str) {}
     }
 
-    #[tokio::test]
-    async fn prepare_matches_production_run_review() {
-        let v: Value = serde_json::from_str(REG_A).unwrap();
-        let game: LcuGame = serde_json::from_value(v["game"].clone()).unwrap();
-        let slim: SlimTimeline = serde_json::from_value(v["slim"].clone()).unwrap();
+    /// `prepare` 与生产 `run_review` 逐字一致（提示词、归因、模型可见卡片的 id 与文本）
+    async fn assert_matches_production(game_v: &Value, slim: Option<&SlimTimeline>) {
+        let game: LcuGame = serde_json::from_value(game_v.clone()).unwrap();
         let names = champion_names();
         let table = NameTable::new(names.clone());
         // 本人 participantId：与 prepare 同一算法
-        let input = from_lcu(&game, Some(&slim), &table, game.queried_puuid());
+        let input = from_lcu(&game, slim, &table, game.queried_puuid());
         let me = analyze_with_data(&input, AI_REVIEW_FIXES, &DEFAULT_SCORING_DATA)
             .snapshot
             .players
@@ -662,16 +713,17 @@ mod tests {
             (ReviewMode::Overview, ReviewModeArg::Overview),
             (ReviewMode::Player, ReviewModeArg::Player),
         ] {
-            let p = prepare(&game, Some(&slim), &table, mode);
+            let p = prepare(&game, slim, &table, mode);
             let probe = ProdProbe {
-                slim: slim.clone(),
+                slim: slim.cloned(),
                 names: names.clone(),
                 user: Mutex::new(None),
             };
             let req = AnalyzeRequest {
-                game: v["game"].clone(),
+                game: game_v.clone(),
                 mode: Some(arg),
-                participant_id: me,
+                // 前端整局模式不传 participantId；单人模式传本人
+                participant_id: if mode == ReviewMode::Player { me } else { None },
                 request_id: "t".into(),
             };
             let mut events: Vec<ReviewEvent> = Vec::new();
@@ -698,7 +750,7 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(att, p.attribution);
-            let ids: Vec<String> = events
+            let shown: Vec<(String, String)> = events
                 .iter()
                 .find_map(|e| match e {
                     ReviewEvent::Cards { cards, .. } => Some(
@@ -706,23 +758,94 @@ mod tests {
                             .clone()
                             .unwrap_or_default()
                             .into_iter()
-                            .map(|c| c.id)
+                            .map(|c| (c.id, c.text))
                             .collect(),
                     ),
                     _ => None,
                 })
                 .unwrap();
-            assert_eq!(
-                ids,
-                p.cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>()
-            );
-            assert!(!p.cards.is_empty() && !p.card_ids.is_empty());
+            let mine: Vec<(String, String)> = p
+                .cards
+                .iter()
+                .map(|c| (c.id.clone(), c.text.clone()))
+                .collect();
+            assert_eq!(shown, mine, "{mode:?} 卡片与生产不一致");
+            if slim.is_some() {
+                assert!(!p.cards.is_empty() && !p.card_ids.is_empty());
+            } else {
+                assert!(p.cards.is_empty() && p.card_ids.is_empty());
+            }
         }
     }
 
     #[tokio::test]
+    async fn prepare_matches_production_run_review() {
+        let v: Value = serde_json::from_str(REG_A).unwrap();
+        let slim: SlimTimeline = serde_json::from_value(v["slim"].clone()).unwrap();
+        assert_matches_production(&v["game"], Some(&slim)).await;
+    }
+
+    #[tokio::test]
+    async fn prepare_matches_production_without_timeline() {
+        let v: Value = serde_json::from_str(REG_A).unwrap();
+        assert_matches_production(&v["game"], None).await;
+    }
+
+    #[tokio::test]
+    async fn resume_refuses_other_model_and_leaves_file_untouched() {
+        let (fx, rs, _guard) = corpus("model");
+        run_eval(&cfg(&fx, &rs, &["S0"], 1), &FakeModel::default(), &quiet)
+            .await
+            .unwrap();
+        let path = results_file(&rs, "S0");
+        let before = std::fs::read(&path).unwrap();
+        let mut other = cfg(&fx, &rs, &["S0"], 1);
+        other.model = "other-model".into();
+        let m = FakeModel::default();
+        let err = run_eval(&other, &m, &quiet).await.unwrap_err();
+        assert!(
+            err.contains("test-model") && err.contains("--fresh"),
+            "{err}"
+        );
+        assert_eq!(m.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // 同模型正常续跑（已全部完成，不调模型）
+        let s = run_eval(&cfg(&fx, &rs, &["S0"], 1), &m, &quiet)
+            .await
+            .unwrap();
+        assert_eq!((s.done_before, s.ok), (4, 0));
+        // --fresh 允许换模型
+        other.fresh = true;
+        let s = run_eval(&other, &m, &quiet).await.unwrap();
+        assert_eq!(s.ok, 4);
+    }
+
+    #[tokio::test]
+    async fn resume_repairs_missing_trailing_newline() {
+        let (fx, rs, _guard) = corpus("nl");
+        run_eval(&cfg(&fx, &rs, &["S0"], 1), &FakeModel::default(), &quiet)
+            .await
+            .unwrap();
+        let path = results_file(&rs, "S0");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.trim_end_matches('\n')).unwrap();
+        let s = run_eval(&cfg(&fx, &rs, &["S0"], 2), &FakeModel::default(), &quiet)
+            .await
+            .unwrap();
+        assert_eq!((s.done_before, s.ok), (4, 4));
+        // 每行都是完整 JSON（rows 逐行解析）：新行没有粘到旧末行上
+        assert_eq!(rows(&rs, "S0").len(), 8);
+    }
+
+    #[test]
+    fn variants_are_deduplicated_in_order() {
+        let c = config_from_args(&cli(&["--variants", "S0,S,S0,S"])).unwrap();
+        assert_eq!(c.variants, vec!["S0".to_string(), "S".to_string()]);
+    }
+
+    #[tokio::test]
     async fn run_writes_rows_with_ts_fields() {
-        let (fx, rs) = corpus("fields");
+        let (fx, rs, _guard) = corpus("fields");
         let model = FakeModel::default();
         let mut c = cfg(&fx, &rs, &["S"], 1);
         c.tag = "t1".into();
@@ -783,7 +906,7 @@ mod tests {
 
     #[tokio::test]
     async fn failures_are_recorded_then_retried_on_resume() {
-        let (fx, rs) = corpus("retry");
+        let (fx, rs, _guard) = corpus("retry");
         let bad = FakeModel {
             fail: true,
             ..Default::default()
@@ -832,7 +955,7 @@ mod tests {
 
     #[tokio::test]
     async fn s_variant_skips_games_without_timeline() {
-        let (fx, rs) = corpus("notl");
+        let (fx, rs, _guard) = corpus("notl");
         std::fs::remove_file(fx.join("slim").join("2.json")).unwrap();
         let s = run_eval(
             &cfg(&fx, &rs, &["S", "S0"], 1),
@@ -848,7 +971,7 @@ mod tests {
 
     #[tokio::test]
     async fn remakes_are_skipped() {
-        let (fx, rs) = corpus("remake");
+        let (fx, rs, _guard) = corpus("remake");
         let p = fx.join("games").join("1.json");
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
         v["game"]["gameDuration"] = serde_json::json!(200);
@@ -861,7 +984,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrency_is_capped_at_three() {
-        let (fx, rs) = corpus("conc");
+        let (fx, rs, _guard) = corpus("conc");
         let m = FakeModel {
             delay_ms: 40,
             ..Default::default()
@@ -914,6 +1037,7 @@ mod tests {
     fn resolve_eval_model_follows_production_rule() {
         let dir = std::env::temp_dir().join(format!("aie-model-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempRoot(dir.clone());
         let p = dir.join("ai-config.json");
         std::fs::write(&p, r#"{"models":{"matchCritique":"a","default":"b"}}"#).unwrap();
         assert_eq!(resolve_eval_model(None, &p), "a");

@@ -10,7 +10,7 @@
 //! - 并发 3；续跑：已有成功行的「局 × 模式 × 变体 × 轮次」跳过，失败行 / 坏行开跑前移除并重跑；`--fresh` 清空重跑
 //! - 只打印序号与计数，不打印 gameId、玩家名、密钥
 //!
-//! 退出码：0 跑完（含部分失败）；1 语料 / 结果文件读写失败；2 用法错误
+//! 退出码：0 跑完（含部分失败）；1 语料 / 结果文件读写失败；2 用法错误或结果文件混了其他模型
 
 mod runner;
 mod worker;
@@ -20,7 +20,10 @@ use futures::FutureExt;
 use rank_analysis_lib::ai_review::eval::CliArgs;
 use rank_analysis_lib::command::ai::{stream_chat, ChatOptions, ChatTarget, Provider};
 
-use runner::{config_from_args, run_eval, stats_line, EvalModel, FLAG_KEYS, USAGE, VALUE_KEYS};
+use runner::{
+    check_resume_models, config_from_args, run_eval, stats_line, EvalModel, FLAG_KEYS, USAGE,
+    VALUE_KEYS,
+};
 
 /// 真实模型后端
 enum Backend {
@@ -88,6 +91,10 @@ async fn run(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Err(e) = check_resume_models(&cfg) {
+        eprintln!("{e}");
+        return 2;
+    }
     let backend = if dashscope_key_set() {
         println!("模型后端：DashScope 直连");
         Backend::DashScope

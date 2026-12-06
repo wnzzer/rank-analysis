@@ -52,6 +52,8 @@ pub struct ResultRow {
     pub mode: String,
     pub run: i64,
     pub ok: bool,
+    /// 产出该行的模型（续跑据此拒绝混模型）
+    pub model: Option<String>,
     pub error: Option<String>,
     /// 旧两阶段管线：`attribution` 表示 Stage 1 失败
     pub stage: Option<String>,
