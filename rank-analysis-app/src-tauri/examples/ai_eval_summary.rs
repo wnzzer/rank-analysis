@@ -26,7 +26,7 @@ fn run(args: &[String]) -> i32 {
     let r = match summarize_dir(&dir) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("{e}");
+            eprintln!("{e}（{}）", dir.display());
             return 1;
         }
     };

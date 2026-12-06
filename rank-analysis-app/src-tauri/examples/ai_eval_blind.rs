@@ -9,21 +9,21 @@
 
 use std::collections::HashMap;
 
-use pulldown_cmark::{html, Event, Options, Parser};
+use pulldown_cmark::{html, Event, Options, Parser, Tag, TagEnd};
 use rank_analysis_lib::ai_review::eval::blind::{blind_pairs, BlindKey, BlindPair, KeyPair};
 use rank_analysis_lib::ai_review::eval::corpus::{
     Corpus, DEFAULT_FIXTURES_DIR, DEFAULT_RESULTS_DIR,
 };
 use rank_analysis_lib::ai_review::eval::metrics::timeline_cards;
-use rank_analysis_lib::ai_review::eval::results::{load_rows, results_file, ResultRow};
+use rank_analysis_lib::ai_review::eval::results::{load_rows, results_file, LoadedRows, ResultRow};
 use rank_analysis_lib::ai_review::eval::CliArgs;
 use rank_analysis_lib::ai_review::grounding::postprocess::SectionVerdict;
 use rank_analysis_lib::ai_review::grounding::{clean_report, extract_numbers, CleanContext};
 
 const USAGE: &str =
     "用法：ai_eval_blind [--base V0] [--best V1] [--results <dir>] [--fixtures <dir>]";
-/// 与 app 复盘同一份样式（相对 `src-tauri/`）
-const CSS_PATH: &str = "../src/styles/ai-report.css";
+/// 与 app 复盘同一份样式（相对 crate 目录）
+const CSS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../src/styles/ai-report.css");
 
 /// 页面附加样式（同 TS 模板）
 const PAGE_STYLE: &str = "\nbody{font-family:system-ui;margin:24px;background:#16181d;color:#ddd}\n.cols{display:grid;grid-template-columns:1fr 1fr;gap:16px}.cols>div{border:1px solid #333;padding:12px;border-radius:8px}\n.game-label{margin:-6px 0 12px;color:#9ab;font-size:14px}\n.vote{margin:12px 0 40px;display:flex;gap:12px;flex-wrap:wrap}.vote input[type=text],.vote input:not([type]){flex:1;min-width:240px}\nbutton{position:fixed;right:24px;bottom:24px;padding:12px 20px}";
@@ -53,14 +53,42 @@ fn html_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// markdown → HTML；模型输出里的原始 HTML 一律按文本转义（同 markdown-it `html: false`）
+/// 链接目标是否安全：只放行 http / https / mailto 与相对地址（同 markdown-it `validateLink`）。
+/// 先去掉所有空白与控制字符再判协议——浏览器解析 `java\tscript:` 时也会忽略它们
+fn is_safe_href(url: &str) -> bool {
+    let cleaned: String = url
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match cleaned.find([':', '/', '?', '#']) {
+        Some(i) if cleaned.as_bytes()[i] == b':' => {
+            matches!(&cleaned[..i], "http" | "https" | "mailto")
+        }
+        _ => true,
+    }
+}
+
+/// markdown → HTML；模型输出里的原始 HTML 一律按文本转义（同 markdown-it `html: false`），
+/// 危险协议的链接目标换成 `#`，图片退化成 alt 文本（打开页面不发任何外部请求）
 fn markdown_to_html(md: &str) -> String {
-    let parser = Parser::new_ext(md, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH).map(
-        |e| match e {
-            Event::Html(t) | Event::InlineHtml(t) => Event::Text(t),
-            other => other,
-        },
-    );
+    let parser = Parser::new_ext(md, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH)
+        .filter_map(move |e| match e {
+            Event::Html(t) | Event::InlineHtml(t) => Some(Event::Text(t)),
+            Event::Start(Tag::Image { .. }) | Event::End(TagEnd::Image) => None,
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) if !is_safe_href(&dest_url) => Some(Event::Start(Tag::Link {
+                link_type,
+                dest_url: "#".into(),
+                title,
+                id,
+            })),
+            other => Some(other),
+        });
     let mut out = String::new();
     html::push_html(&mut out, parser);
     out
@@ -184,12 +212,12 @@ fn run(args: &[String]) -> i32 {
     let best = cli.get("best").unwrap_or("V1");
     let results = cli.path_or("results", DEFAULT_RESULTS_DIR);
     let corpus = Corpus::new(cli.path_or("fixtures", DEFAULT_FIXTURES_DIR));
-    let load = |v: &str| -> Result<Vec<ResultRow>, String> {
+    let load = |v: &str| -> Result<LoadedRows, String> {
         let p = results_file(&results, v);
         if !p.exists() {
             return Err(format!("找不到结果文件 {v}.jsonl（先跑 eval:run）"));
         }
-        Ok(load_rows(&p)?.rows)
+        load_rows(&p)
     };
     let (a, b) = match (load(base), load(best)) {
         (Ok(a), Ok(b)) => (a, b),
@@ -198,7 +226,12 @@ fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let pairs = blind_pairs(&a, &b, base, best);
+    let bad_lines = a.bad_lines + b.bad_lines;
+    let pairs = blind_pairs(&a.rows, &b.rows, base, best);
+    if pairs.is_empty() {
+        // TS 对 0 对也照常写出空页并退出 0；这里保持一致，只多一条警告
+        eprintln!("⚠ 没有可配对的局（两个变体的结果没有同局同模式的成功行），盲评页是空的");
+    }
     let champs = corpus.champion_map().unwrap_or_default();
     let labels: HashMap<i64, String> = pairs
         .iter()
@@ -219,7 +252,10 @@ fn run(args: &[String]) -> i32 {
         eprintln!("写盲评页失败：{e}");
         return 1;
     }
-    println!("blind.html：{} 对（{base} vs {best}）", pairs.len());
+    println!(
+        "blind.html：{} 对（{base} vs {best}）；坏行 {bad_lines}（已跳过）",
+        pairs.len()
+    );
     0
 }
 
@@ -335,5 +371,64 @@ mod tests {
             game_label(&corpus, &champs, GAME_ID),
             "单双排 · 卡莎 3/1/7 · 胜 · 31分05秒"
         );
+    }
+
+    #[test]
+    fn dangerous_link_schemes_are_neutralized() {
+        for md in [
+            "[x](javascript:alert(1))",
+            "[x](JaVaScRiPt:alert(1))",
+            "[x](<  java&#9;script:alert(1)>)",
+            "[x](data:text/html;base64,PHNjcmlwdD4=)",
+            "[a]\n\n[a]: javascript:alert(1)",
+            "<javascript:alert(1)>",
+        ] {
+            let html = markdown_to_html(md);
+            // 链接文字可以原样显示协议名（纯文本），关键是 href 不能带它
+            let lower = html.to_lowercase();
+            assert!(!lower.contains("href=\"javascript") && !lower.contains("href=\"data:"),);
+            assert!(html.contains("href=\"#\""), "{md} -> {html}");
+            assert!(html.contains("href=\"#\""), "{md} -> {html}");
+        }
+    }
+
+    #[test]
+    fn safe_links_are_kept() {
+        assert!(markdown_to_html("[x](https://example.com/a?b=1)")
+            .contains("href=\"https://example.com/a?b=1\""));
+        assert!(markdown_to_html("[x](mailto:a@b.c)").contains("href=\"mailto:a@b.c\""));
+        assert!(markdown_to_html("[x](/rel/path)").contains("href=\"/rel/path\""));
+    }
+
+    #[test]
+    fn images_become_alt_text() {
+        let html = markdown_to_html("前 ![头像](https://evil.example/a.png) 后");
+        assert!(
+            !html.contains("<img") && !html.contains("evil.example"),
+            "{html}"
+        );
+        assert!(html.contains("头像"));
+    }
+
+    #[test]
+    fn hostile_label_and_pair_id_are_escaped() {
+        let base = vec![row("overview", "基础")];
+        let best = vec![row("overview", "新版")];
+        let mut pairs = blind_pairs(&base, &best, "V0", "S");
+        pairs[0].pair_id = "g1\"><img src=x onerror=1>&".to_string();
+        let labels = HashMap::from([(GAME_ID, "<b>\"x\"&</b>".to_string())]);
+        let (html, _) = build_page(&pairs, &labels, "V0", "S", "");
+        assert!(!html.contains("<b>\"x\""), "label 未转义");
+        assert!(html.contains("&lt;b&gt;&quot;x&quot;&amp;&lt;/b&gt;"));
+        assert!(!html.contains("<img src=x"), "pairId 未转义");
+        assert!(html.contains("g1&quot;&gt;&lt;img src=x onerror=1&gt;&amp;"));
+    }
+
+    #[test]
+    fn empty_pairs_build_empty_page() {
+        let (html, key) = build_page(&[], &HashMap::new(), "V0", "V1", "");
+        assert!(html.contains("复盘盲评（0 对）"));
+        assert!(!html.contains("<section"));
+        assert!(key.pairs.is_empty());
     }
 }

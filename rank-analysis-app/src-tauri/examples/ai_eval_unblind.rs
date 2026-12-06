@@ -16,7 +16,8 @@ fn main() {
 }
 
 fn read<T: serde::de::DeserializeOwned>(path: &std::path::Path, what: &str) -> Result<T, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("读{what}失败：{e}"))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|e| format!("读{what}失败：{:?}", e.kind()))?;
     serde_json::from_str(&text).map_err(|_| format!("{what}不是合法 JSON 或格式不符"))
 }
 

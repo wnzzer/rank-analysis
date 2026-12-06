@@ -19,10 +19,12 @@ use crate::ai_review::REMAKE_MAX_SECONDS;
 use crate::lcu::api::timeline::SlimTimeline;
 use crate::match_analysis::NameTable;
 
-/// 语料默认目录（相对 `src-tauri/`）
-pub const DEFAULT_FIXTURES_DIR: &str = "../scripts/ai-eval/fixtures";
-/// 结果默认目录（相对 `src-tauri/`）
-pub const DEFAULT_RESULTS_DIR: &str = "../scripts/ai-eval/results";
+/// 语料默认目录（相对 crate 目录 `src-tauri/`，与工作目录无关）
+pub const DEFAULT_FIXTURES_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/ai-eval/fixtures");
+/// 结果默认目录（相对 crate 目录 `src-tauri/`，与工作目录无关）
+pub const DEFAULT_RESULTS_DIR: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts/ai-eval/results");
 
 /// `index.json` 的一项
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
