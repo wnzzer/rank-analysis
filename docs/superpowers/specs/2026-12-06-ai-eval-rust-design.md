@@ -71,3 +71,18 @@
 - `package.json` 的 `eval:run|summary|blind|unblind` 改调 cargo；删除 `scripts/ai-eval/`
 - `src/services/ai/__tests__/modelConfig.spec.ts` 的 `STAGE2_MODEL` 导入保留（`critique.ts` 本期不删）
 - 更新记忆「评分基准与评测管线」的评测命令
+
+## 落地备注（3b-2，2026-12）
+
+- 库：`ai_review/eval/{metrics,results,summary,blind,corpus}`；`grounding::postprocess::bogus_tag_count`（补 3b-1 未移植的 BOGUS_TAG）
+- 程序：`examples/ai_eval_{capture,import,run,summary,blind,unblind}`；`npm run eval:*` 已切到 cargo；采集 / 运行的编排与 worker 客户端放在 example 目录（同 baseline_collect 先例）
+- 运行器按生产口径：重开局跳过、时间线只用于地图 11 / 12、本人按 puuid；续跑默认只保留成功行、失败行重跑，`--fresh` 清空；续跑拒绝混用不同模型
+- worker 中转不走 `stream_chat`（根路径 + `enable_thinking`），DashScope 直连走 `stream_chat` 并把总超时放宽到 120s
+- 盲评页 `pairId` 改为 `g<局序号>-<模式>`，局标签去掉 gameId 与时间；链接协议做白名单清洗、图片丢弃；`pulldown-cmark` 为 dev-dependency
+- 语料：capture 合并写 `index.json`，import 整体替换语料；默认路径相对 crate 目录
+- 对拍：`src-tauri/tests/fixtures/ai-eval/{metrics,summary}.golden.json`（合成数据，TS 生成器已随目录删除，黄金冻结为回归基线）
+- capture 直接写裁剪时间线（替代 `dump_slim_fixtures` + `backfill-positions.mjs`）；`export-regression.mjs` 不移植
+- LCU 凭据代码抽到 `examples/baseline_collect/lcu.rs`，两程序共用
+- 真实小跑（Task 9，2026-12-06，import 48 局）：6/6 次模型调用成功（DashScope 直连，deepseek-v4.1-flash-1017，p50 6562 ms），续跑跳过全部 6 项；summary：fabricatedRate 0.002、renderedCitationErrorRate 0.012、uncitedProcessPerDoc 0.167、scoreJargon 0；blind / unblind 冒烟通过；隐私核对：blind / key / summary 中 gameId 命中 0 次
+- 真实 capture 推迟：客户端处于 ChampSelect 时阶段闸门正确拒绝（退出码 3）
+- 遗留：`matchDetail/` TS 留给 3c 与子项目 2；`modelConfig.spec.ts` 的 `STAGE2_MODEL` 导入保留
