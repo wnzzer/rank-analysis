@@ -156,6 +156,8 @@ impl ReviewBackend for AppBackend {
             let result = if game.platform_id.is_empty() {
                 (None, TimelineStatus::Unavailable)
             } else {
+                // 与 get_match_timeline 同口径：每次真实拉取前无条件计一次（开关关闭 / 备忘命中不计）
+                crate::observability::track_feature("match_timeline_fetch");
                 match crate::lcu::api::timeline::fetch_game_timeline(
                     &game.platform_id,
                     game.game_id,
