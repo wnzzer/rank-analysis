@@ -35,6 +35,9 @@ const TIMELINE_NOTICE = '> 本局时间线不可用，已按终局数据复盘\n
 /** 取消补发间隔：覆盖「取消先于 Rust 登记」的 IPC 乱序窗口 */
 const CANCEL_RETRY_MS = 500
 
+/** invoke 返回后等终止事件的宽限（Channel 投递与 invoke 响应不保证有序） */
+const ORPHAN_GRACE_MS = 1500
+
 let requestSeq = 0
 
 export function useMatchAIAnalysis(game: MaybeRefOrGetter<Game | null>) {
@@ -70,6 +73,13 @@ export function useMatchAIAnalysis(game: MaybeRefOrGetter<Game | null>) {
   let inFlightChannel: Channel<ReviewEvent> | null = null
   /** 在飞请求是否已收到过事件（收到过说明 Rust 侧已登记，取消不会丢） */
   let inFlightSeen = false
+  /** invoke 已返回但终止事件未到时的兜底定时器 */
+  let orphanTimer: ReturnType<typeof setTimeout> | null = null
+
+  function clearOrphanTimer(): void {
+    if (orphanTimer) clearTimeout(orphanTimer)
+    orphanTimer = null
+  }
 
   function sendCancel(requestId: string): void {
     try {
@@ -85,6 +95,7 @@ export function useMatchAIAnalysis(game: MaybeRefOrGetter<Game | null>) {
    * 正确性不依赖取消：旧 Channel 已摘回调、runToken 也已作废，迟到事件不会进状态。
    */
   function cancelInFlight(): void {
+    clearOrphanTimer()
     if (!inFlight) return
     const requestId = inFlight
     const seen = inFlightSeen
@@ -105,8 +116,6 @@ export function useMatchAIAnalysis(game: MaybeRefOrGetter<Game | null>) {
   })
   const aiStateLabel = computed(() => {
     switch (aiState.value) {
-      case 'profiles':
-        return '正在加载玩家近期数据...'
       case 'attribution':
         return 'AI 正在归因...'
       case 'critique':
@@ -123,6 +132,7 @@ export function useMatchAIAnalysis(game: MaybeRefOrGetter<Game | null>) {
     aiLoading.value = false
     inFlight = null
     inFlightChannel = null
+    clearOrphanTimer()
   }
 
   function fail(reason: string): void {
@@ -132,6 +142,7 @@ export function useMatchAIAnalysis(game: MaybeRefOrGetter<Game | null>) {
     aiLoading.value = false
     inFlight = null
     inFlightChannel = null
+    clearOrphanTimer()
   }
 
   function handleEvent(evt: ReviewEvent): void {
@@ -213,6 +224,13 @@ export function useMatchAIAnalysis(game: MaybeRefOrGetter<Game | null>) {
         },
         onEvent: channel
       })
+      // 命令返回却没有终止事件（如 Rust 侧 Channel 发送失败按取消处理）：宽限后仍未收尾则报错，避免加载态卡死
+      if (token === runToken && inFlight === requestId) {
+        clearOrphanTimer()
+        orphanTimer = setTimeout(() => {
+          if (token === runToken && inFlight === requestId) fail('AI 复盘意外中断，请重试')
+        }, ORPHAN_GRACE_MS)
+      }
     } catch (error: unknown) {
       if (token !== runToken) return
       fail((error as Error)?.message || String(error) || '未知错误')

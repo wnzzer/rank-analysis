@@ -306,4 +306,52 @@ describe('useMatchAIAnalysis', () => {
     expect(result.aiError.value).toBeNull()
     unmount()
   })
+
+  /** 让 analyze_match_ai 立即 resolve（命令返回，但不一定有终止事件） */
+  function armResolving(): void {
+    h.invoke.mockImplementation(() => Promise.resolve(true))
+  }
+
+  it('invoke 返回却无终止事件：宽限后进入 error 态', async () => {
+    armResolving()
+    const { result, unmount } = setup()
+    await result.ensureOverview()
+    await flush()
+    expect(result.aiLoading.value).toBe(true)
+    vi.advanceTimersByTime(1600)
+    expect(result.aiState.value).toBe('error')
+    expect(result.aiLoading.value).toBe(false)
+    expect(result.aiError.value).toBe('AI 复盘意外中断，请重试')
+    unmount()
+  })
+
+  it('invoke 返回后宽限内终止事件到达：不报错', async () => {
+    armResolving()
+    const { result, unmount } = setup()
+    await result.ensureOverview()
+    await flush()
+    send(0, { kind: 'content', markdown: '正文' })
+    send(0, { kind: 'done', cached: false })
+    vi.advanceTimersByTime(3000)
+    expect(result.aiState.value).toBe('done')
+    expect(result.aiError.value).toBeNull()
+    unmount()
+  })
+
+  it('宽限内切换目标：新请求不受旧定时器影响', async () => {
+    armResolving()
+    const { result, unmount } = setup()
+    await result.ensureOverview()
+    await flush()
+    h.invoke.mockImplementation((cmd: string) =>
+      cmd === 'analyze_match_ai' ? new Promise(() => {}) : Promise.resolve(true)
+    )
+    void result.requestPlayer(3)
+    await flush()
+    vi.advanceTimersByTime(3000)
+    expect(result.aiState.value).toBe('attribution')
+    expect(result.aiLoading.value).toBe(true)
+    expect(result.aiError.value).toBeNull()
+    unmount()
+  })
 })
