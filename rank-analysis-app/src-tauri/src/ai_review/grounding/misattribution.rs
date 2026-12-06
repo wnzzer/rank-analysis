@@ -903,29 +903,38 @@ mod perf_tests {
 
     #[test]
     fn long_whitespace_runs_stay_linear() {
-        let ws = " ".repeat(10000);
-        let tab = "\t".repeat(10000);
-        let cases = [
-            format!("- 赵信：5{ws}"),
-            format!("- 赵信：5{ws}k{ws}"),
-            format!("- 赵信：5{ws}%{ws}的{ws}"),
-            format!("- 赵信：KDA{ws}"),
-            format!("- 赵信：参团{ws}仅{ws}"),
-            format!("- 赵信：经济{ws}5{ws}"),
-            format!("- 赵信：全队{ws}5{ws}"),
-            format!("- 赵信：5{ws}次{ws}"),
-            format!("- 赵信：1 2 3 4 5 {tab}"),
-            format!("- 赵信：{ws}10 杀 {ws}男枪"),
+        // 判线性看「输入放大 4 倍、耗时放大多少倍」：线性约 4 倍、二次方约 16 倍。
+        // 不用绝对耗时阈值——并行跑全量测试时机器负载会让单例偶发超时。
+        let shapes: [fn(&str) -> String; 10] = [
+            |w| format!("- 赵信：5{w}"),
+            |w| format!("- 赵信：5{w}k{w}"),
+            |w| format!("- 赵信：5{w}%{w}的{w}"),
+            |w| format!("- 赵信：KDA{w}"),
+            |w| format!("- 赵信：参团{w}仅{w}"),
+            |w| format!("- 赵信：经济{w}5{w}"),
+            |w| format!("- 赵信：全队{w}5{w}"),
+            |w| format!("- 赵信：5{w}次{w}"),
+            |w| format!("- 赵信：1 2 3 4 5 {}", w.replace(' ', "	")),
+            |w| format!("- 赵信：{w}10 杀 {w}男枪"),
         ];
         let m = material();
-        for c in &cases {
-            let t = Instant::now();
-            let _ = strip_misattributed_sentences(c, &m);
+        let best_of = |text: &str| {
+            (0..3)
+                .map(|_| {
+                    let t = Instant::now();
+                    let _ = strip_misattributed_sentences(text, &m);
+                    t.elapsed().as_secs_f64()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        for shape in shapes {
+            let small = best_of(&shape(&" ".repeat(2500)));
+            let big = best_of(&shape(&" ".repeat(10000)));
+            // 小输入太快（< 1ms）时比值不可靠，以 1ms 为下限
+            let ratio = big / small.max(0.001);
             assert!(
-                t.elapsed().as_millis() < 1000,
-                "slow: {}ms for {:?}",
-                t.elapsed().as_millis(),
-                &c[..30]
+                ratio < 9.0,
+                "非线性：放大 4 倍耗时 {ratio:.1} 倍（{small:.4}s → {big:.4}s）"
             );
         }
     }
