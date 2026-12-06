@@ -622,7 +622,7 @@ mod golden {
     fn summary_matches_ts_golden() {
         let g: Golden = serde_json::from_str(GOLDEN).expect("黄金可解析");
         assert_eq!((g.version, g.kind.as_str()), (1, "ai-eval-summary"));
-        assert_eq!(g.scenarios.len(), 3);
+        assert_eq!(g.scenarios.len(), 6);
         for sc in &g.scenarios {
             let dir = std::env::temp_dir().join(format!(
                 "aie-summary-golden-{}-{}",

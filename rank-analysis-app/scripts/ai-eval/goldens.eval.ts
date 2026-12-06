@@ -437,6 +437,85 @@ function buildScenario(
   return { name, files, variants: order, stats, markdown }
 }
 
+/**
+ * 由现成的结果文件文本跑 TS 汇总。
+ * @param name - 场景名
+ * @param files - 变体 → jsonl 全文
+ * @returns 场景黄金
+ */
+function scenarioFromFiles(name: string, files: Record<string, string>) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `aie-${name}-`))
+  for (const [v, text] of Object.entries(files))
+    fs.writeFileSync(path.join(dir, `${v}.jsonl`), text)
+  const { variants: order, stats, markdown } = summarizeDir(dir)
+  fs.rmSync(dir, { recursive: true, force: true })
+  return { name, files, variants: order, stats, markdown }
+}
+
+/**
+ * 门槛恰好相等的一个变体：10 行成功（8 行 6 条合法引用、1 行 1 条、1 行无卡片的 1 条错误引用
+ * → 50 条引用 1 个错误 = 0.02）、每篇恰 1 个无引用过程句（= 1.0）、统一耗时、外加 1 行 Stage 1 失败。
+ * @param variant - 变体名
+ * @param s1Ms - Stage 1 耗时
+ * @param s2Ms - Stage 2 耗时
+ * @returns jsonl 全文
+ */
+function gateEqualFile(variant: string, s1Ms: number, s2Ms: number): string {
+  const cards: Card[] = [{ id: 'D1', text: '参团不足' }]
+  const rows: Array<Record<string, unknown>> = []
+  const base = (i: number, ok: boolean) => ({
+    variant,
+    gameId: 2000 + i,
+    queueId: 420,
+    run: 1,
+    mode: i % 2 ? 'player' : 'overview',
+    model: 'm',
+    ok,
+    attribution: { winReason: '[T1] 滚雪球', verdicts: [] }
+  })
+  for (let i = 0; i < 10; i++) {
+    const cites = i < 8 ? 6 : i === 8 ? 1 : 1
+    const body = Array.from(
+      { length: cites },
+      (_, k) => `[${i === 9 ? 'D2' : 'D1'}] 参团不足${k}。`
+    )
+    rows.push({
+      ...base(i, true),
+      mode: 'overview',
+      s1Ms,
+      s1Retried: false,
+      s2Ms,
+      promptChars: 10,
+      prompt: '参团 50',
+      output: `他死于河道。参团50。\n${body.join('\n')}`,
+      cards: i === 9 ? [] : cards
+    })
+  }
+  rows.push({ ...base(10, false), mode: 'overview', stage: 'attribution', error: 'HTTP 500' })
+  return rows.map(r => JSON.stringify(r)).join('\n') + '\n'
+}
+
+/** 改进建议段的随机用例：有引用 / 无引用的 -、* 要点，缩进，后接别的小节 */
+function makeAdviceCases(n: number): Case[] {
+  const rnd = mulberry32(515)
+  const pick = <T>(xs: T[]): T => xs[Math.floor(rnd() * xs.length)]
+  const marks = ['- ', '* ', '  - ', '\t* ', '-', '- ']
+  const cites = ['[D2]', '[F1]', '[ d3 ]', '[T1]', '[X5]', '']
+  const out: Case[] = []
+  for (let i = 0; i < n; i++) {
+    let output =
+      pick(['## 关键时刻\n- [D2] 14:32 死于龙坑。\n', '开场白。\n', '']) + '## 改进建议\n'
+    const bullets = 1 + Math.floor(rnd() * 6)
+    for (let k = 0; k < bullets; k++) {
+      const c = pick(cites)
+      output += `${pick(marks)}${rnd() < 0.5 ? c + ' ' : ''}多参团${k}${rnd() < 0.3 ? ' ' + c : ''}。\n`
+    }
+    if (rnd() < 0.5) output += pick(['## 一句话定论\n- 收尾 [D2]\n', '# 标题\n- 别的小节\n'])
+    out.push({ output, prompt: '', cards: CARD_POOL.filter(() => rnd() < 0.5) })
+  }
+  return out
+}
+
 interface BRow {
   gameId: number
   queueId: number
@@ -684,7 +763,7 @@ describe('ai-eval goldens', () => {
     const metrics = {
       version: 1,
       kind: 'ai-eval-metrics',
-      cases: cases.map(c => ({ ...c, expected: expectedOf(c) })),
+      cases: [...cases, ...makeAdviceCases(20)].map(c => ({ ...c, expected: expectedOf(c) })),
       labelAgreement: makeAgreementCases(200),
       percentile: makePercentileCases(200),
       mulberry32: { seed: 20261107, values: Array.from({ length: 64 }, () => seq()) }
@@ -695,6 +774,26 @@ describe('ai-eval goldens', () => {
       kind: 'ai-eval-summary',
       scenarios: SCENARIOS.map(s => buildScenario(s.name, s.variants, cases, rnd))
     }
+    // 追加场景（在随机场景之后，不改变既有黄金）
+    const gateEq = scenarioFromFiles('gate-equality', {
+      V0: gateEqualFile('V0', 400, 600),
+      S: gateEqualFile('S', 500, 1000)
+    })
+    const sStats = gateEq.stats.S
+    expect(sStats.renderedCitationErrorRate).toBe(0.02)
+    expect(sStats.uncitedProcessPerDoc).toBe(1)
+    expect(sStats.p50Ms).toBe(gateEq.stats.V0.p50Ms * 1.5)
+    expect(sStats.fabricatedRate).toBe(gateEq.stats.V0.fabricatedRate)
+    expect(gateEq.markdown).not.toContain('❌')
+    expect(gateEq.markdown).not.toContain('n/a')
+    expect(gateEq.markdown.match(/✅/g)?.length).toBe(6)
+    const v0Only = buildScenario('v0-only', [['V0', 12, {}]], cases, rnd)
+    expect(v0Only.markdown).toContain('## 门槛\n\n\n')
+    const emptyVariant = scenarioFromFiles('v0-and-empty-variant', {
+      V0: buildScenario('tmp', [['V0', 15, {}]], cases, rnd).files.V0,
+      S: ''
+    })
+    summary.scenarios.push(gateEq, v0Only, emptyVariant)
     expect(summary.scenarios[0].variants).toEqual(['V0', 'S', 'S0', 's1', 'S9', 'V1b', 'V1pre'])
     expect(summary.scenarios[0].markdown).toContain('### S\n')
     expect(summary.scenarios[0].markdown).toContain('⚠️ n/a（无成功样本）')

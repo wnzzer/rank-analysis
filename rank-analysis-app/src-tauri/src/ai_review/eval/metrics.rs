@@ -497,7 +497,7 @@ mod golden {
     #[test]
     fn metrics_match_ts_golden() {
         let g = golden();
-        assert!(g.cases.len() >= 420, "用例太少：{}", g.cases.len());
+        assert!(g.cases.len() >= 440, "用例太少：{}", g.cases.len());
         for (i, c) in g.cases.iter().enumerate() {
             let got = Expected {
                 fabricated: fabricated_number_rate(&c.output, &c.prompt),
