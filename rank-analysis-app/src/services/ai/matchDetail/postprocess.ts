@@ -417,7 +417,7 @@ export interface CleanOptions {
 /**
  * 清洗模型输出：评分黑话 → 引用规范化 / 修复 / 剔除 → 张冠李戴 → 材料外数字 → 章节重排 → 去重。
  * 原 renderAnalysisReport 的清洗段原样抽出；AI 复盘的生产清洗已在 Rust（ai_review::grounding::clean_report），
- * 这里保留给对局页 AI 分析、ai-eval 与对拍黄金生成（3b-2 / 子项目 2 删除）。
+ * 这里保留给对局页 AI 分析与对拍黄金生成（子项目 2 / 3c 删除；ai-eval 已于 3b-2 迁 Rust）。
  * @param markdown - 模型输出（可为流式中间态）
  * @param opts - 清洗材料；缺省只做黑话剔除与去重
  * @returns 清洗后的 markdown；空输入返回空串
