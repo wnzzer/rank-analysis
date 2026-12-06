@@ -40,6 +40,9 @@ impl CliArgs {
                 out.flags.insert(key.to_string());
             } else if value_keys.contains(&key) {
                 let (_, v) = it.next().ok_or_else(|| format!("--{key} 缺少取值"))?;
+                if v.starts_with("--") {
+                    return Err(format!("--{key} 缺少取值"));
+                }
                 out.values.insert(key.to_string(), v.clone());
             } else {
                 return Err(format!("未知参数：--{key}"));
@@ -98,6 +101,7 @@ mod tests {
     fn rejects_unknown_and_missing_values() {
         assert!(CliArgs::parse(&args(&["--nope"]), &["runs"], &[]).is_err());
         assert!(CliArgs::parse(&args(&["--runs"]), &["runs"], &[]).is_err());
+        assert!(CliArgs::parse(&args(&["--runs", "--fresh"]), &["runs"], &["fresh"]).is_err());
         let e = CliArgs::parse(&args(&["301234567890"]), &["runs"], &[]).unwrap_err();
         assert!(!e.contains("301234567890"), "报错不回显参数原文：{e}");
         let a = CliArgs::parse(&args(&["--runs", "x"]), &["runs"], &[]).unwrap();

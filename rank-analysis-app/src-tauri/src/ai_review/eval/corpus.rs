@@ -78,7 +78,15 @@ fn write_json_file<T: Serialize + ?Sized>(
         serde_json::to_string(v)
     }
     .map_err(|_| format!("{what}序列化失败"))?;
-    std::fs::write(path, text).map_err(|e| format!("写{what}失败：{}", e.kind()))
+    // 先写同目录临时文件再 rename：中途失败不会留下半截文件
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    std::fs::write(&tmp, text).map_err(|e| format!("写{what}失败：{}", e.kind()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("写{what}失败：{}", e.kind())
+    })
 }
 
 impl Corpus {
@@ -168,18 +176,93 @@ pub struct ImportStats {
     pub with_timeline: usize,
     /// 时长 < 300 秒（重开局）
     pub skipped_short: usize,
+    /// gameId 与前面的文件重复（保留第一个，同 capture.mjs）
+    pub skipped_duplicate: usize,
     /// 不是 JSON / 缺 gameId / 时间线解析失败
     pub skipped_bad: usize,
     /// 队列 → 局数
     pub queues: BTreeMap<i64, usize>,
 }
 
+/// 语料目录里允许存在的条目（替换目标前的安全检查：出现其他东西说明 `--out` 可能指错了）
+const KNOWN_ENTRIES: &[&str] = &[
+    "index.json",
+    "champions.json",
+    "items.json",
+    "games",
+    "slim",
+];
+
+fn sibling(dir: &Path, suffix: &str) -> PathBuf {
+    let mut name = dir.as_os_str().to_owned();
+    name.push(format!(".{suffix}-{}", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// 目标目录不存在、为空、或只含语料文件才允许被整体替换
+fn check_replaceable(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("读目标目录失败：{}", e.kind()))?;
+    for e in rd.flatten() {
+        let known = e
+            .file_name()
+            .to_str()
+            .is_some_and(|n| KNOWN_ENTRIES.contains(&n));
+        if !known {
+            return Err("目标目录含语料以外的文件，拒绝替换（--out 是否指错了？）".into());
+        }
+    }
+    Ok(())
+}
+
+/// 导入并**整体替换**目标语料目录（旧的 `games/`、`slim/` 等不会残留）。
+///
+/// 先在 `<out>.tmp-<pid>` 里建好整套语料，成功后才把旧目录改名为 `<out>.old-<pid>`、
+/// 临时目录改名为 `<out>`、再删旧目录；失败时删除临时目录，目标保持原样。
+/// 目标里有语料以外的文件时拒绝替换。
+pub fn import_corpus(src: &Path, out: &Corpus) -> Result<ImportStats, String> {
+    check_replaceable(out.dir())?;
+    let tmp = sibling(out.dir(), "tmp");
+    let _ = std::fs::remove_dir_all(&tmp);
+    let built = import_into(src, &Corpus::new(&tmp));
+    let stats = match built {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
+    };
+    let old = sibling(out.dir(), "old");
+    let _ = std::fs::remove_dir_all(&old);
+    let had_old = out.dir().exists();
+    if had_old {
+        if let Err(e) = std::fs::rename(out.dir(), &old) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(format!("替换目标目录失败：{}", e.kind()));
+        }
+    }
+    if let Err(e) = std::fs::rename(&tmp, out.dir()) {
+        if had_old {
+            let _ = std::fs::rename(&old, out.dir());
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!("替换目标目录失败：{}", e.kind()));
+    }
+    if had_old {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    Ok(stats)
+}
+
 /// 把 scratchpad 的 `{ game, slim }` 语料目录（如本人 50 局 `parity-corpus/`）转成评测语料。
 ///
 /// - 每个 `*.json`（`champions.json` 除外）一局，按文件名排序；`game` 为 app 序列化的 `Game`（顶层只有本人）
 /// - 时长 < 300 秒跳过；坏文件跳过并计数；`slim` 为 null 时只写对局文件
+/// - 同 gameId 只留第一个，重复的计 `skipped_duplicate`
 /// - `index.json` 重写为本次导入的局；`champions.json` 原样转存（源里没有则报错）
-pub fn import_corpus(src: &Path, out: &Corpus) -> Result<ImportStats, String> {
+fn import_into(src: &Path, out: &Corpus) -> Result<ImportStats, String> {
     let champions: Vec<ChampionOption> =
         read_json(&src.join("champions.json"), "源 champions.json ")?;
     let mut files: Vec<PathBuf> = std::fs::read_dir(src)
@@ -193,6 +276,7 @@ pub fn import_corpus(src: &Path, out: &Corpus) -> Result<ImportStats, String> {
     files.sort();
     let mut stats = ImportStats::default();
     let mut index = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for path in files {
         let Ok(v) = read_json::<Value>(&path, "语料文件") else {
             stats.skipped_bad += 1;
@@ -203,6 +287,10 @@ pub fn import_corpus(src: &Path, out: &Corpus) -> Result<ImportStats, String> {
             stats.skipped_bad += 1;
             continue;
         };
+        if !seen.insert(game_id) {
+            stats.skipped_duplicate += 1;
+            continue;
+        }
         let duration = game["gameDuration"].as_i64().unwrap_or(0);
         if duration < REMAKE_MAX_SECONDS {
             stats.skipped_short += 1;
@@ -346,5 +434,142 @@ mod tests {
         std::fs::write(root.join("slim").join("301234567890.json"), "{坏").unwrap();
         let e = c.slim(301_234_567_890).unwrap_err();
         assert!(!e.contains("301234567890"), "{e}");
+    }
+
+    fn game_with(v: &str, id: i64, slim: Value) -> String {
+        let mut x: Value = serde_json::from_str(v).unwrap();
+        x["game"]["gameId"] = serde_json::json!(id);
+        x["slim"] = slim;
+        x.to_string()
+    }
+
+    fn champs(src: &Path) {
+        std::fs::write(src.join("champions.json"), r#"[{"value":1,"label":"甲"}]"#).unwrap();
+    }
+
+    #[test]
+    fn null_slim_imports_without_slim_file_and_bad_slim_counts_as_bad() {
+        let root = tmp("slim");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        champs(&src);
+        std::fs::write(src.join("1.json"), game_with(REG_A, 1, Value::Null)).unwrap();
+        std::fs::write(
+            src.join("2.json"),
+            game_with(REG_B, 2, serde_json::json!("坏")),
+        )
+        .unwrap();
+        let out = Corpus::new(root.join("fixtures"));
+        let s = import_corpus(&src, &out).unwrap();
+        assert_eq!((s.imported, s.with_timeline, s.skipped_bad), (1, 0, 1));
+        assert!(out.game(1).is_ok());
+        assert!(out.slim(1).unwrap().is_none());
+        assert!(out.game(2).is_err());
+    }
+
+    #[test]
+    fn duplicate_game_id_keeps_first() {
+        let root = tmp("dup");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        champs(&src);
+        std::fs::write(src.join("a.json"), game_with(REG_A, 7, Value::Null)).unwrap();
+        std::fs::write(src.join("b.json"), game_with(REG_B, 7, Value::Null)).unwrap();
+        let out = Corpus::new(root.join("fixtures"));
+        let s = import_corpus(&src, &out).unwrap();
+        assert_eq!((s.imported, s.skipped_duplicate), (1, 1));
+        let a: Value = serde_json::from_str(REG_A).unwrap();
+        assert_eq!(
+            out.game(7).unwrap().game["participants"],
+            a["game"]["participants"]
+        );
+    }
+
+    #[test]
+    fn reimport_replaces_whole_corpus() {
+        let root = tmp("reimport");
+        let out = Corpus::new(root.join("fixtures"));
+        // 旧语料：局 9（带时间线）与局 1 的 slim
+        let old = GameFile {
+            platform_id: "X".into(),
+            game: serde_json::json!({"gameId": 9}),
+            details: None,
+        };
+        out.write_game(9, &old).unwrap();
+        out.write_json("items.json", &serde_json::json!([]))
+            .unwrap();
+        let a: Value = serde_json::from_str(REG_A).unwrap();
+        let slim: SlimTimeline = serde_json::from_value(a["slim"].clone()).unwrap();
+        out.write_slim(9, &slim).unwrap();
+        out.write_slim(1, &slim).unwrap();
+        // 新源：局 1 无 slim
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        champs(&src);
+        std::fs::write(src.join("1.json"), game_with(REG_A, 1, Value::Null)).unwrap();
+        import_corpus(&src, &out).unwrap();
+        assert!(out.game(9).is_err());
+        assert!(out.slim(9).unwrap().is_none());
+        assert!(out.slim(1).unwrap().is_none(), "旧 slim 不应残留");
+        assert!(out.game(1).is_ok());
+        assert!(!out.dir().join("items.json").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-") || n.contains(".old-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn failed_import_leaves_target_untouched() {
+        let root = tmp("fail");
+        let out = Corpus::new(root.join("fixtures"));
+        let old = GameFile {
+            platform_id: "X".into(),
+            game: serde_json::json!({"gameId": 9}),
+            details: None,
+        };
+        out.write_game(9, &old).unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("1.json"), game_with(REG_A, 1, Value::Null)).unwrap();
+        assert!(import_corpus(&src, &out).is_err(), "源缺 champions.json");
+        assert_eq!(out.game(9).unwrap(), old);
+        assert!(!root.join("fixtures").join("index.json").exists());
+        let tmps = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(tmps, 0);
+    }
+
+    #[test]
+    fn empty_source_imports_nothing() {
+        let root = tmp("empty");
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        champs(&src);
+        let out = Corpus::new(root.join("fixtures"));
+        let s = import_corpus(&src, &out).unwrap();
+        assert_eq!(s.imported, 0);
+        assert!(out.index().unwrap().is_empty());
+        assert_eq!(out.champions().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn refuses_to_replace_dir_with_unrecognised_files() {
+        let root = tmp("refuse");
+        let target = root.join("fixtures");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("notes.txt"), "别删").unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        champs(&src);
+        let e = import_corpus(&src, &Corpus::new(&target)).unwrap_err();
+        assert!(e.contains("拒绝"), "{e}");
+        assert!(target.join("notes.txt").exists());
     }
 }
