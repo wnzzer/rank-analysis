@@ -80,7 +80,7 @@
 - worker 中转不走 `stream_chat`（根路径 + `enable_thinking`），DashScope 直连走 `stream_chat` 并把总超时放宽到 120s
 - 盲评页 `pairId` 改为 `g<局序号>-<模式>`，局标签去掉 gameId 与时间；链接协议做白名单清洗、图片丢弃；`pulldown-cmark` 为 dev-dependency
 - 语料：capture 合并写 `index.json`，import 整体替换语料；默认路径相对 crate 目录
-- 对拍：`src-tauri/tests/fixtures/ai-eval/{metrics,summary}.golden.json`（合成数据，TS 生成器已随目录删除，黄金冻结为回归基线）
+- 对拍：`src-tauri/tests/fixtures/ai-eval/{metrics,summary,blind}.golden.json`（合成数据，TS 生成器已随目录删除，黄金冻结为回归基线）
 - capture 直接写裁剪时间线（替代 `dump_slim_fixtures` + `backfill-positions.mjs`）；`export-regression.mjs` 不移植
 - LCU 凭据代码抽到 `examples/baseline_collect/lcu.rs`，两程序共用
 - 真实小跑（Task 9，2026-12-06，import 48 局）：6/6 次模型调用成功（DashScope 直连，deepseek-v4.1-flash-1017，p50 6562 ms），续跑跳过全部 6 项；summary：fabricatedRate 0.002、renderedCitationErrorRate 0.012、uncitedProcessPerDoc 0.167、scoreJargon 0；blind / unblind 冒烟通过；隐私核对：blind / key / summary 中 gameId 命中 0 次
