@@ -1,0 +1,9 @@
+//! # AI 复盘离线评测（子项目 3b-2：TS `scripts/ai-eval/` 迁 Rust）
+//!
+//! 设计见 `docs/superpowers/specs/2026-12-06-ai-eval-rust-design.md`。程序在 `examples/ai_eval_*`（不进安装包）。
+//!
+//! - `metrics`：自动硬指标（TS `metrics.ts`）
+//!
+//! 隐私：语料与结果只放 `scripts/ai-eval/{fixtures,results}`（不入库）；本模块不打印玩家名、puuid、gameId。
+
+pub mod metrics;
