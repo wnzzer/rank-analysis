@@ -20,6 +20,7 @@ import {
   type StreamCallbacks
 } from '@renderer/services/ai'
 import { renderAnalysisReport } from '@renderer/services/ai/matchDetail/renderReport'
+import { cleanReportMarkdown } from '@renderer/services/ai/matchDetail/postprocess'
 import type { SessionData } from '@renderer/types/domain/gaming'
 import type { OpggMode } from '@renderer/services/opgg'
 
@@ -49,7 +50,7 @@ export function useGamingAIAnalysis(
   const result = ref('')
   const showPanel = ref(false)
 
-  const renderedResult = computed(() => renderAnalysisReport(result.value))
+  const renderedResult = computed(() => renderAnalysisReport(cleanReportMarkdown(result.value)))
   /** 面板标题：选人期是「阵容分析」，对局中/赛后沿用旧的「AI 分析」 */
   const panelTitle = computed(() =>
     sessionData.phase === 'ChampSelect' ? '选人期阵容分析' : 'AI 分析'

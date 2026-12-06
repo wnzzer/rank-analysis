@@ -1,10 +1,27 @@
 import { describe, it, expect } from 'vitest'
-import { renderAnalysisReport } from '../renderReport'
+import { renderAnalysisReport as render } from '../renderReport'
+import { cleanReportMarkdown, type SectionVerdict } from '../postprocess'
+import type { MisattributionMaterial } from '../misattribution'
+import type { TimelineCard } from '../../shared/timeline'
+
+/** 旧 renderAnalysisReport 的等价组合：TS 清洗 + 纯渲染（继续作为清洗 oracle 的回归） */
+function renderAnalysisReport(
+  markdown: string,
+  verdicts?: SectionVerdict[],
+  allowedNumbers?: Set<number>,
+  cards?: TimelineCard[],
+  entityFacts?: MisattributionMaterial
+): string {
+  return render(
+    cleanReportMarkdown(markdown, { verdicts, allowedNumbers, cards, entityFacts }),
+    cards
+  )
+}
 
 describe('renderAnalysisReport citation normalization', () => {
   const cards = [
     { id: 'I4', kind: 'item', subjects: [1], minute: 1, text: '出装卡', numbers: [], weight: 1 }
-  ] as unknown as Parameters<typeof renderAnalysisReport>[3]
+  ] as unknown as TimelineCard[]
 
   it('normalizes spaced citations and drops bogus tags when cards are present', () => {
     const html = renderAnalysisReport(
