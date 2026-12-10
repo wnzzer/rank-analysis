@@ -49,8 +49,9 @@ pub struct MatchAnalysis {
 
 /// 经登记表落地、需要分阶段对拍的行为修复开关（P3 起，登记见 `parity::STAGED_FIXES`）。
 ///
-/// 生产路径一律 [`Fixes::ALL`]（[`analyze`] 与各模块不带 `_with` 的入口）；关掉某项只给 `parity` 的分阶段对拍与
-/// `examples/label_agreement` 的修复前后复测用。子项目 2 删除对拍时一并删除这些开关（把 `ALL` 的分支内联）
+/// 生产路径默认 [`Fixes::ALL`]（[`analyze`] 与各模块不带 `_with` 的入口）；例外：AI 复盘用
+/// `ai_review::AI_REVIEW_FIXES`（= [`Fixes::NONE`]），与仍由 TS 计算的复盘页标签一致，子项目 2 切评分时改为 `ALL`。
+/// 其余关掉某项的用法只给 `parity` 的分阶段对拍与 `examples/label_agreement` 的修复前后复测用。子项目 2 删除对拍时一并删除这些开关（把 `ALL` 的分支内联）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fixes {
     /// P3-L1 新标签体系（`scoring::labels::decide_label_p3`）

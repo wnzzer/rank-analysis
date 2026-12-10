@@ -1,26 +1,19 @@
 /**
  * AI 分析对外 API：
  * - 游戏中整队分析（analyzeGameWithAI/Stream）— 保留旧实现
- * - 单场战绩复盘（analyzeMatchDetailWithAI/Stream）— 转发到 matchDetail 双阶段流水线
+ * - 单场战绩复盘已迁 Rust（命令 analyze_match_ai，前端见 useMatchAIAnalysis）
  */
 
-import type { Game } from '@renderer/types/domain/match'
 import type { SessionData } from '@renderer/types/domain/gaming'
 import type { OpggMode } from '@renderer/services/opgg'
 import { getConfigByIpc } from '@renderer/services/ipc'
 import { CONFIG_KEYS } from '@renderer/services/configKeys'
-import type { AIAnalysisResult, MatchDetailAnalysisOptions, StreamCallbacks } from './types'
+import type { AIAnalysisResult, StreamCallbacks } from './types'
 import { loadChampionNames } from './champion-names'
 import { DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT, requestAIContentStream } from './stream'
 import { resolveModel } from './modelConfig'
 import { buildPlayerAnalysisPrompt, buildTeamAnalysisPrompt } from './prompts/team'
 import { buildChampSelectPrompt } from './prompts/champSelect'
-import { analyzeMatchDetail, REMAKE_MAX_SECONDS } from './matchDetail'
-import { fetchMatchTimeline, supportsTimeline } from './shared/timeline/fetch'
-import type { TimelineCard, TimelineStatus } from './shared/timeline'
-import type { AttributionResult } from './matchDetail'
-import type { MisattributionMaterial } from './matchDetail/misattribution'
-import type { RecentPlayerProfile } from './shared/types'
 
 export type {
   AIAnalysisResult,
@@ -95,87 +88,4 @@ export async function analyzeChampSelectWithAIStream(
     console.error('Champ select AI analysis error:', error)
     callbacks.onError(error.message || '网络请求失败')
   }
-}
-
-/**
- * 单场战绩复盘（TS 评分归因 + 单次 Stage 2 流式调用）。
- *
- * @param game        LCU Game 对象
- * @param callbacks   流式回调
- * @param options     mode: 'overview' 整局锐评 / 'player' 单人复盘（需 participantId）。
- *                    归因骨架由 TS 确定性生成（两模式共享），Stage 2 按模式与目标玩家分别缓存。
- * @param extras      profileMap 与词库样本（可选）
- */
-export async function analyzeMatchDetailWithAIStream(
-  game: Game,
-  callbacks: StreamCallbacks,
-  options: MatchDetailAnalysisOptions = {},
-  extras?: {
-    profileMap?: Map<string, RecentPlayerProfile | null> | null
-    vocabSamples?: string[]
-    /** 归因骨架就绪回调(UI 用名册做章节确定性重排) */
-    onAttribution?: (attribution: AttributionResult) => void
-    /** Stage 2 材料数字白名单回调(UI 用它剔除模型编造数字的句子) */
-    onStage2Material?: (allowedNumbers: Set<number>) => void
-    /** 时间线卡片回调（引用角标用） */
-    onTimelineCards?: (cards: TimelineCard[] | null) => void
-    /** 时间线拉取状态回调（unavailable 时 UI 显示降级提示） */
-    onTimelineStatus?: (status: TimelineStatus) => void
-    /** 玩家身份与指标(UI 用它剔除张冠李戴的句子) */
-    onEntityFacts?: (material: MisattributionMaterial) => void
-  }
-): Promise<void> {
-  try {
-    // 重开局不拉时间线（门面会直接短路）；只有峡谷/大乱斗地图的卡片有意义。
-    // 时间线与英雄名并行加载：SGP 慢时不叠加等待（结果按 gameId 记忆，切 tab 不重拉）
-    const wantTimeline = game.gameDuration >= REMAKE_MAX_SECONDS && supportsTimeline(game)
-    const [, { timeline, status }] = await Promise.all([
-      loadChampionNames(),
-      wantTimeline
-        ? fetchMatchTimeline(game)
-        : Promise.resolve({ timeline: null, status: 'disabled' as const })
-    ])
-    extras?.onTimelineStatus?.(status)
-    const out = await analyzeMatchDetail(game, extras?.profileMap ?? null, callbacks, {
-      vocabSamples: extras?.vocabSamples,
-      mode: options.mode,
-      participantId: options.participantId,
-      onAttribution: extras?.onAttribution,
-      onStage2Material: extras?.onStage2Material,
-      timeline,
-      onTimelineCards: extras?.onTimelineCards,
-      onEntityFacts: extras?.onEntityFacts
-    })
-    if (!out.ok && out.stage === 'critique' && out.fallbackMarkdown) {
-      // The Stage 2 stream already called onError; emit the fallback so UI shows something
-      callbacks.onChunk(out.fallbackMarkdown)
-      callbacks.onDone()
-    }
-  } catch (error: any) {
-    console.error('Match detail AI stream analysis error:', error)
-    callbacks.onError(error.message || '网络请求失败')
-  }
-}
-
-/**
- * 兼容旧 API：聚合流式输出为一次性结果。
- */
-export async function analyzeMatchDetailWithAI(
-  game: Game,
-  options: MatchDetailAnalysisOptions = {}
-): Promise<AIAnalysisResult> {
-  return new Promise(resolve => {
-    let full = ''
-    analyzeMatchDetailWithAIStream(
-      game,
-      {
-        onChunk: c => {
-          full += c
-        },
-        onDone: () => resolve({ success: true, content: full }),
-        onError: err => resolve({ success: false, error: err })
-      },
-      options
-    )
-  })
 }

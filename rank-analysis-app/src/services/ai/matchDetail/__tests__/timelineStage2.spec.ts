@@ -4,11 +4,21 @@
 import { describe, it, expect } from 'vitest'
 import { buildStage2Prompt } from '../prompts/stage2-critique'
 import { buildStage2PlayerPrompt } from '../prompts/stage2-player'
-import { stripInvalidCitations } from '../postprocess'
-import { renderAnalysisReport } from '../renderReport'
+import { cleanReportMarkdown, stripInvalidCitations } from '../postprocess'
+import { renderAnalysisReport as render } from '../renderReport'
 import type { MatchSnapshot } from '../../shared/snapshot'
 import { visibleCards, type TimelineCard } from '../../shared/timeline'
 import type { AttributionResult } from '../types'
+
+/** 旧 renderAnalysisReport 的等价组合：TS 清洗 + 纯渲染（继续作为清洗 oracle 的回归） */
+function renderAnalysisReport(
+  markdown: string,
+  _v?: undefined,
+  _n?: undefined,
+  cards?: TimelineCard[]
+): string {
+  return render(cleanReportMarkdown(markdown, { cards }), cards)
+}
 
 const cards: TimelineCard[] = [
   {

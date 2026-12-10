@@ -1,7 +1,7 @@
 /**
  * AI 复盘报告渲染：markdown → 带语义高亮的 HTML（纯函数，便于单测）。
  *
- * 两步：
+ * 清洗在调用方完成（见 cleanReportMarkdown / Rust clean_report）。两步：
  * 1. markdown-it 渲染（html:false 阻断 raw HTML，CSP 之外的 XSS 纵深防御），
  *    并按固定章节标题给 `<h2>` 着 section class（图标走 CSS ::before）。
  * 2. DOMParser 走查“仅文本节点”：数字包成 `.ai-num`、列表项首个「：」前的名字包成
@@ -11,18 +11,7 @@
  */
 
 import MarkdownIt from 'markdown-it'
-import {
-  dedupeSectionMentions,
-  resectionByLabels,
-  normalizeCitations,
-  repairCitations,
-  stripInvalidCitations,
-  stripScoreJargon,
-  stripUngroundedSentences,
-  type SectionVerdict
-} from './postprocess'
 import type { TimelineCard } from '../shared/timeline'
-import { stripMisattributedSentences, type MisattributionMaterial } from './misattribution'
 
 // html:false 阻断 AI/外部数据中夹带 raw HTML（XSS 防线，CSP 之外的纵深防御）
 const md = new MarkdownIt({ html: false, breaks: true, linkify: true })
@@ -61,41 +50,16 @@ md.renderer.rules.heading_open = (tokens, idx) => {
 const NUMBER_PATTERN = '\\d[\\d,]*(?:\\.\\d+)?(?:%|k|万)?'
 
 /**
- * 渲染 AI 复盘 markdown 为高亮 HTML。
- * 空输入返回空串；对部分 / 非法 markdown 不抛异常（流式每 chunk 都会调用）。
- * 处理顺序：评分黑话 → 引用规范化/修复/剔除无效引用 → 张冠李戴 → 材料外数字 → 章节重排 → 去重。
- * @param verdicts - 整局复盘的名册(name+label);传入时先按 label 确定性重排
- *   人物章节(模型排版不可信,见 postprocess.resectionByLabels),再去重。
- * @param allowedNumbers - Stage 2 材料数字白名单(整局/单人两模式均传入);传入时剔除含
- *   材料外数字的句子(模型编数字不可信,见 postprocess.stripUngroundedSentences)。
- * @param cards - 时间线卡片;传入时先剔除引用不存在卡片的句子,并把 [D3] 渲染为带原文悬浮的角标。
- * @param entityFacts - 玩家身份与指标;传入时剔除张冠李戴的句子
- *   (数字属于别人却写在点名对象头上,见 misattribution.stripMisattributedSentences)。
+ * 渲染 AI 复盘 markdown 为高亮 HTML（只做展示：markdown-it + 名字加粗 / 引用角标 / 数字高亮）。
+ * 清洗（黑话、引用、张冠李戴、数字接地、章节重排、去重）不在这里：AI 复盘由 Rust 清洗后推来，
+ * 对局页 AI 分析与 ai-eval 先调 postprocess.cleanReportMarkdown。
+ * 空输入返回空串；对部分 / 非法 markdown 不抛异常（流式每块都会调用）。
+ * @param markdown - 已清洗的 markdown
+ * @param cards - 时间线卡片；传入时把 [D3] 渲染为带原文悬浮的角标
  */
-export function renderAnalysisReport(
-  markdown: string,
-  verdicts?: SectionVerdict[],
-  allowedNumbers?: Set<number>,
-  cards?: TimelineCard[],
-  entityFacts?: MisattributionMaterial
-): string {
+export function renderAnalysisReport(markdown: string, cards?: TimelineCard[]): string {
   if (!markdown) return ''
-  // 评分黑话兜底始终生效：材料里没有分数时它什么也不删
-  const plain = stripScoreJargon(markdown)
-  const cited = cards?.length
-    ? stripInvalidCitations(
-        repairCitations(normalizeCitations(plain), cards),
-        new Set(cards.map(c => c.id))
-      )
-    : plain
-  // 张冠李戴：数字在材料里存在但属于别人，白名单拦不住，按「数字属于谁」逐句核对
-  const attributed = entityFacts ? stripMisattributedSentences(cited, entityFacts) : cited
-  const grounded = allowedNumbers?.size
-    ? stripUngroundedSentences(attributed, allowedNumbers)
-    : attributed
-  const sectioned = verdicts?.length ? resectionByLabels(grounded, verdicts) : grounded
-  // 确定性去重：模型偶发把同一玩家写进两个人物章节，代码层兜底（见 postprocess.ts）
-  return enhance(md.render(dedupeSectionMentions(sectioned)), cards)
+  return enhance(md.render(markdown), cards)
 }
 
 /** DOM 走查：名字加粗 + 数字高亮，仅改文本节点。 */

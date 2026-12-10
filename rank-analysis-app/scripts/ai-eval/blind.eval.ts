@@ -8,7 +8,7 @@ import { describe, it } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
 import { renderAnalysisReport } from '@renderer/services/ai/matchDetail/renderReport'
-import { extractNumbers } from '@renderer/services/ai/matchDetail/postprocess'
+import { cleanReportMarkdown, extractNumbers } from '@renderer/services/ai/matchDetail/postprocess'
 import type { TimelineCard } from '@renderer/services/ai/shared/timeline/types'
 
 const DIR = path.resolve(__dirname)
@@ -69,9 +69,11 @@ function render(r: Row): string {
     weight: 0
   })) as TimelineCard[]
   return renderAnalysisReport(
-    r.output,
-    r.mode === 'overview' ? r.attribution?.verdicts : undefined,
-    extractNumbers(r.prompt),
+    cleanReportMarkdown(r.output, {
+      verdicts: r.mode === 'overview' ? r.attribution?.verdicts : undefined,
+      allowedNumbers: extractNumbers(r.prompt),
+      cards: cards.length ? cards : undefined
+    }),
     cards.length ? cards : undefined
   )
 }

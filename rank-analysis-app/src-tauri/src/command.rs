@@ -40,6 +40,7 @@
 
 pub mod ai;
 pub mod ai_endpoint;
+pub mod ai_review;
 pub mod asset;
 pub mod bp;
 pub mod bp_suggest;

@@ -160,6 +160,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             command::ai::stream_ai_analysis,
+            command::ai::cancel_ai_stream,
+            command::ai_review::analyze_match_ai,
             command::ai::get_ai_config,
             command::ai::check_claude_region,
             command::ai::prewarm_claude_relay,

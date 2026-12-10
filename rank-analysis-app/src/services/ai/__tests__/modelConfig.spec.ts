@@ -1,7 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { getConfigByIpc } from '../../ipc'
-import { DEFAULT_CLAUDE_MODEL, prewarmAi, resolveModel } from '../modelConfig'
+import {
+  AI_SCENES,
+  BUILTIN_DEFAULT_MODEL,
+  DEFAULT_CLAUDE_MODEL,
+  prewarmAi,
+  resolveModel
+} from '../modelConfig'
+import { STAGE2_MODEL } from '../../ai/matchDetail/critique'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 vi.mock('../../ipc', () => ({ getConfigByIpc: vi.fn() }))
@@ -146,5 +153,17 @@ describe('prewarmAi', () => {
     mockInvoke.mockRejectedValue(new Error('relay down'))
     expect(() => prewarmAi()).not.toThrow()
     await flush()
+  })
+})
+
+describe('matchCritique call-site literals (mirrored in Rust)', () => {
+  // Rust 侧 ai_review/mod.rs 的 MATCH_CRITIQUE_SCENE / MATCH_CRITIQUE_FALLBACK / MATCH_CRITIQUE_SCENE_ONLY
+  // 是这三个值的字面量副本；这里改了，Rust 那边要同步改
+  it('should keep the values the Rust ai_review call site hard-codes', () => {
+    expect(STAGE2_MODEL).toBe('deepseek-v4.1-flash-1017')
+    expect(BUILTIN_DEFAULT_MODEL).toBe('deepseek-v4.1-flash-1017')
+    const scene = AI_SCENES.find(s => s.key === 'matchCritique')
+    expect(scene?.fallback).toBe('deepseek-v4.1-flash-1017')
+    expect(scene?.sceneOnly ?? false).toBe(false)
   })
 })
