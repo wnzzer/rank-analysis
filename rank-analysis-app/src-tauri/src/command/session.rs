@@ -49,6 +49,7 @@
 //! });
 //! ```
 
+use crate::command::session_mirror::{self, SyncMode};
 use crate::command::user_tag::{OneGamePlayer, UserTag};
 use crate::constant::game::QUEUE_TYPE_TO_CN;
 use crate::lcu::api::champion_select::get_champion_select_session;
@@ -416,6 +417,7 @@ async fn process_session_data(app_handle: AppHandle, seq: u64) -> Result<(), Str
     }
 
     if !markers.is_empty() && is_latest_task(&SESSION_TASK_SEQ, seq) {
+        session_mirror::apply_pre_group(&markers);
         app_handle
             .emit("session-pre-group", &markers)
             .map_err(|e| e.to_string())?;
@@ -430,6 +432,7 @@ async fn process_session_data(app_handle: AppHandle, seq: u64) -> Result<(), Str
         log::info!("Session task {} superseded, dropping final emit", seq);
         return Ok(());
     }
+    session_mirror::apply_session(&session_data, SyncMode::Full);
     app_handle
         .emit("session-complete", &session_data)
         .map_err(|e| e.to_string())?;
@@ -719,6 +722,7 @@ async fn push_basic_info(
     if !is_latest_task(&SESSION_TASK_SEQ, seq) {
         return Ok(());
     }
+    session_mirror::apply_session(session_data, SyncMode::Basic);
     app_handle
         .emit("session-basic-info", &session_data)
         .map_err(|e| e.to_string())?;
@@ -832,6 +836,11 @@ async fn process_subteam_parallel(
                     total,
                     player: basic,
                 };
+                session_mirror::apply_player_update(
+                    update.subteam_id,
+                    update.index,
+                    &update.player,
+                );
                 if let Err(e) = app_handle.emit("session-player-update", &update) {
                     log::error!("Failed to emit player update event: {}", e);
                 }
@@ -910,6 +919,7 @@ async fn process_subteam_parallel(
             player: session_summoner,
         };
 
+        session_mirror::apply_player_update(update.subteam_id, update.index, &update.player);
         if let Err(e) = app_handle.emit("session-player-update", &update) {
             log::error!("Failed to emit player update event: {}", e);
         }

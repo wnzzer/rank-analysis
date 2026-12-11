@@ -500,4 +500,42 @@ mod tests {
             player_signature(&p)
         );
     }
+
+    /// 全局镜像入口（session.rs 推送点实际调用的函数）：镜像与随后推给前端的载荷一致。
+    /// 全模块只有这一条测试碰全局镜像，避免并行测试互相干扰。
+    #[test]
+    fn global_entry_points_keep_snapshot_in_sync_with_emitted_payload() {
+        let basic = one_team("ChampSelect", vec![placeholder("g1", 103)]);
+        apply_session(&basic, SyncMode::Basic);
+        let snap = snapshot().expect("basic 之后应有镜像");
+        assert_eq!(
+            serde_json::to_value(&snap).unwrap(),
+            serde_json::to_value(&basic).unwrap()
+        );
+
+        apply_player_update(1, 0, &loaded("甲", "g1", 103));
+        assert_eq!(
+            snapshot().unwrap().subteams[0].players[0]
+                .summoner
+                .game_name,
+            "甲"
+        );
+
+        let mut m = SessionSummoner::default();
+        pre_group(&mut m, "组G");
+        apply_pre_group(&HashMap::from([("g1".to_string(), m.pre_group_markers)]));
+        assert_eq!(
+            snapshot().unwrap().subteams[0].players[0]
+                .pre_group_markers
+                .name,
+            "组G"
+        );
+
+        apply_session(&SessionData::default(), SyncMode::Full);
+        assert_eq!(
+            snapshot().unwrap().phase,
+            "ChampSelect",
+            "空 phase 不清镜像"
+        );
+    }
 }
