@@ -62,6 +62,7 @@ pub mod rule_config;
 pub mod rune_page;
 pub mod rune_preset;
 pub mod session;
+pub mod session_mirror;
 pub mod sgp;
 pub mod system;
 pub mod user_tag;
