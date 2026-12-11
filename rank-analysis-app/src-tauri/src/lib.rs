@@ -1,4 +1,5 @@
 pub mod ai_config;
+pub mod ai_game;
 pub mod ai_model;
 pub mod ai_review;
 pub mod automation;
