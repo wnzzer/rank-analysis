@@ -512,7 +512,7 @@ pub fn cancel_stream(request_id: &str) -> bool {
     }
 }
 
-/// 取消进行中的 AI 请求（目前只有 `analyze_match_ai` 登记）。被取消的请求不推终止事件、不写缓存。
+/// 取消进行中的 AI 请求（`analyze_match_ai` 与 `analyze_game_ai` 登记）。被取消的请求不推终止事件、不写缓存。
 ///
 /// # 返回
 /// 是否找到该请求（已结束或从未登记为 false）

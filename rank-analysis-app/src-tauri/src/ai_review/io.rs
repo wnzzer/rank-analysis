@@ -147,6 +147,7 @@ fn note_briefs_from_config(
 /// 备注读配置 `playerNotes`，读取失败当作无备注
 pub async fn load_note_briefs() -> Option<HashMap<String, String>> {
     let switch = config_value("aiUsePlayerNotes").await;
+    // 开关关闭时提前返回，不必再读备注配置（行为与纯逻辑一致，只省一次读取）
     if switch == Some(Value::Bool(false)) {
         return None;
     }
