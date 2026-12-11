@@ -337,6 +337,9 @@ impl GameStateMonitor {
                 new_state.phase
             );
 
+            // 会话镜像：与前端 resetForNewGame 同触发点（只观察，不改事件）
+            crate::command::session_mirror::apply_monitor_phase(new_state.phase.as_deref());
+
             // 发送事件到前端
             if let Err(e) = self.app_handle.emit("game-state-changed", &new_state) {
                 log::error!("Failed to emit game-state-changed event: {}", e);

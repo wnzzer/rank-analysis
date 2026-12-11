@@ -40,6 +40,25 @@ pub fn apply_pre_group(markers: &HashMap<String, PreGroupMarker>) {
     merge_pre_group(&mut mirror(), markers);
 }
 
+/// 上一条 `game-state-changed` 的 phase（TS 监听器内的 `lastMonitorPhase`，初值空串）
+static LAST_MONITOR_PHASE: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
+
+/// 推送 `game-state-changed` 时调用（TS `resetForNewGame` 的触发点，useSessionSync.ts:382-391）
+pub fn apply_monitor_phase(phase: Option<&str>) {
+    let mut last = LAST_MONITOR_PHASE.lock().unwrap_or_else(|e| e.into_inner());
+    merge_monitor_phase(&mut mirror(), &mut last, phase.unwrap_or(""));
+}
+
+/// TS：`phase === 'ChampSelect' && lastMonitorPhase !== 'ChampSelect' && sessionData.phase !== 'ChampSelect'`
+/// 时清场（`resetForNewGame`：phase 置空、subteams 清空 → 镜像为 `None`），随后记下 lastMonitorPhase。
+pub fn merge_monitor_phase(slot: &mut Option<SessionData>, last: &mut String, phase: &str) {
+    let mirror_phase = slot.as_ref().map_or("", |s| s.phase.as_str());
+    if phase == "ChampSelect" && last != "ChampSelect" && mirror_phase != "ChampSelect" {
+        *slot = None;
+    }
+    *last = phase.to_string();
+}
+
 /// 当前镜像（对局页正在展示的那份）；从未进过选人 / 对局为 `None`
 pub fn snapshot() -> Option<SessionData> {
     mirror().clone()
@@ -537,5 +556,83 @@ mod tests {
             "ChampSelect",
             "空 phase 不清镜像"
         );
+    }
+
+    #[test]
+    fn champ_select_transition_clears_mirror() {
+        let mut slot = None;
+        merge_session(
+            &mut slot,
+            &one_team("EndOfGame", vec![loaded("旧", "o1", 1)]),
+            SyncMode::Full,
+        );
+        let mut last = String::from("EndOfGame");
+        merge_monitor_phase(&mut slot, &mut last, "ChampSelect");
+        assert!(slot.is_none(), "清场后不再返回上一局");
+        assert_eq!(last, "ChampSelect");
+    }
+
+    #[test]
+    fn other_transitions_do_not_clear_mirror() {
+        let mut slot = None;
+        merge_session(
+            &mut slot,
+            &one_team("EndOfGame", vec![loaded("旧", "o1", 1)]),
+            SyncMode::Full,
+        );
+        let mut last = String::new();
+        for ph in ["Lobby", "InProgress", "", "EndOfGame"] {
+            merge_monitor_phase(&mut slot, &mut last, ph);
+            assert!(slot.is_some(), "{ph}");
+        }
+        // 选人数据已先行到达（镜像 phase 已是 ChampSelect）：不清
+        let mut early = None;
+        merge_session(
+            &mut early,
+            &one_team("ChampSelect", vec![loaded("新", "n1", 1)]),
+            SyncMode::Basic,
+        );
+        let mut last = String::from("Lobby");
+        merge_monitor_phase(&mut early, &mut last, "ChampSelect");
+        assert!(early.is_some());
+        // lastMonitorPhase 已是 ChampSelect：重复事件不再清
+        merge_session(
+            &mut slot,
+            &one_team("EndOfGame", vec![loaded("旧", "o1", 1)]),
+            SyncMode::Full,
+        );
+        let mut last = String::from("ChampSelect");
+        merge_monitor_phase(&mut slot, &mut last, "ChampSelect");
+        assert!(slot.is_some());
+    }
+
+    #[test]
+    fn old_game_then_reset_then_new_basic_gives_new_game_only() {
+        let mut slot = None;
+        let two = session(
+            "EndOfGame",
+            420,
+            "单双排位",
+            "CLASSIC",
+            1,
+            vec![
+                (1, vec![loaded("旧甲", "o1", 1)]),
+                (2, vec![loaded("旧敌", "o2", 2)]),
+            ],
+        );
+        merge_session(&mut slot, &two, SyncMode::Full);
+        let mut last = String::from("EndOfGame");
+        merge_monitor_phase(&mut slot, &mut last, "ChampSelect");
+        assert!(slot.is_none());
+        merge_session(
+            &mut slot,
+            &one_team("ChampSelect", vec![placeholder("n1", 5)]),
+            SyncMode::Basic,
+        );
+        let s = slot.unwrap();
+        assert_eq!(s.phase, "ChampSelect");
+        assert_eq!(s.subteams.len(), 1, "上一局敌方小队不残留");
+        assert_eq!(s.subteams[0].players.len(), 1);
+        assert_eq!(s.subteams[0].players[0].summoner.puuid, "n1");
     }
 }
