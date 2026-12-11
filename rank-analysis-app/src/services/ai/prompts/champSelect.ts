@@ -64,7 +64,7 @@ function myPlayerLine(p: SessionSummoner): string {
           `${c.champion}(${c.winRate}%/${c.games}场)`
       )
       .join('、') || '无近期数据'
-  return `- ${insight.name}（${insight.tier}）本局：${champLabel}${assignedPositionSegment(p.assignedPosition)}｜近期胜率 ${insight.recentStats.winRate}% KDA ${insight.recentStats.kda}｜主打位置 ${insight.mainPosition}｜常用：${topChampsText}`
+  return `- ${insight.name}（${insight.tier}）本局：${champLabel}${assignedPositionSegment(p.assignedPosition)}｜近期胜率 ${insight.recentStats.winRate}% KDA ${insight.recentStats.kda}${insight.mainPosition ? `｜主打位置 ${insight.mainPosition}` : ''}｜常用：${topChampsText}`
 }
 
 /**

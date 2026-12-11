@@ -46,14 +46,18 @@ export function extractTopChampions(recentGames: any[], limit = 5) {
     }))
 }
 
-export function extractMainPosition(recentGames: any[]): string {
+/**
+ * 近期主位置；没有可信分路数据（无 lane / selectedPosition）时返回 undefined，
+ * 调用方应整体省略该字段 / 文案，而不是写「未知」误导模型
+ */
+export function extractMainPosition(recentGames: any[]): string | undefined {
   const positionStats: Record<string, number> = {}
   recentGames.forEach((g: any) => {
-    const pos =
-      g.participants[0]?.timeline?.lane || g.participants[0]?.selectedPosition || 'UNKNOWN'
+    const pos = g.participants[0]?.timeline?.lane || g.participants[0]?.selectedPosition
+    if (!pos || pos === 'UNKNOWN') return
     positionStats[pos] = (positionStats[pos] || 0) + 1
   })
-  return Object.entries(positionStats).sort((a, b) => b[1] - a[1])[0]?.[0] || '未知'
+  return Object.entries(positionStats).sort((a, b) => b[1] - a[1])[0]?.[0]
 }
 
 export function extractPositionStats(recentGames: any[]): Record<string, number> {
@@ -97,10 +101,9 @@ export function extractPlayerInsight(p: any, opts: { detailed: boolean; noteBrie
   const recentGames = p.matchHistory?.games?.games || []
   const tags = p.userTag?.tag || []
   const recent = p.userTag?.recentData
-  const winRate =
-    recent?.selectWins && recent?.selectLosses
-      ? Math.round((recent.selectWins / (recent.selectWins + recent.selectLosses)) * 100)
-      : 0
+  const wins = recent?.selectWins || 0
+  const losses = recent?.selectLosses || 0
+  const winRate = wins + losses > 0 ? Math.round((wins / (wins + losses)) * 100) : 0
 
   const recentStats: Record<string, any> = {
     wins: recent?.selectWins || 0,
@@ -116,6 +119,8 @@ export function extractPlayerInsight(p: any, opts: { detailed: boolean; noteBrie
     recentStats.assists = recent?.assists?.toFixed(1) || '0.0'
   }
 
+  const mainPosition = extractMainPosition(recentGames)
+
   return {
     name: p.summoner?.gameName || '未知',
     currentChampion: getChampionName(p.championId),
@@ -123,7 +128,7 @@ export function extractPlayerInsight(p: any, opts: { detailed: boolean; noteBrie
     level: p.summoner?.summonerLevel,
     recentStats,
     topChampions: extractTopChampions(recentGames),
-    mainPosition: extractMainPosition(recentGames),
+    ...(mainPosition ? { mainPosition } : {}),
     tags: tags.map((t: any) => ({
       name: t.tagName,
       desc: t.tagDesc,
