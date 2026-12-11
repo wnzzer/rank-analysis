@@ -7,8 +7,10 @@
 //! - `cache`：复盘文本缓存（app 数据目录 JSON，100 条 LRU）
 //! - `io`：生产 IO 后端
 //! - `parity`：与 TS 黄金逐字对拍（子项目 2 删除）
+//! - `eval`：离线评测（3b-2：TS `scripts/ai-eval/` 迁 Rust；程序在 `examples/ai_eval_*`）
 
 pub mod cache;
+pub mod eval;
 pub mod grounding;
 pub mod io;
 pub mod parity;

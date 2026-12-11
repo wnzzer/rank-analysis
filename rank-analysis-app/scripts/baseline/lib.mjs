@@ -1,5 +1,5 @@
 /**
- * LCU / SGP 访问的共享工具（ai-eval 采集与 baseline 试采集共用）。
+ * LCU / SGP 访问的共享工具（baseline 试采集用；ai-eval 采集已迁 Rust examples/ai_eval_capture）。
  * 凭据：优先环境变量 LCU_PORT / LCU_TOKEN；否则从 WeGame 的 LeagueClientUx 日志里抠。
  * 注意：任何函数都不得打印或落盘 token。
  */

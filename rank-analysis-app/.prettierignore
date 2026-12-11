@@ -42,3 +42,6 @@ src-tauri/tests/fixtures/scoring-data-r0/*.json
 src-tauri/src/win_prob/model.json
 # AI 复盘对拍黄金（scripts/parity/aiReviewGolden.eval.ts 生成，子项目 2 删除）
 src-tauri/tests/fixtures/ai-review/*.json
+
+# ai-eval 指标 / 汇总 / 盲评对拍黄金（合成数据；TS 生成器已删除，冻结为回归基线）
+src-tauri/tests/fixtures/ai-eval/*.json

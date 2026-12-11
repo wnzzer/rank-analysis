@@ -275,7 +275,6 @@ pub fn strip_score_jargon(markdown: &str) -> String {
 /// 卡片引用（TS `CITATION_TOKEN = /\[([LDISVFT]\d+)\]/g`）
 static CITATION_TOKEN: LazyLock<Regex> = LazyLock::new(|| js_re(r"\[([LDISVFT]\d+)\]"));
 /// 带空格 / 小写的卡片引用（TS `LOOSE_CITATION`）
-/// 注：TS 导出的 `BOGUS_TAG`（全局纯字母标记，评测指标共用）本任务未移植；3b-2 迁 ai-eval 指标时再加（Minor 4）
 static LOOSE_CITATION: LazyLock<Regex> = LazyLock::new(|| js_re(r"\[\s*([A-Za-z])(\d+)\s*\]"));
 /// 行首的纯字母标记（TS `BOGUS_TAG_LINE_START`，`m` 标志：行首还包括 `\r` / U+2028 / U+2029 之后）
 static BOGUS_TAG_LINE_START: LazyLock<Regex> = LazyLock::new(|| {
@@ -306,6 +305,24 @@ fn remove_inline_bogus_tags(s: &str) -> String {
     }
     out.push_str(&s[last..]);
     out
+}
+
+/// 纯字母标记的个数（TS `output.match(BOGUS_TAG)?.length`，`BOGUS_TAG = /\[\s*[A-Za-z]{1,4}\s*\](?!\()/g`）。
+/// 评测指标「伪标签」按模型原文统计。每次匹配至少 3 个字符，不会原地打转；模式只在 `[` 处起匹配，长空白线性。
+///
+/// # 示例
+/// ```
+/// use rank_analysis_lib::ai_review::grounding::postprocess::bogus_tag_count;
+/// assert_eq!(bogus_tag_count("a [TS] b [ ts ] c [D2] [链接](x) [ab](y)"), 2);
+/// ```
+pub fn bogus_tag_count(s: &str) -> usize {
+    let mut n = 0;
+    let mut pos = 0;
+    while let Some(c) = re_captures_at(&BOGUS_TAG_ONLY, s, pos) {
+        n += 1;
+        pos = c.get(0).expect("整体匹配必在").end();
+    }
+    n
 }
 
 /// 规整卡片引用：`[ I4 ]` / `[i4]` → `[I4]`；删除发明的纯字母标记并收拢空格（TS `normalizeCitations`）
@@ -1003,5 +1020,24 @@ mod tests {
         let too_long = "😀".repeat(21);
         let md = format!("- {too_long}：总分 -0.2。好。");
         assert_eq!(strip_score_jargon(&md), "- 好。");
+    }
+
+    #[test]
+    fn bogus_tag_count_matches_ts_global_match() {
+        // TS：output.match(/\[\s*[A-Za-z]{1,4}\s*\](?!\()/g)?.length ?? 0
+        assert_eq!(bogus_tag_count(""), 0);
+        assert_eq!(
+            bogus_tag_count("a [TS] b [ ts ] c [D2] [链接](x) [ab](y)"),
+            2
+        );
+        assert_eq!(bogus_tag_count("[TS][ab]"), 2);
+        assert_eq!(bogus_tag_count("[abcde] [TS](x)"), 0);
+        // JS \s 含全角空格
+        assert_eq!(bogus_tag_count("[\u{3000}A\u{3000}]"), 1);
+        // 长空白不卡（只在 `[` 处起匹配）
+        let long = format!("[{}]{}", " ".repeat(20_000), "[x]".repeat(100));
+        let t0 = std::time::Instant::now();
+        assert_eq!(bogus_tag_count(&long), 100);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3));
     }
 }

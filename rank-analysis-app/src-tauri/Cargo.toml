@@ -18,6 +18,8 @@ tauri-build = { version = "2", features = [] }
 sevenz-rust2 = { version = "0.22", default-features = false, features = [
     "compress",
 ] }
+# 盲评页的 markdown 渲染（只给 examples/ai_eval_blind 用，不进安装包）；MIT
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 [profile.release]
 opt-level = "z"   # 优化级别设为 "z"，专注于大小优化
