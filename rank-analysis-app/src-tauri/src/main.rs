@@ -162,6 +162,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             command::ai::stream_ai_analysis,
             command::ai::cancel_ai_stream,
             command::ai_review::analyze_match_ai,
+            command::ai_game::analyze_game_ai,
             command::ai::get_ai_config,
             command::ai::check_claude_region,
             command::ai::prewarm_claude_relay,

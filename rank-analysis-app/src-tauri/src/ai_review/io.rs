@@ -133,6 +133,27 @@ fn note_briefs_if(switch_on: bool, notes: &Value) -> Option<HashMap<String, Stri
     switch_on.then(|| note_briefs(notes))
 }
 
+/// [`load_note_briefs`] 的纯逻辑：开关值按 TS `!== false`（缺失 / 非布尔视为开），
+/// 关闭为 `None`；备注缺失当作无备注
+fn note_briefs_from_config(
+    switch: Option<&Value>,
+    notes: Option<&Value>,
+) -> Option<HashMap<String, String>> {
+    let on = switch != Some(&Value::Bool(false));
+    note_briefs_if(on, notes.unwrap_or(&Value::Null))
+}
+
+/// 备注速览（AI 复盘与局内分析共用）：隐私开关每次实时读（键不存在视为开），关闭为 `None`；
+/// 备注读配置 `playerNotes`，读取失败当作无备注
+pub async fn load_note_briefs() -> Option<HashMap<String, String>> {
+    let switch = config_value("aiUsePlayerNotes").await;
+    if switch == Some(Value::Bool(false)) {
+        return None;
+    }
+    let notes = config_value("playerNotes").await;
+    note_briefs_from_config(switch.as_ref(), notes.as_ref())
+}
+
 /// 生产后端
 pub struct AppBackend;
 
@@ -203,15 +224,7 @@ impl ReviewBackend for AppBackend {
     }
 
     fn note_briefs<'a>(&'a self) -> BoxFuture<'a, Option<HashMap<String, String>>> {
-        Box::pin(async {
-            // 隐私开关每次实时读（键不存在视为开），结果不缓存
-            let on = config_switch_on("aiUsePlayerNotes").await;
-            if !on {
-                return None;
-            }
-            let notes = config_value("playerNotes").await.unwrap_or(Value::Null);
-            note_briefs_if(on, &notes)
-        })
+        Box::pin(load_note_briefs())
     }
 
     fn resolve_model<'a>(
@@ -425,6 +438,28 @@ mod tests {
         )
         .await;
         assert!(r["p1"].as_ref().unwrap().note.is_none());
+    }
+
+    #[test]
+    fn note_briefs_from_config_uses_not_false_semantics() {
+        let notes = serde_json::json!({ "p1": { "note": "话多", "color": "red" } });
+        assert_eq!(
+            note_briefs_from_config(Some(&Value::Bool(false)), Some(&notes)),
+            None,
+            "显式 false 关闭"
+        );
+        assert!(
+            note_briefs_from_config(None, Some(&notes)).is_some(),
+            "缺失视为开"
+        );
+        assert!(
+            note_briefs_from_config(Some(&Value::Bool(true)), None).is_some(),
+            "开且无备注为空表"
+        );
+        assert!(
+            note_briefs_from_config(Some(&Value::String("false".into())), None).is_some(),
+            "非布尔视为开"
+        );
     }
 
     #[test]
