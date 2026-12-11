@@ -4,10 +4,12 @@
 //!
 //! - `prompt`：局内整队 / 选人期提示词与共用片段
 //! - `synthetic`：合成会话构造器（单测与对拍共用）
+//! - `parity`：与 TS 黄金逐字对拍（黄金冻结为回归基线，决定 12）
 //!
 //! 编排 [`run_game_ai`]：取会话 → 判分支 → 取齐外部数据 → 拼提示词 → 场景模型 → 流式（每块清洗）→
 //! `content`… + 恰好一个终止事件（`done` / `error`）；取消与通道断开时不发终止事件。
 
+pub mod parity;
 pub mod prompt;
 pub mod synthetic;
 
