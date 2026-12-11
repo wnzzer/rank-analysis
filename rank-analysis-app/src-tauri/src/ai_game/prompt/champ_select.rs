@@ -76,13 +76,21 @@ fn my_player_line(p: &SessionSummoner, names: &HashMap<i64, String>) -> String {
     } else {
         top
     };
+    // 该模式没有对局时 0% / 0.00 会被读成「很菜」，而常用列表来自全部历史，两者会打架
+    let recent = if insight.wins + insight.losses == 0 {
+        "近期该模式暂无对局".to_string()
+    } else {
+        format!(
+            "近期胜率 {}% KDA {}",
+            js_num_string(insight.win_rate),
+            insight.kda
+        )
+    };
     format!(
-        "- {}（{}）本局：{champ_label}{}｜近期胜率 {}% KDA {}｜常用：{top}",
+        "- {}（{}）本局：{champ_label}{}｜{recent}｜常用：{top}",
         insight.name,
         insight.tier,
         assigned_position_segment(&p.assigned_position),
-        js_num_string(insight.win_rate),
-        insight.kda,
     )
 }
 
@@ -461,6 +469,38 @@ mod tests {
     #[test]
     fn annotates_enemy_position_as_guess() {
         assert!(base().contains("主分路打野（推测）"));
+    }
+
+    #[test]
+    fn shows_no_games_note_when_mode_has_no_games() {
+        let mut s = cs_session(default_enemies());
+        set_recent(
+            &mut s.subteams[0].players[0],
+            0,
+            0,
+            0.0,
+            (0.0, 0.0, 0.0),
+            0,
+            0,
+        );
+        let p = build(&s, &cs_data());
+        let line = p
+            .lines()
+            .find(|l| l.contains("我方甲"))
+            .expect("我方甲那一行");
+        assert!(line.contains("｜近期该模式暂无对局｜常用："));
+        assert!(!line.contains("近期胜率 0%"));
+    }
+
+    #[test]
+    fn keeps_win_rate_segment_when_games_exist() {
+        let p = base();
+        let line = p
+            .lines()
+            .find(|l| l.contains("我方甲"))
+            .expect("我方甲那一行");
+        assert!(line.contains("｜近期胜率 60% KDA 3.20｜常用："));
+        assert!(!line.contains("暂无对局"));
     }
 
     #[test]

@@ -90,6 +90,7 @@
 - `opggMode` 由 Rust 按 `queueId`（450 → aram）判定；备注只在局内分支读，与 AI 复盘共用 `ai_review::io::load_note_briefs`
 - 事件：`content { markdown }`（每块 `clean_report`）/ `done` / `error { message }`；错误文本为原始原因，前端加前缀；空原因 → 「AI 请求失败」
 - **用户决定 2026-12-11「激进风格」**：迁移中修掉两处既有缺陷而非原样移植——`mainPosition` 未知时省略（分路数据不存在）；近期胜率按真实胜负场计算，0 负场不再记 0%。`recentProfile*` 已删除，`buildRecentProfile` 等内联进 `scripts/parity/recentProfile.ts`，供 3b-1 黄金生成器使用
+  - 选人提示词对该模式无对局的玩家写「近期该模式暂无对局」，不再写「近期胜率 0% KDA 0.00」
 - **偏离规格**：关面板不取消请求，保留「关面板再回来看进度」的既有行为（与出错处理表不同）；重新分析与卸载（离开对局页）会取消，加载中「重新分析」按钮保持可点
 - **Rust 会话镜像**（`command/session_mirror.rs`）：观察 `session.rs` 的 5 处会话推送与 game-state-changed；新一轮选人开始时重置；结构性测试守护这些钩子。存在原因：不能重跑 `get_session_data`（它会领新序列号，作废前端在途任务）；空 phase 忽略，结算后仍可分析
 - **提示词对拍**：16 份合成黄金（局内 9、选人 7）逐字节一致。生成器已删除，黄金现为冻结基线（`ai_game::parity` 测试校验份数、输入一致、矩阵覆盖与残缺拒收）；以后改提示词须同时更新黄金
