@@ -43,6 +43,20 @@ pub fn apply_pre_group(markers: &HashMap<String, PreGroupMarker>) {
 /// 上一条 `game-state-changed` 的 phase（TS 监听器内的 `lastMonitorPhase`，初值空串）
 static LAST_MONITOR_PHASE: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
 
+/// 测试专用：串行化所有碰全局镜像的测试（含 Task 7 的编排测试），拿到守卫时已重置
+/// `MIRROR` 与 `LAST_MONITOR_PHASE`。守卫存活期间独占全局状态。
+#[cfg(test)]
+pub(crate) fn test_guard() -> MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    let g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    *mirror() = None;
+    LAST_MONITOR_PHASE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    g
+}
+
 /// 推送 `game-state-changed` 时调用（TS `resetForNewGame` 的触发点，useSessionSync.ts:382-391）
 pub fn apply_monitor_phase(phase: Option<&str>) {
     let mut last = LAST_MONITOR_PHASE.lock().unwrap_or_else(|e| e.into_inner());
@@ -521,9 +535,10 @@ mod tests {
     }
 
     /// 全局镜像入口（session.rs 推送点实际调用的函数）：镜像与随后推给前端的载荷一致。
-    /// 全模块只有这一条测试碰全局镜像，避免并行测试互相干扰。
+    /// 碰全局镜像的测试一律先拿 `test_guard()`。
     #[test]
     fn global_entry_points_keep_snapshot_in_sync_with_emitted_payload() {
+        let _g = test_guard();
         let basic = one_team("ChampSelect", vec![placeholder("g1", 103)]);
         apply_session(&basic, SyncMode::Basic);
         let snap = snapshot().expect("basic 之后应有镜像");
@@ -634,5 +649,92 @@ mod tests {
         assert_eq!(s.subteams.len(), 1, "上一局敌方小队不残留");
         assert_eq!(s.subteams[0].players.len(), 1);
         assert_eq!(s.subteams[0].players[0].summoner.puuid, "n1");
+    }
+
+    #[test]
+    fn global_monitor_phase_wrapper_resets_and_tracks_last_phase() {
+        let _g = test_guard();
+        apply_session(
+            &one_team("EndOfGame", vec![loaded("旧", "w1", 1)]),
+            SyncMode::Full,
+        );
+        apply_monitor_phase(Some("Lobby"));
+        assert!(snapshot().is_some());
+        apply_monitor_phase(Some("ChampSelect"));
+        assert!(snapshot().is_none(), "进入选人清场");
+        // 同一阶段重复事件：lastMonitorPhase 已是 ChampSelect，不再清
+        apply_session(
+            &one_team("EndOfGame", vec![loaded("旧", "w1", 1)]),
+            SyncMode::Full,
+        );
+        apply_monitor_phase(Some("ChampSelect"));
+        assert!(snapshot().is_some());
+        // None 视为空串并更新 lastMonitorPhase，之后再入选人会清
+        apply_monitor_phase(None);
+        apply_monitor_phase(Some("ChampSelect"));
+        assert!(snapshot().is_none());
+    }
+
+    /// 在 `src` 里逐个找 `.emit("<event>"`，要求其前 8 行（rustfmt 可能把调用拆成多行）（含本行）内出现 `needle`；
+    /// 带 `mirror-exempt` 标记注释的放行。返回 (已挂钩数, 被豁免数)。
+    fn check_hooks(src: &str, event: &str, needle: &str) -> (usize, usize) {
+        let lines: Vec<&str> = src.lines().collect();
+        let pat = format!(".emit(\"{event}\"");
+        let (mut hooked, mut exempt) = (0, 0);
+        for (i, l) in lines.iter().enumerate() {
+            if !l.contains(&pat) {
+                continue;
+            }
+            let window = &lines[i.saturating_sub(8)..=i];
+            if window.iter().any(|w| w.contains("mirror-exempt")) {
+                exempt += 1;
+            } else if window.iter().any(|w| w.contains(needle)) {
+                hooked += 1;
+            } else {
+                panic!("第 {} 行 emit {event} 之前缺少 {needle}", i + 1);
+            }
+        }
+        (hooked, exempt)
+    }
+
+    #[test]
+    fn every_session_emit_is_preceded_by_its_mirror_hook() {
+        let src = include_str!("session.rs");
+        assert_eq!(
+            check_hooks(src, "session-basic-info", "session_mirror::apply_session("),
+            (1, 0)
+        );
+        assert_eq!(
+            check_hooks(src, "session-complete", "session_mirror::apply_session("),
+            (1, 1),
+            "session-complete：1 处挂钩 + 1 处空 phase 豁免"
+        );
+        assert_eq!(
+            check_hooks(
+                src,
+                "session-player-update",
+                "session_mirror::apply_player_update("
+            ),
+            (2, 0)
+        );
+        assert_eq!(
+            check_hooks(src, "session-pre-group", "session_mirror::apply_pre_group("),
+            (1, 0)
+        );
+        assert_eq!(src.matches("mirror-exempt").count(), 1, "豁免只允许一处");
+    }
+
+    #[test]
+    fn game_state_changed_emit_is_preceded_by_monitor_hook() {
+        let src = include_str!("../game_state_monitor.rs");
+        assert_eq!(
+            check_hooks(
+                src,
+                "game-state-changed",
+                "session_mirror::apply_monitor_phase("
+            ),
+            (1, 0)
+        );
+        assert_eq!(src.matches("mirror-exempt").count(), 0);
     }
 }

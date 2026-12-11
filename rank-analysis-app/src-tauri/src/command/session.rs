@@ -301,6 +301,7 @@ async fn process_session_data(app_handle: AppHandle, seq: u64) -> Result<(), Str
         if !is_latest_task(&SESSION_TASK_SEQ, seq) {
             return Ok(());
         }
+        // mirror-exempt: 空 phase 事件镜像本就忽略，不挂钩
         let empty_data = SessionData::default();
         app_handle
             .emit("session-complete", &empty_data)
