@@ -1,8 +1,8 @@
 //! # 局内 / 选人提示词对拍（3c-1）
 //!
 //! 输入由 [`synthetic_inputs`] 在 Rust 侧构造（`SessionData` 即前端实际收到的序列化形状），
-//! `examples/ai_game_parity -- --emit-inputs` 写出；TS 生成器 `scripts/parity/aiGameGolden.eval.ts`
-//! 走生产入口生成黄金。TS 提示词删除后生成器随之删除，黄金冻结为回归基线（计划决定 12）。
+//! `examples/ai_game_parity -- --emit-inputs` 写出；黄金当初由 TS 生成器走生产入口生成。TS 提示词
+//! 与该生成器已随 Task 8 删除，黄金冻结为回归基线，不再重新生成（计划决定 12）。
 //! 比对没有登记表、没有容差：系统 / 用户提示词逐字节，模型场景参数逐字段。只有合成数据。
 
 use std::collections::{BTreeMap, HashMap};

@@ -110,6 +110,8 @@ export function useGamingAIAnalysis(sessionData: Pick<SessionData, 'phase'>): {
 
   function finish(): void {
     loading.value = false
+    // 收尾后摘掉回调：兜底超时判失败之后若终止 / 内容事件迟到，不得二次提示或改写结果
+    if (inFlightChannel) inFlightChannel.onmessage = () => {}
     inFlight = null
     inFlightChannel = null
     clearOrphanTimer()

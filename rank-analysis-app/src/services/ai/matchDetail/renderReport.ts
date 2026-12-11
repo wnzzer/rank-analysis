@@ -51,8 +51,8 @@ const NUMBER_PATTERN = '\\d[\\d,]*(?:\\.\\d+)?(?:%|k|万)?'
 
 /**
  * 渲染 AI 复盘 markdown 为高亮 HTML（只做展示：markdown-it + 名字加粗 / 引用角标 / 数字高亮）。
- * 清洗（黑话、引用、张冠李戴、数字接地、章节重排、去重）不在这里：AI 复盘由 Rust 清洗后推来，
- * 对局页 AI 分析先调 postprocess.cleanReportMarkdown。
+ * 清洗（黑话、引用、张冠李戴、数字接地、章节重排、去重）不在这里：AI 复盘与对局页 AI 分析
+ * 都由 Rust 清洗后推来，前端只渲染。
  * 空输入返回空串；对部分 / 非法 markdown 不抛异常（流式每块都会调用）。
  * @param markdown - 已清洗的 markdown
  * @param cards - 时间线卡片；传入时把 [D3] 渲染为带原文悬浮的角标

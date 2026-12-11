@@ -243,6 +243,21 @@ describe('useGamingAIAnalysis', () => {
     unmount()
   })
 
+  it('兜底超时判失败后迟到的事件被丢弃：不二次提示、不改写结果', async () => {
+    vi.useFakeTimers()
+    tauri.analyzeMode = 'resolve'
+    const { result, unmount } = setup()
+    result.openPanel()
+    await flushPromises()
+    vi.advanceTimersByTime(1500)
+    expect(messageStub.error).toHaveBeenCalledTimes(1)
+    send(0, { kind: 'content', markdown: '迟到内容' })
+    send(0, { kind: 'error', message: '迟到错误' })
+    expect(messageStub.error).toHaveBeenCalledTimes(1)
+    expect(result.result.value).toBe('')
+    unmount()
+  })
+
   it('invoke 返回后终止事件在宽限内到达：不误报', async () => {
     vi.useFakeTimers()
     tauri.analyzeMode = 'resolve'

@@ -1,5 +1,5 @@
-// 一次性评测：对比模型在 整局总览 / 单人复盘 / 进对局整队分析 / 进对局单人分析 上的事实性与「理解」。
-// prompt 构建、评分归因、数字接地过滤全部 import 源码。
+// 一次性评测：对比模型在 整局总览 / 单人复盘 上的事实性与「理解」（对局页进对局 / 选人分析已迁 Rust，不在此评测）。
+// 复盘 prompt 构建、评分归因、数字接地过滤全部 import 源码。
 // 归因骨架由 TS 评分模型（buildScoredAttribution）确定性生成，模型只写 Stage 2（线上同款单次调用）。
 //
 // 运行（在 rank-analysis-app 目录下）：
@@ -23,7 +23,6 @@ vi.mock('@renderer/services/ai/champion-names', () => ({
   getChampionName: (id: number) => CHAMP[id] ?? `英雄${id}`,
   loadChampionNames: async () => {}
 }))
-vi.mock('@renderer/services/ai/shared/noteBrief', () => ({ buildNoteBrief: () => undefined }))
 vi.mock('@renderer/services/patchNotes', () => ({
   getChampionPatchNote: async (id: number) =>
     id === 222
@@ -49,8 +48,6 @@ const { buildScoredAttribution } = await import('@renderer/services/ai/matchDeta
 const { buildCritiqueUserPrompt, STAGE2_SYSTEM_PROMPT } = await import('@renderer/services/ai/matchDetail/critique')
 const { extractNumbers, stripUngroundedSentences } = await import('@renderer/services/ai/matchDetail/postprocess')
 const { buildEntityFacts, findMisattributions } = await import('@renderer/services/ai/matchDetail/misattribution')
-const { buildTeamAnalysisPrompt, buildPlayerAnalysisPrompt } = await import('@renderer/services/ai/prompts/team')
-const { DEFAULT_SYSTEM_PROMPT } = await import('@renderer/services/ai/stream')
 
 const URL_ = process.env.AI_BASE_URL ?? 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
 const KEY = process.env.API_KEY ?? process.env.DASHSCOPE_API_KEY ?? ''
@@ -211,119 +208,6 @@ function history(specs: HistSpec[]) {
   return games.map((g, i) => ({ g, k: (i * 7) % Math.max(1, games.length) + i / 1000 })).sort((x, y) => x.k - y.k).map(x => x.g)
 }
 
-function sp(o: {
-  name: string; champ: number; pos: string; level?: number; tier?: string
-  hist: HistSpec[]; recent?: Record<string, number | string> | null
-  tags?: Array<{ tagName: string; tagDesc: string; good: boolean }>
-  group?: string; meet?: Array<{ isMyTeam: boolean; win: boolean }>
-}) {
-  const games = history(o.hist)
-  const wins = games.filter(g => g.participants[0].stats.win).length
-  const avg = (f: (s: any) => number) => games.reduce((a, g) => a + f(g.participants[0].stats), 0) / Math.max(1, games.length)
-  const recent =
-    o.recent === null
-      ? undefined
-      : {
-          selectModeCn: '单双排位',
-          selectWins: wins,
-          selectLosses: games.length - wins,
-          kills: avg(s => s.kills),
-          deaths: avg(s => s.deaths),
-          assists: avg(s => s.assists),
-          kda: avg(s => (s.kills + s.assists) / Math.max(1, s.deaths)),
-          groupRate: 55,
-          damageDealtToChampionsRate: 24,
-          ...o.recent
-        }
-  return {
-    championId: o.champ,
-    assignedPosition: o.pos,
-    summoner: { puuid: `puuid-${o.name}`, gameName: o.name, tagLine: '12345', summonerLevel: o.level ?? 180 },
-    matchHistory: { games: { games } },
-    userTag: { tag: o.tags ?? [], recentData: recent },
-    rank: { queueMap: { RANKED_SOLO_5x5: { tierCn: o.tier ?? '翡翠II' } } },
-    meetGames: (o.meet ?? []).map((m, i) => ({ index: i, gameId: i, isMyTeam: m.isMyTeam, win: m.win })),
-    preGroupMarkers: { name: o.group ?? '', type: 'info' }
-  }
-}
-
-interface GameCase {
-  key: string
-  desc: string
-  session: any
-  opggMode: 'ranked' | 'aram'
-  /** 单人分析的目标 */
-  target: any
-  myNames: string[]
-  enemyNames: string[]
-  /** 输出里应当提到（理解到位）的点：label → 正则 */
-  mustTeam: Record<string, RegExp>
-  mustPlayer: Record<string, RegExp>
-  forbidden: RegExp
-}
-
-const rankedMy = [
-  sp({ name: '北风', champ: 266, pos: 'TOP', hist: [{ champ: 103, lane: 'MIDDLE', n: 14, wins: 8, k: 7, d: 4, a: 6 }, { champ: 157, lane: 'MIDDLE', n: 4, wins: 2, k: 6, d: 5, a: 4 }] }),
-  sp({ name: '夜行', champ: 64, pos: 'JUNGLE', hist: [{ champ: 64, lane: 'JUNGLE', n: 20, wins: 15, k: 8, d: 3, a: 9 }], tags: [{ tagName: '连胜', tagDesc: '近期 5 连胜', good: true }] }),
-  sp({ name: '绝活哥', champ: 157, pos: 'MIDDLE', tier: '钻石IV', hist: [{ champ: 157, lane: 'MIDDLE', n: 18, wins: 12, k: 9, d: 5, a: 4 }, { champ: 103, lane: 'MIDDLE', n: 2, wins: 1, k: 5, d: 4, a: 6 }] }),
-  sp({ name: '下水道', champ: 21, pos: 'BOTTOM', hist: [{ champ: 21, lane: 'BOTTOM', n: 12, wins: 3, k: 4, d: 7, a: 4 }, { champ: 22, lane: 'BOTTOM', n: 8, wins: 3, k: 3, d: 6, a: 5 }], tags: [{ tagName: '连败', tagDesc: '近期 4 连败', good: false }] }),
-  sp({ name: '小号', champ: 412, pos: 'UTILITY', level: 32, hist: [{ champ: 412, lane: 'BOTTOM', n: 8, wins: 7, k: 2, d: 2, a: 16 }] })
-]
-const rankedEnemy = [
-  sp({ name: '铁头', champ: 86, pos: 'TOP', hist: [{ champ: 86, lane: 'TOP', n: 20, wins: 10, k: 5, d: 5, a: 5 }] }),
-  sp({ name: '螳螂哥', champ: 121, pos: 'JUNGLE', group: '敌方双排A', hist: [{ champ: 121, lane: 'JUNGLE', n: 16, wins: 11, k: 10, d: 4, a: 6 }, { champ: 64, lane: 'JUNGLE', n: 4, wins: 2, k: 6, d: 5, a: 7 }] }),
-  sp({ name: '妖姬妹', champ: 7, pos: 'MIDDLE', group: '敌方双排A', hist: [{ champ: 7, lane: 'MIDDLE', n: 17, wins: 11, k: 9, d: 4, a: 5 }] }),
-  sp({ name: '金克斯本斯', champ: 222, pos: 'BOTTOM', tier: '钻石II', hist: [{ champ: 222, lane: 'BOTTOM', n: 20, wins: 16, k: 11, d: 3, a: 6 }], meet: [{ isMyTeam: false, win: false }, { isMyTeam: false, win: false }, { isMyTeam: true, win: true }] }),
-  sp({ name: '光头', champ: 89, pos: 'UTILITY', hist: [{ champ: 89, lane: 'BOTTOM', n: 20, wins: 9, k: 2, d: 6, a: 13 }] })
-]
-const aramMy = [
-  sp({ name: '随缘', champ: 99, pos: '', hist: [{ champ: 99, lane: 'NONE', n: 10, wins: 6, k: 8, d: 7, a: 18 }] }),
-  sp({ name: '乱斗王', champ: 1, pos: '', hist: [{ champ: 1, lane: 'NONE', n: 6, wins: 4, k: 10, d: 8, a: 15 }, { champ: 25, lane: 'NONE', n: 6, wins: 4, k: 7, d: 6, a: 20 }] }),
-  sp({ name: '新来的', champ: 22, pos: '', level: 18, hist: [], recent: null }),
-  sp({ name: '坦克侠', champ: 54, pos: '', hist: [{ champ: 54, lane: 'NONE', n: 12, wins: 5, k: 4, d: 9, a: 20 }] }),
-  sp({ name: '摆烂', champ: 25, pos: '', hist: [{ champ: 25, lane: 'NONE', n: 12, wins: 3, k: 4, d: 11, a: 9 }], tags: [{ tagName: '挂机嫌疑', tagDesc: '近期 2 场参团率低于 20%', good: false }] })
-]
-const aramEnemy = [
-  sp({ name: '血港', champ: 555, pos: '', hist: [{ champ: 555, lane: 'NONE', n: 10, wins: 7, k: 12, d: 6, a: 10 }] }),
-  sp({ name: '寡妇', champ: 28, pos: '', hist: [{ champ: 28, lane: 'NONE', n: 10, wins: 5, k: 9, d: 7, a: 9 }] }),
-  sp({ name: '圣枪', champ: 236, pos: '', hist: [{ champ: 236, lane: 'NONE', n: 10, wins: 6, k: 10, d: 7, a: 12 }] }),
-  sp({ name: '火男', champ: 63, pos: '', hist: [{ champ: 63, lane: 'NONE', n: 10, wins: 4, k: 9, d: 8, a: 14 }] }),
-  sp({ name: '风女', champ: 40, pos: '', hist: [{ champ: 40, lane: 'NONE', n: 10, wins: 6, k: 2, d: 5, a: 24 }] })
-]
-
-const GAMES: GameCase[] = [
-  {
-    key: 'ingame-ranked',
-    desc: '排位进对局：我方上单补位（近期全打中）、ADC 连败负面标签、辅助 32 级小号高胜率；敌方打野+中单双排、敌方金克斯 80% 胜率且本版本加强、遇见过 3 次',
-    session: { typeCn: '单双排位', isMultiTeam: false, mySubteamId: 1, subteams: [{ subteamId: 1, players: rankedMy }, { subteamId: 2, players: rankedEnemy }] },
-    opggMode: 'ranked',
-    target: rankedMy[0],
-    myNames: rankedMy.map(p => p.summoner.gameName),
-    enemyNames: rankedEnemy.map(p => p.summoner.gameName),
-    mustTeam: {
-      上单补位: /补位|不是本命|非主.?位|主玩中/,
-      敌方双排: /双排|预组队|开黑|组排/,
-      ADC连败: /下水道[^。\n]{0,40}(连败|胜率|25%|30%)|连败/,
-      敌ADC威胁: /金克斯本斯|暴走萝莉/,
-      金克斯加强: /加强|攻击距离/
-    },
-    mustPlayer: { 补位: /补位|不是本命|非主.?位|主玩中/ },
-    forbidden: /坦克|刺客|法师|射手|战士|大招|被动|连招/
-  },
-  {
-    key: 'ingame-aram',
-    desc: '大乱斗进对局：无分路；我方一人无近期数据（应说数据不足）；一人有挂机嫌疑负面标签',
-    session: { typeCn: '极地大乱斗', isMultiTeam: false, mySubteamId: 1, subteams: [{ subteamId: 1, players: aramMy }, { subteamId: 2, players: aramEnemy }] },
-    opggMode: 'aram',
-    target: aramMy[2],
-    myNames: aramMy.map(p => p.summoner.gameName),
-    enemyNames: aramEnemy.map(p => p.summoner.gameName),
-    mustTeam: { 挂机标签: /挂机|摆烂/, 数据不足: /数据不足|无数据|没有数据|样本/ },
-    mustPlayer: { 数据不足: /数据不足|无数据|没有数据|样本/ },
-    forbidden: /上单|中单|打野|辅助位|下路|上路|中路|对线|补位|坦克|刺客|法师|射手|大招|被动|连招/
-  }
-]
-
 // ───────────────────────── 打分 ─────────────────────────
 
 const NUMBER_TOKEN = /\d[\d,]*(?:\.\d+)?/g
@@ -379,7 +263,6 @@ function mentions(text: string, snap: Snap, win: boolean) {
 
 const OVERVIEW_HEADS = ['## 一句话定论', '## 谁尽力了', '## 谁要背锅', '## 谁被打爆', '## 关键证据']
 const PLAYER_HEADS = ['## 一句话定档', '## 数据面板解读', '## 对位对比', '## 责任归因', '## 改进建议']
-const INGAME_HEADS = ['## 一句话判断', '## 优势点', '## 风险点', '## 重点盯防', '## 建议']
 /** 单人复盘目标：当前用户 + 一个被点名的负面玩家 */
 const PLAYER_TARGETS: Record<string, number[]> = { stomp: [4, 9], 'carry-lost': [3, 2], traps: [3, 7], aram: [2, 3] }
 
@@ -419,44 +302,7 @@ async function runMatchCase(model: string, c: Case, run: number, dir: URL): Prom
   return recs
 }
 
-async function runGameCase(model: string, g: GameCase, run: number, dir: URL): Promise<Rec[]> {
-  const recs: Rec[] = []
-  const tPrompt = await buildTeamAnalysisPrompt(g.session, { useNotes: false, opggMode: g.opggMode })
-  const pPrompt = await buildPlayerAnalysisPrompt(g.target, { useNotes: false })
-  for (const [feature, prompt, must] of [
-    ['ingame-team', tPrompt, g.mustTeam],
-    ['ingame-player', pPrompt, g.mustPlayer]
-  ] as const) {
-    const r = await callModel(model, DEFAULT_SYSTEM_PROMPT, prompt)
-    writeFileSync(new URL(`${g.key}-r${run}-${feature}.md`, dir), r.content || `ERROR ${r.err}`)
-    const rec = base(model, feature, g.key, run, r, prompt, INGAME_HEADS)
-    rec.forbiddenHit = (r.content.match(new RegExp(g.forbidden, 'g')) ?? []).length
-    rec.mustTotal = Object.keys(must).length
-    for (const [label, re] of Object.entries(must)) {
-      if (re.test(r.content)) rec.mustHit++
-      else rec.mustMissed.push(label)
-    }
-    if (feature === 'ingame-team') {
-      // 敌我前缀写反（RULE_SIDE_PREFIX）
-      rec.sideErr =
-        g.enemyNames.filter(n => new RegExp(`我方[^，。\\n]{0,4}${n}`).test(r.content)).length +
-        g.myNames.filter(n => new RegExp(`敌方[^，。\\n]{0,4}${n}`).test(r.content)).length
-    }
-    recs.push(rec)
-  }
-  return recs
-}
-
 test('ai features eval', async () => {
-  if (process.argv.includes('--self-check') || process.env.SELF_CHECK) {
-    for (const g of GAMES) {
-      const t = await buildTeamAnalysisPrompt(g.session, { useNotes: false, opggMode: g.opggMode })
-      const p = await buildPlayerAnalysisPrompt(g.target, { useNotes: false })
-      console.log(`${g.key}: team ${t.length} chars, player ${p.length} chars`)
-      writeFileSync(new URL(`${g.key}-team-prompt.txt`, OUT), t)
-    }
-    return
-  }
   if (!KEY && !MODELS.every(m => m.startsWith('claude-'))) throw new Error('需要 DASHSCOPE_API_KEY')
   type Job = () => Promise<Rec[]>
   const jobs: Array<{ label: string; job: Job }> = []
@@ -465,7 +311,6 @@ test('ai features eval', async () => {
     mkdirSync(dir, { recursive: true })
     for (let run = 1; run <= RUNS; run++) {
       for (const c of CASES) jobs.push({ label: `${model} ${c.key} r${run}`, job: () => runMatchCase(model, c, run, dir) })
-      if (!process.env.SKIP_GAMES) for (const g of GAMES) jobs.push({ label: `${model} ${g.key} r${run}`, job: () => runGameCase(model, g, run, dir) })
     }
   }
   // 按 run 交错各模型，避免某个模型集中撞上限流时段
@@ -485,7 +330,7 @@ test('ai features eval', async () => {
   )
 
   const avg = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : NaN)
-  const features = ['overview', 'player', 'ingame-team', 'ingame-player']
+  const features = ['overview', 'player']
   const summary: any[] = []
   console.log('\nfeature        model                     失败  均耗时  首字   字数  缺章节  材料外数字  被剔句占比  胜负/敌我错  过程编造  提装备  违禁词  理解命中  字段泄漏  张冠李戴')
   for (const f of features) {
