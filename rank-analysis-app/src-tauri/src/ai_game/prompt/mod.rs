@@ -7,6 +7,7 @@
 //! 全部是纯函数：外部数据由编排层预先取齐放进 [`PromptData`]。
 
 pub mod shared;
+pub mod team;
 
 use std::collections::HashMap;
 
@@ -60,28 +61,21 @@ pub struct PromptData {
 }
 
 /// JSON 字符串字面量（转义规则与 `JSON.stringify` 一致）
-// TODO(3c-1 Task 3): 局内提示词接入后移除
-#[allow(dead_code)]
 pub(crate) fn json_str(s: &str) -> String {
     serde_json::to_string(s).expect("字符串序列化不会失败")
 }
 
 /// JSON 数组（元素已是 JSON 片段）
-// TODO(3c-1 Task 3): 局内提示词接入后移除
-#[allow(dead_code)]
 pub(crate) fn json_arr<I: IntoIterator<Item = String>>(items: I) -> String {
     format!("[{}]", items.into_iter().collect::<Vec<_>>().join(","))
 }
 
 /// 按插入顺序手写的 JSON 对象（`serde_json` 未开 `preserve_order`，`json!` 会按键排序；决定 8）
-// TODO(3c-1 Task 3): 局内提示词接入后移除
-#[allow(dead_code)]
 pub(crate) struct JsObj {
     buf: String,
     empty: bool,
 }
 
-#[allow(dead_code)]
 impl JsObj {
     /// 开一个空对象
     pub(crate) fn open() -> Self {
