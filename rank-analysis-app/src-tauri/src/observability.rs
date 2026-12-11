@@ -284,6 +284,11 @@ static UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
 static LONG_TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9_-]{60,}").expect("valid long-token regex"));
 
+/// 形如 `sk-xxxx` 的模型 API 密钥（DashScope / Anthropic / OpenAI 兼容接入点），约 30~100 位，
+/// 短于 [`LONG_TOKEN_RE`] 的 60 位门槛，需单独识别。源头已不打印（`config::loggable_value`），这里兜底。
+static API_KEY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}").expect("valid api-key regex"));
+
 /// 按字段名脱敏，覆盖三种常见形态：
 /// - URL query：`name=Faker`
 /// - JSON：`"gameName": "Faker"`
@@ -326,12 +331,27 @@ pub fn redact_pii(input: &str) -> String {
     let step1 = PII_PARAM_RE.replace_all(&step0, "${1}<redacted>");
     let step2 = UUID_RE.replace_all(&step1, "<redacted-uuid>");
     let step3 = LONG_TOKEN_RE.replace_all(&step2, "<redacted-id>");
-    step3.into_owned()
+    let step4 = API_KEY_RE.replace_all(&step3, "<redacted-key>");
+    step4.into_owned()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_redact_model_api_keys() {
+        let ds = "sk-0123456789abcdef0123456789abcdef";
+        let ant = "sk-ant-api03-AbCdEf0123456789_xyz-0123456789";
+        let out = redact_pii(&format!(
+            "Config changed: dashscopeApiKey = String(\"{ds}\") / {ant}"
+        ));
+        assert!(!out.contains(ds), "{out}");
+        assert!(!out.contains("AbCdEf0123456789"), "{out}");
+        assert!(out.contains("<redacted-key>"), "{out}");
+        // 普通含 sk 的词不误伤
+        assert_eq!(redact_pii("task-1 risk-free"), "task-1 risk-free");
+    }
 
     #[test]
     fn should_redact_standard_uuid() {

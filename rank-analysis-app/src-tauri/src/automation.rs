@@ -1488,7 +1488,11 @@ pub async fn start_automation(app: tauri::AppHandle) {
 
     // apply_runes 需要 AppHandle（取 AppState、向前端推事件），回调里按需克隆
     register_on_change_callback(move |key: &str, new_value: &Value| {
-        log::info!("Config changed: {} = {:?}", key, new_value);
+        log::info!(
+            "Config changed: {} = {}",
+            key,
+            crate::config::loggable_value(key, new_value)
+        );
 
         // 确保 manager 已经初始化
         let manager = match AUTOMATION_MANAGER.get() {
