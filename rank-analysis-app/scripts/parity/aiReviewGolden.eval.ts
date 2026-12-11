@@ -52,7 +52,7 @@ import {
   type SlimTimeline,
   type TimelineCard
 } from '@renderer/services/ai/shared/timeline'
-import { buildRecentProfile, type RecentGameRaw } from '@renderer/services/ai/shared/recentProfile'
+import { buildRecentProfile, type RecentGameRaw } from './recentProfile'
 import type { RecentPlayerProfile } from '@renderer/services/ai/shared/types'
 import { buildScoredAttribution } from '@renderer/services/ai/matchDetail/scoredAttribution'
 import {

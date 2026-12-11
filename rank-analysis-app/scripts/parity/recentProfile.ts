@@ -1,9 +1,12 @@
 /**
  * 单玩家近期对局聚合（纯函数）。
+ *
+ * 原 services/ai/shared/recentProfile.ts，随该模块删除原样内联到此：仅供 aiReviewGolden.eval.ts
+ * 的 3b-1 对拍黄金生成器使用（黄金已冻结，不再重新生成）。
  */
 
-import { getChampionName } from '../champion-names'
-import type { RecentPlayerProfile, TeamPosition } from './types'
+import { getChampionName } from '@renderer/services/ai/champion-names'
+import type { RecentPlayerProfile, TeamPosition } from '@renderer/services/ai/shared/types'
 
 export interface RecentGameRaw {
   teamPosition: string

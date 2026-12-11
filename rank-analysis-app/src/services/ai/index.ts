@@ -1,19 +1,9 @@
 /**
- * AI 分析对外 API：
- * - 游戏中整队分析（analyzeGameWithAI/Stream）— 保留旧实现
+ * AI 对外 API（类型与流式请求再导出）：
  * - 单场战绩复盘已迁 Rust（命令 analyze_match_ai，前端见 useMatchAIAnalysis）
+ * - 对局页局内 / 选人分析已迁 Rust（命令 analyze_game_ai，前端见 useGamingAIAnalysis）
+ * - 对局搜索 / 标签建议仍走 requestAIContentStream（3c-2 迁移）
  */
-
-import type { SessionData } from '@renderer/types/domain/gaming'
-import type { OpggMode } from '@renderer/services/opgg'
-import { getConfigByIpc } from '@renderer/services/ipc'
-import { CONFIG_KEYS } from '@renderer/services/configKeys'
-import type { AIAnalysisResult, StreamCallbacks } from './types'
-import { loadChampionNames } from './champion-names'
-import { DEFAULT_MODEL, DEFAULT_SYSTEM_PROMPT, requestAIContentStream } from './stream'
-import { resolveModel } from './modelConfig'
-import { buildPlayerAnalysisPrompt, buildTeamAnalysisPrompt } from './prompts/team'
-import { buildChampSelectPrompt } from './prompts/champSelect'
 
 export type {
   AIAnalysisResult,
@@ -23,69 +13,3 @@ export type {
 } from './types'
 export { requestAIContentStream } from './stream'
 export type { AttributionResult, MatchAIState } from './matchDetail'
-
-export async function analyzeGameWithAIStream(
-  gameData: any,
-  type: 'team' | 'player' = 'team',
-  callbacks: StreamCallbacks,
-  opts: { opggMode?: OpggMode } = {}
-): Promise<void> {
-  try {
-    await loadChampionNames()
-    // 隐私开关：键不存在视为开（默认开），显式 false 时两条链路都不注入备注
-    const useNotes = (await getConfigByIpc<boolean>(CONFIG_KEYS.aiUsePlayerNotes)) !== false
-    const prompt =
-      type === 'team'
-        ? await buildTeamAnalysisPrompt(gameData, { useNotes, opggMode: opts.opggMode })
-        : await buildPlayerAnalysisPrompt(gameData, { useNotes })
-    // DEFAULT_SYSTEM_PROMPT 带"所有结论都必须绑定数据证据"反幻觉指令，
-    // 与 prompt 内纪律区配套（旧的弱版 IN_GAME_SYSTEM_PROMPT 已淘汰）。
-    const model = await resolveModel('inGame', DEFAULT_MODEL)
-    await requestAIContentStream(prompt, callbacks, DEFAULT_SYSTEM_PROMPT, model)
-  } catch (error: any) {
-    console.error('AI analysis error:', error)
-    callbacks.onError(error.message || '网络请求失败')
-  }
-}
-
-export async function analyzeGameWithAI(
-  gameData: any,
-  type: 'team' | 'player' = 'team'
-): Promise<AIAnalysisResult> {
-  return new Promise(resolve => {
-    let fullContent = ''
-    analyzeGameWithAIStream(gameData, type, {
-      onChunk: (chunk: string) => {
-        fullContent += chunk
-      },
-      onDone: () => resolve({ success: true, content: fullContent }),
-      onError: (error: string) => resolve({ success: false, error })
-    })
-  })
-}
-
-/**
- * 选人阶段（ChampSelect）AI 阵容分析：无需等进入对局，选人期即可用。
- * 我方走 puuid 齐全的画像摘要，敌方靠 OP.GG 静态数据（T 级/胜率/克制）撑情报。
- *
- * @param sessionData - 对局会话数据（含 champSelect 结构化视图）
- * @param opggMode - OP.GG 数据模式，决定敌方情报是否含分路克制数据
- * @param callbacks - 流式回调
- */
-export async function analyzeChampSelectWithAIStream(
-  sessionData: SessionData,
-  opggMode: OpggMode,
-  callbacks: StreamCallbacks
-): Promise<void> {
-  try {
-    await loadChampionNames()
-    const prompt = await buildChampSelectPrompt(sessionData, opggMode)
-    // 用 stream.ts 的 DEFAULT_SYSTEM_PROMPT（含"所有结论都必须绑定数据证据"的反幻觉指令），
-    // 与选人期 prompt 里的分析纪律硬规则配套；不沿用对局中的 IN_GAME_SYSTEM_PROMPT。
-    const model = await resolveModel('champSelect', DEFAULT_MODEL)
-    await requestAIContentStream(prompt, callbacks, DEFAULT_SYSTEM_PROMPT, model)
-  } catch (error: any) {
-    console.error('Champ select AI analysis error:', error)
-    callbacks.onError(error.message || '网络请求失败')
-  }
-}

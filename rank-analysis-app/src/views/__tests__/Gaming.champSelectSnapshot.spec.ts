@@ -52,11 +52,6 @@ vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({ label: 'main' })
 }))
 
-vi.mock('@renderer/services/ai', () => ({
-  analyzeChampSelectWithAIStream: vi.fn(),
-  analyzeGameWithAIStream: vi.fn()
-}))
-
 const messageMock = vi.hoisted(() => ({
   success: vi.fn(),
   error: vi.fn(),

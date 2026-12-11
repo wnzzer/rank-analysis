@@ -76,15 +76,7 @@
         style="width: 600px"
       >
         <template #header-extra>
-          <n-button
-            size="small"
-            tertiary
-            type="primary"
-            :disabled="ai.loading.value"
-            @click="ai.rerun"
-          >
-            重新分析
-          </n-button>
+          <n-button size="small" tertiary type="primary" @click="ai.rerun"> 重新分析 </n-button>
         </template>
         <div
           v-if="ai.renderedResult.value"
@@ -490,7 +482,7 @@ let hasShownAITip = false
  * 关掉面板后随时能点回来看进度或已有结果，不会白烧一次调用。见
  * {@link useGamingAIAnalysis}。
  */
-const ai = useGamingAIAnalysis(sessionData, opggMode)
+const ai = useGamingAIAnalysis(sessionData)
 
 /** 存规则进行中标志：防连点导致两次 reload 同一基线、后写覆盖先写丢规则 */
 const savingRule = ref(false)
