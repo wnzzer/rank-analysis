@@ -83,3 +83,17 @@
 
 - 删除上述 TS；`stream.ts` / `modelConfig.ts` 仍服务 3c-2 范围的功能，本期保留
 - 更新 `docs/superpowers/specs/2026-11-28-rust-match-analysis-design.md` 的迁移进度备注（若有对应段落）
+
+## 落地备注（3c-1，2026-12）
+
+- Rust 模块：`ai_game/{prompt/{shared,team,champ_select},synthetic,parity,io}`；命令 `analyze_game_ai`（请求 `{ request: { requestId } }`）注册在 `main.rs`，取消复用 `cancel_ai_stream`
+- `opggMode` 由 Rust 按 `queueId`（450 → aram）判定；备注只在局内分支读，与 AI 复盘共用 `ai_review::io::load_note_briefs`
+- 事件：`content { markdown }`（每块 `clean_report`）/ `done` / `error { message }`；错误文本为原始原因，前端加前缀；空原因 → 「AI 请求失败」
+- **用户决定 2026-12-11「激进风格」**：迁移中修掉两处既有缺陷而非原样移植——`mainPosition` 未知时省略（分路数据不存在）；近期胜率按真实胜负场计算，0 负场不再记 0%。`recentProfile*` 已删除，`buildRecentProfile` 等内联进 `scripts/parity/recentProfile.ts`，供 3b-1 黄金生成器使用
+- **偏离规格**：关面板不取消请求，保留「关面板再回来看进度」的既有行为（与出错处理表不同）；重新分析与卸载（离开对局页）会取消，加载中「重新分析」按钮保持可点
+- **Rust 会话镜像**（`command/session_mirror.rs`）：观察 `session.rs` 的 5 处会话推送与 game-state-changed；新一轮选人开始时重置；结构性测试守护这些钩子。存在原因：不能重跑 `get_session_data`（它会领新序列号，作废前端在途任务）；空 phase 忽略，结算后仍可分析
+- **提示词对拍**：16 份合成黄金（局内 9、选人 7）逐字节一致。生成器已删除，黄金现为冻结基线（`ai_game::parity` 测试校验份数、输入一致、矩阵覆盖与残缺拒收）；以后改提示词须同时更新黄金
+- **真机验收（Task 9）推迟**：用户当时不在对局中
+- 另修：`get_champion_options` 不再因锁中毒 panic；长空白线性测试改稳（8 倍缩放、阈值 24）；`tests/ai-features.eval.ts` 不再引用已删提示词
+- 删除：`services/ai/prompts/`、`player-insight.ts`、`shared/noteBrief.ts`、`shared/recentProfile.batch.ts`（含 spec）与 `index.ts` 的分析函数
+- 留给 3c-2：对局搜索、标签建议、设置页模型展示；`stream.ts`、`modelConfig.ts`、`endpoint.ts` 保留至此
