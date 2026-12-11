@@ -1,6 +1,8 @@
 //! # 局内整队提示词（TS `prompts/team.ts`）与玩家画像（TS `player-insight.ts`）
 //!
 //! 玩家画像按 TS `JSON.stringify` 的键序手写（决定 8）；数字口径走 `match_analysis::js`。
+//!
+//! TS 仅在存在分路数据时输出 `mainPosition`；Rust `Participant` 不携带分路，因此该字段整体省略。
 
 use std::collections::HashMap;
 
@@ -106,14 +108,6 @@ pub fn extract_top_champions(
         .collect()
 }
 
-/// TS `extractMainPosition`（用户修订：主位置未知时整体省略）
-///
-/// Rust `Participant` 不序列化 `timeline` / `selectedPosition`，没有可信分路数据，
-/// 因此恒为 `None`：玩家 JSON 不出现 `mainPosition` 键、文案不出现主位置
-pub fn extract_main_position(_games: &[Game]) -> Option<&'static str> {
-    None
-}
-
 /// TS `recentGamePreview`；没有本人 participant 的局跳过（TS 会抛错，决定 6）
 fn recent_game_preview(
     g: &Game,
@@ -158,8 +152,6 @@ pub struct PlayerInsight {
     pub damage_rate: i32,
     pub detail: Option<[String; 3]>,
     pub top_champions: Vec<TopChampion>,
-    /// 主位置；未知为 `None`（整体省略）
-    pub main_position: Option<&'static str>,
     pub tags: Vec<(String, String, bool)>,
     pub user_note: Option<String>,
     pub recent_games: Vec<String>,
@@ -203,7 +195,6 @@ pub fn extract_player_insight(
             ]
         }),
         top_champions: extract_top_champions(games, names, 5),
-        main_position: extract_main_position(games),
         tags: p
             .user_tag
             .tag
@@ -255,9 +246,6 @@ impl PlayerInsight {
             .num("level", f64::from(self.level))
             .raw("recentStats", &stats.end())
             .raw("topChampions", &top);
-        if let Some(pos) = self.main_position {
-            obj = obj.str("mainPosition", pos);
-        }
         obj = obj.raw("tags", &tags);
         if let Some(note) = &self.user_note {
             obj = obj.str("userNote", note);
@@ -724,13 +712,7 @@ mod tests {
         assert_eq!(i.tier, "无段位");
         assert_eq!(i.win_rate, 100.0, "用户修订：5 胜 0 负按实际算 = 100");
         assert_eq!(i.kda, "0.00");
-        assert_eq!(i.main_position, None, "用户修订：主位置未知时省略");
         assert!(i.detail.is_none());
-        assert_eq!(
-            extract_main_position(&[game(1, true, (0, 0, 0), 0, 0, "")]),
-            None
-        );
-        assert_eq!(extract_main_position(&[]), None);
         assert!(!i.to_json("").contains("mainPosition"));
     }
 

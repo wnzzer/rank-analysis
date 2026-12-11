@@ -6,6 +6,7 @@
 //!
 //! 全部是纯函数：外部数据由编排层预先取齐放进 [`PromptData`]。
 
+pub mod champ_select;
 pub mod shared;
 pub mod team;
 
