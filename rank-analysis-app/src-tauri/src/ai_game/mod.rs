@@ -51,6 +51,8 @@ pub struct GameAiRequest {
 }
 
 /// 经 Channel 推给前端的事件；每请求恰好一个终止事件（`Done` / `Error`），取消时没有
+///
+/// 隐私：`Error.message` 可能含服务端返回的错误文本，禁止写日志、禁止上报 Sentry（命令层 / 前端都要遵守）。
 #[derive(Serialize, Debug, Clone, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum GameAiEvent {
@@ -165,30 +167,43 @@ pub async fn gather_prompt_data(
     backend: &dyn GameBackend,
 ) -> PromptData {
     let ids = session_champion_ids(session);
-    let metas: HashMap<i32, ChampionMeta> =
-        join_all(ids.iter().map(|&id| backend.champion_meta(mode, id)))
-            .await
-            .into_iter()
-            .zip(&ids)
-            .filter_map(|(m, &id)| m.map(|m| (id, m)))
-            .collect();
-    let counters = if mode == OpggMode::Ranked && !ids.is_empty() {
-        backend.lane_counters(mode, &ids).await
-    } else {
-        HashMap::new()
-    };
-    let patch_notes: HashMap<i32, ChampionPatchNote> =
-        join_all(ids.iter().map(|&id| backend.patch_note(id)))
-            .await
-            .into_iter()
-            .zip(&ids)
-            .filter_map(|(n, &id)| n.map(|n| (id, n)))
-            .collect();
-    let note_briefs = if branch == Branch::InGame {
-        backend.note_briefs().await
-    } else {
-        None
-    };
+    // 克制只在 ranked 且我方已有英雄时取（同 TS：没有我方英雄就不会用到克制提示）
+    let my_ids = my_champion_ids(session);
+    let want_counters = mode == OpggMode::Ranked && !my_ids.is_empty();
+    let want_notes = branch == Branch::InGame;
+    // 四类数据互相独立，并发取
+    let (metas, counters, patch_notes, note_briefs) = futures::join!(
+        async {
+            join_all(ids.iter().map(|&id| backend.champion_meta(mode, id)))
+                .await
+                .into_iter()
+                .zip(&ids)
+                .filter_map(|(m, &id)| m.map(|m| (id, m)))
+                .collect::<HashMap<i32, ChampionMeta>>()
+        },
+        async {
+            if want_counters {
+                backend.lane_counters(mode, &ids).await
+            } else {
+                HashMap::new()
+            }
+        },
+        async {
+            join_all(ids.iter().map(|&id| backend.patch_note(id)))
+                .await
+                .into_iter()
+                .zip(&ids)
+                .filter_map(|(n, &id)| n.map(|n| (id, n)))
+                .collect::<HashMap<i32, ChampionPatchNote>>()
+        },
+        async {
+            if want_notes {
+                backend.note_briefs().await
+            } else {
+                None
+            }
+        },
+    );
     PromptData {
         names: backend.champion_names(),
         metas,
@@ -196,6 +211,18 @@ pub async fn gather_prompt_data(
         patch_notes,
         note_briefs,
     }
+}
+
+/// 我方队伍里已选定（`championId > 0`）的英雄
+fn my_champion_ids(session: &SessionData) -> Vec<i32> {
+    session
+        .subteams
+        .iter()
+        .filter(|s| s.subteam_id == session.my_subteam_id)
+        .flat_map(|s| s.players.iter())
+        .map(|p| p.champion_id)
+        .filter(|id| *id > 0)
+        .collect()
 }
 
 /// 一次局内 / 选人 AI 分析
@@ -314,9 +341,22 @@ mod tests {
         note_calls: AtomicUsize,
         aborts: Mutex<Vec<String>>,
         aborted: AtomicBool,
+        /// 假流无视取消与中断（模拟取消落在流返回之前）
+        ignore_cancel: bool,
+        target_calls: AtomicUsize,
+        /// (阶段, 请求 ID)：在该后端调用内触发取消
+        cancel_at: Option<(&'static str, &'static str)>,
     }
 
     impl Fake {
+        fn hit(&self, stage: &str) {
+            if let Some((s, id)) = self.cancel_at {
+                if s == stage {
+                    cancel_stream(id);
+                }
+            }
+        }
+
         fn new(session: Option<SessionData>, chunks: &[&str]) -> Self {
             Fake {
                 session,
@@ -337,12 +377,16 @@ mod tests {
                 note_calls: AtomicUsize::new(0),
                 aborts: Mutex::new(Vec::new()),
                 aborted: AtomicBool::new(false),
+                ignore_cancel: false,
+                target_calls: AtomicUsize::new(0),
+                cancel_at: None,
             }
         }
     }
 
     impl GameBackend for Fake {
         fn session<'a>(&'a self) -> BoxFuture<'a, Option<SessionData>> {
+            self.hit("session");
             Box::pin(async move { self.session.clone() })
         }
         fn champion_names(&self) -> HashMap<i64, String> {
@@ -353,6 +397,7 @@ mod tests {
             mode: OpggMode,
             champion_id: i32,
         ) -> BoxFuture<'a, Option<ChampionMeta>> {
+            self.hit("meta");
             self.meta_calls.lock().unwrap().push((mode, champion_id));
             Box::pin(async { None })
         }
@@ -382,9 +427,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((scene.into(), fallback.into(), scene_only));
+            self.hit("model");
             Box::pin(async { "m1".to_string() })
         }
         fn resolve_target<'a>(&'a self, _model: &'a str) -> BoxFuture<'a, Option<ChatTarget>> {
+            self.hit("target");
+            self.target_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { self.target.clone() })
         }
         fn stream<'a>(
@@ -402,7 +450,9 @@ mod tests {
             Box::pin(async move {
                 let mut full = String::new();
                 for c in &self.chunks {
-                    if cancel.is_cancelled() || self.aborted.load(Ordering::SeqCst) {
+                    if !self.ignore_cancel
+                        && (cancel.is_cancelled() || self.aborted.load(Ordering::SeqCst))
+                    {
                         return Err(AiError::Cancelled);
                     }
                     on_chunk(c);
@@ -678,6 +728,133 @@ mod tests {
         run_game_ai("r-closed", &b, &CancelSignal::never(), &mut emit).await;
         assert_eq!(n, 1, "通道断开后不再发任何事件");
         assert_eq!(*b.aborts.lock().unwrap(), vec!["r-closed".to_string()]);
+    }
+
+    /// 取消落在流返回之前：假流无视取消，返回 Ok / Failed，也不能发终止事件
+    async fn cancel_then_stream_returns(fail: Option<AiError>, tag: &str) {
+        let mut b = Fake::new(Some(in_game()), OUT);
+        b.ignore_cancel = true;
+        b.fail = fail;
+        let (cancel, _reg) = register_stream(tag);
+        let mut events = Vec::new();
+        let mut emit = |e: GameAiEvent| {
+            if e.kind() == "content" {
+                cancel_stream(tag);
+            }
+            events.push(e);
+            true
+        };
+        run_game_ai(tag, &b, &cancel, &mut emit).await;
+        assert_eq!(terminal_count(&events), 0, "{:?}", kinds(&events));
+        assert_eq!(kinds(&events), vec!["content"], "取消后不再推内容");
+    }
+
+    #[tokio::test]
+    async fn cancel_then_stream_ok_emits_no_done() {
+        cancel_then_stream_returns(None, "t-game-cancel-ok").await;
+    }
+
+    #[tokio::test]
+    async fn cancel_then_stream_failed_emits_no_error() {
+        cancel_then_stream_returns(Some(AiError::Failed("x".into())), "t-game-cancel-failed").await;
+    }
+
+    #[tokio::test]
+    async fn closed_channel_with_stream_ignoring_abort_emits_nothing_more() {
+        let mut b = Fake::new(Some(in_game()), OUT);
+        b.ignore_cancel = true;
+        let mut events = Vec::new();
+        let mut emit = |e: GameAiEvent| {
+            events.push(e);
+            false
+        };
+        run_game_ai("r-closed-ok", &b, &CancelSignal::never(), &mut emit).await;
+        assert_eq!(events.len(), 1, "{:?}", kinds(&events));
+        assert_eq!(*b.aborts.lock().unwrap(), vec!["r-closed-ok".to_string()]);
+    }
+
+    /// 取消落在某个后端调用内：之后不得发任何事件，也不得继续调模型
+    async fn cancel_inside(stage: &'static str, tag: &'static str) {
+        let mut b = Fake::new(Some(in_game()), OUT);
+        b.cancel_at = Some((stage, tag));
+        let (cancel, _reg) = register_stream(tag);
+        let mut events = Vec::new();
+        let mut emit = |e: GameAiEvent| {
+            events.push(e);
+            true
+        };
+        run_game_ai(tag, &b, &cancel, &mut emit).await;
+        assert!(events.is_empty(), "{stage}: {:?}", kinds(&events));
+        assert!(b.calls.lock().unwrap().is_empty(), "{stage}: 不应调模型");
+    }
+
+    #[tokio::test]
+    async fn cancel_inside_session_emits_nothing() {
+        cancel_inside("session", "t-game-in-session").await;
+    }
+
+    #[tokio::test]
+    async fn cancel_inside_gather_emits_nothing() {
+        cancel_inside("meta", "t-game-in-gather").await;
+    }
+
+    #[tokio::test]
+    async fn cancel_inside_resolve_model_emits_nothing() {
+        cancel_inside("model", "t-game-in-model").await;
+    }
+
+    #[tokio::test]
+    async fn cancel_inside_resolve_target_emits_nothing() {
+        cancel_inside("target", "t-game-in-target").await;
+    }
+
+    #[tokio::test]
+    async fn cancel_inside_session_without_session_emits_no_error() {
+        let mut b = Fake::new(None, OUT);
+        b.cancel_at = Some(("session", "t-game-in-session-none"));
+        let (cancel, _reg) = register_stream("t-game-in-session-none");
+        let mut events = Vec::new();
+        let mut emit = |e: GameAiEvent| {
+            events.push(e);
+            true
+        };
+        run_game_ai("t-game-in-session-none", &b, &cancel, &mut emit).await;
+        assert!(events.is_empty(), "{:?}", kinds(&events));
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_before_later_backend_calls() {
+        // 数据取齐中取消：不再解析模型
+        let mut b = Fake::new(Some(in_game()), OUT);
+        b.cancel_at = Some(("meta", "t-game-skip-model"));
+        let (cancel, _reg) = register_stream("t-game-skip-model");
+        let mut emit = |_e: GameAiEvent| true;
+        run_game_ai("t-game-skip-model", &b, &cancel, &mut emit).await;
+        assert!(b.model_args.lock().unwrap().is_empty());
+        // 解析模型中取消：不再解析接入点
+        let mut b = Fake::new(Some(in_game()), OUT);
+        b.cancel_at = Some(("model", "t-game-skip-target"));
+        let (cancel, _reg) = register_stream("t-game-skip-target");
+        let mut emit = |_e: GameAiEvent| true;
+        run_game_ai("t-game-skip-target", &b, &cancel, &mut emit).await;
+        assert_eq!(b.target_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn counters_not_fetched_without_my_champions() {
+        let mut s = in_game();
+        for st in s.subteams.iter_mut().filter(|st| st.subteam_id == 1) {
+            for p in &mut st.players {
+                p.champion_id = 0;
+            }
+        }
+        let b = Fake::new(Some(s), OUT);
+        run(&b, &CancelSignal::never()).await;
+        assert!(b.counter_calls.lock().unwrap().is_empty());
+        assert!(
+            !b.meta_calls.lock().unwrap().is_empty(),
+            "meta 仍按敌方英雄取"
+        );
     }
 
     #[test]
