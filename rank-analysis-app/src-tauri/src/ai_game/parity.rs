@@ -19,7 +19,7 @@ use super::synthetic::{
     set_tier, tag,
 };
 use super::{run_game_ai, Branch, GameAiEvent, GameBackend};
-use crate::ai_review::parity::first_text_diff;
+use crate::ai_review::parity::{first_json_diff, first_text_diff};
 use crate::ai_review::prompt::profile::note_briefs;
 use crate::command::ai::{AiError, CancelSignal, ChatTarget, Provider};
 use crate::command::session::{SessionData, SessionSummoner};
@@ -782,10 +782,47 @@ pub fn check_golden(g: &Value) -> Result<Vec<String>, String> {
     Ok(diffs)
 }
 
+/// 黄金集合与 `synthetic_inputs()` 的一致性：份数、名字集合（缺 / 多）、`name` 字段与文件名、`input` 逐字段
+///
+/// 入参为 (文件名去掉 `.golden.json`, 黄金)；返回问题列表（空 = 一致）。
+/// 单测与对拍 CLI 共用，避免两边检查漂移。名字都是合成用例名，可以直接打印。
+pub fn check_golden_set(goldens: &[(String, Value)]) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let inputs = synthetic_inputs();
+    let want: BTreeSet<&str> = inputs.iter().map(|i| i.name).collect();
+    let have: BTreeSet<&str> = goldens.iter().map(|(n, _)| n.as_str()).collect();
+    let mut issues = Vec::new();
+    if goldens.len() != inputs.len() {
+        issues.push(format!("黄金份数 {}，应为 {}", goldens.len(), inputs.len()));
+    }
+    for n in want.difference(&have) {
+        issues.push(format!("缺黄金 {n}"));
+    }
+    for n in have.difference(&want) {
+        issues.push(format!("多出黄金 {n}"));
+    }
+    for inp in &inputs {
+        let Some((_, g)) = goldens.iter().find(|(n, _)| n == inp.name) else {
+            continue;
+        };
+        if g.get("name").and_then(Value::as_str) != Some(inp.name) {
+            issues.push(format!("{} 的 name 字段与文件名不符", inp.name));
+        }
+        let want_input = json!({ "session": inp.session, "io": inp.io });
+        let got = g.get("input").unwrap_or(&Value::Null);
+        if first_json_diff("input", &want_input, got).is_some() {
+            issues.push(format!(
+                "{} 的输入与当前合成输入不一致：改了合成数据就必须重跑生成器",
+                inp.name
+            ));
+        }
+    }
+    issues
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ai_review::parity::first_json_diff;
     use std::collections::HashSet;
 
     const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ai-game");
@@ -913,21 +950,25 @@ mod tests {
 
     #[test]
     fn committed_goldens_cover_every_synthetic_input() {
-        let inputs = synthetic_inputs();
-        let all: HashMap<String, Value> = all_goldens().into_iter().collect();
-        assert_eq!(all.len(), inputs.len());
-        for inp in &inputs {
-            let g = all
-                .get(inp.name)
-                .unwrap_or_else(|| panic!("缺黄金 {}", inp.name));
-            assert_eq!(g["name"], inp.name);
-            let want = json!({ "session": inp.session, "io": inp.io });
-            assert!(
-                first_json_diff("input", &want, &g["input"]).is_none(),
-                "{} 的输入与当前合成输入不一致：改了合成数据就必须重跑生成器",
-                inp.name
-            );
-        }
+        let issues = check_golden_set(&all_goldens());
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    #[test]
+    fn golden_set_check_reports_missing_and_extra() {
+        let mut all = all_goldens();
+        let (n, g) = all.pop().unwrap();
+        let issues = check_golden_set(&all);
+        assert!(
+            issues.iter().any(|i| i == &format!("缺黄金 {n}")),
+            "{issues:?}"
+        );
+        all.push(("zz-extra".to_string(), g));
+        let issues = check_golden_set(&all);
+        assert!(
+            issues.iter().any(|i| i == "多出黄金 zz-extra"),
+            "{issues:?}"
+        );
     }
 
     #[test]

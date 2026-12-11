@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use rank_analysis_lib::ai_game::parity::{check_golden, synthetic_inputs};
+use rank_analysis_lib::ai_game::parity::{check_golden, check_golden_set, synthetic_inputs};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -55,6 +55,7 @@ fn compare(dir: &Path) {
         std::process::exit(2);
     }
     let (mut ok, mut bad) = (0usize, 0usize);
+    let mut loaded: Vec<(String, serde_json::Value)> = Vec::new();
     for f in &files {
         let stem = f
             .file_name()
@@ -68,7 +69,11 @@ fn compare(dir: &Path) {
                 serde_json::from_str::<serde_json::Value>(&s)
                     .map_err(|e| format!("JSON 解析失败（{:?}）", e.classify()))
             })
-            .and_then(|g| check_golden(&g));
+            .and_then(|g| {
+                let r = check_golden(&g);
+                loaded.push((stem.clone(), g));
+                r
+            });
         match result {
             Ok(d) if d.is_empty() => ok += 1,
             Ok(d) => {
@@ -81,7 +86,13 @@ fn compare(dir: &Path) {
             }
         }
     }
+    // 与 `cargo test` 同一个集合检查：份数、名字集合、input 与当前合成输入一致
+    let set_issues = check_golden_set(&loaded);
+    for i in &set_issues {
+        println!("集合检查：{i}");
+    }
     println!("共 {} 份黄金：一致 {ok}，不一致 {bad}", files.len());
+    let bad = bad + set_issues.len();
     if bad > 0 {
         std::process::exit(1);
     }
