@@ -168,6 +168,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             command::ai_tags::suggest_tags,
             command::ai_tags::mark_tag_suggestion_adopted,
             command::ai::get_ai_config,
+            command::ai_model::explain_ai_models,
+            command::ai_model::resolve_ai_model,
             command::ai::check_claude_region,
             command::ai::prewarm_claude_relay,
             command::ai_endpoint::list_ai_models,

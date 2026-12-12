@@ -1,7 +1,7 @@
 //! # AI 场景 → 模型与接入点解析
 //!
 //! TS `services/ai/modelConfig.ts` 的 `pickModel` / `resolveModel` 与 `stream.ts` 的 `resolveTarget` 的 Rust 版。
-//! Rust 内部发起的 AI 请求（AI 复盘）走这里；其余功能在 3c 前仍走 TS，两边取值顺序必须一致。
+//! Rust 内部发起的 AI 请求（AI 复盘）走这里；3c-2 起 TS 的 `pickModel` / `explainModel` 已删除，TS `resolveModel` 是命令 `resolve_ai_model` 的薄封装；取值顺序只在这里。
 //!
 //! 取值顺序（同 TS）：
 //! - 选 Claude 且地区可用：`claudeModels` 场景 > `claudeModels.default` > [`DEFAULT_CLAUDE_MODEL`]（非 `claude-` 名字一律拒绝）
@@ -9,6 +9,8 @@
 //! - 自定义：用户该场景 > 用户默认；都没有为空串（接入点没配完）
 
 use std::collections::BTreeMap;
+
+use serde::Serialize;
 
 use crate::ai_config::AiConfig;
 use crate::command::ai::{ChatTarget, Provider};
@@ -42,8 +44,9 @@ impl AiProvider {
     }
 }
 
-/// 模型来源（同 TS `ModelSource`）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 模型来源（同 TS `ModelSource`），序列化为 `"scene"` / `"default"` / `"recommended"`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ModelSource {
     Scene,
     Default,
@@ -188,6 +191,109 @@ pub async fn resolve_scene_model(scene: &str, fallback: &str, scene_only: bool) 
     resolve_scene_model_with(
         provider, allowed, &remote, &models, scene, fallback, scene_only,
     )
+}
+
+/// 设置页能单独指定模型的功能（原 TS `AI_SCENES`，3c-2 起以此为唯一来源，计划决定 18）
+///
+/// `fallback` / `scene_only` 必须与各功能调用模型解析时传的参数一致（`ai_scenes_match_call_sites` 测试守住）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneDef {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub fallback: &'static str,
+    pub scene_only: bool,
+}
+
+/// 设置页的功能表（顺序即显示顺序）
+pub const AI_SCENES: [SceneDef; 6] = [
+    SceneDef {
+        key: "matchCritique",
+        label: "复盘 · 点评",
+        fallback: crate::ai_review::MATCH_CRITIQUE_FALLBACK,
+        scene_only: crate::ai_review::MATCH_CRITIQUE_SCENE_ONLY,
+    },
+    SceneDef {
+        key: "inGame",
+        label: "对局中分析",
+        fallback: crate::ai_config::DEFAULT_MODEL,
+        scene_only: false,
+    },
+    SceneDef {
+        key: "champSelect",
+        label: "选人分析",
+        fallback: crate::ai_config::DEFAULT_MODEL,
+        scene_only: false,
+    },
+    SceneDef {
+        key: "matchSearch",
+        label: "战绩搜索",
+        fallback: crate::ai_search::MATCH_SEARCH_FALLBACK,
+        scene_only: crate::ai_search::MATCH_SEARCH_SCENE_ONLY,
+    },
+    SceneDef {
+        key: "tagSuggest",
+        label: "标签建议",
+        fallback: crate::ai_tags::TAG_SUGGEST_FALLBACK,
+        scene_only: crate::ai_tags::TAG_SUGGEST_SCENE_ONLY,
+    },
+    SceneDef {
+        key: "labelRebuttal",
+        label: "标注反驳",
+        fallback: "qwen4-max",
+        scene_only: true,
+    },
+];
+
+/// 设置页一行：该功能**没单独指定时**实际会用的模型与来源
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SceneExplain {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub model: String,
+    pub source: ModelSource,
+}
+
+/// 各功能去掉自己的覆盖后会用的模型（原 TS `AiSceneModels.followText` → `explainModel` → `pickModel`）
+///
+/// `provider` 为 Claude 时按内置服务算（设置页只对可配置的服务调用）。
+pub fn explain_scene_models(
+    provider: AiProvider,
+    remote: &AiConfig,
+    models: &AiModels,
+) -> Vec<SceneExplain> {
+    let (target, overrides) = if provider == AiProvider::Custom {
+        (AiProvider::Custom, &models.custom)
+    } else {
+        (AiProvider::DashScope, &models.dashscope)
+    };
+    AI_SCENES
+        .iter()
+        .map(|s| {
+            let mut without_own = overrides.clone();
+            without_own.remove(s.key);
+            let c = pick_model(
+                target,
+                s.key,
+                &without_own,
+                Some(&remote.models),
+                s.fallback,
+                s.scene_only,
+            );
+            SceneExplain {
+                key: s.key,
+                label: s.label,
+                model: c.model,
+                source: c.source,
+            }
+        })
+        .collect()
+}
+
+/// 读远程配置与 `aiModels` 后解释（命令 `explain_ai_models` 用）
+pub async fn explain_ai_models(provider: AiProvider) -> Vec<SceneExplain> {
+    let remote = crate::ai_config::get_or_fetch().await;
+    let models = AiModels::from_config(config_value("aiModels").await.as_ref());
+    explain_scene_models(provider, &remote, &models)
 }
 
 /// 决定请求发往哪里所需的配置（均已去首尾空白；空串 = 未填）
@@ -658,6 +764,152 @@ mod tests {
                 api_key: Some("ck".into()),
                 base_url: Some("https://api.example.com/v1".into())
             })
+        );
+    }
+
+    // ---- 设置页解释（3c-2：TS explainModel / AI_SCENES 迁来） ----
+
+    fn remote_cfg(models: &[(&str, &str)]) -> AiConfig {
+        AiConfig {
+            schema_version: 1,
+            models: map(models),
+            claude_models: BTreeMap::new(),
+        }
+    }
+
+    fn row<'a>(rows: &'a [SceneExplain], key: &str) -> &'a SceneExplain {
+        rows.iter().find(|r| r.key == key).unwrap()
+    }
+
+    #[test]
+    fn explain_matches_resolve_except_own_override_is_removed() {
+        let remote = remote_cfg(&[
+            ("default", "remote-default"),
+            ("tagSuggest", "remote-tag"),
+            ("labelRebuttal", "remote-reb"),
+        ]);
+        let models =
+            AiModels::from_config(Some(&json!({ "dashscope": { "champSelect": "my-cs" } })));
+        let rows = explain_scene_models(AiProvider::DashScope, &remote, &models);
+        assert_eq!(rows.len(), AI_SCENES.len());
+        for r in &rows {
+            assert_eq!(r.source, ModelSource::Recommended, "{}", r.key);
+        }
+        assert_eq!(row(&rows, "tagSuggest").model, "remote-tag");
+        assert_eq!(row(&rows, "labelRebuttal").model, "remote-reb");
+        // 自己的覆盖不算：显示的是「恢复跟随后」会用的
+        assert_eq!(row(&rows, "champSelect").model, "remote-default");
+        for s in AI_SCENES.iter().filter(|s| s.key != "champSelect") {
+            let used = resolve_scene_model_with(
+                AiProvider::DashScope,
+                false,
+                &remote,
+                &models,
+                s.key,
+                s.fallback,
+                s.scene_only,
+            );
+            assert_eq!(row(&rows, s.key).model, used, "{}", s.key);
+        }
+    }
+
+    #[test]
+    fn explain_follows_user_default() {
+        let remote = remote_cfg(&[("default", "remote-default")]);
+        let models = AiModels::from_config(Some(
+            &json!({ "dashscope": { "default": "my-default", "inGame": "x" } }),
+        ));
+        for r in explain_scene_models(AiProvider::DashScope, &remote, &models) {
+            assert_eq!(
+                (r.model.as_str(), r.source),
+                ("my-default", ModelSource::Default),
+                "{}",
+                r.key
+            );
+        }
+    }
+
+    #[test]
+    fn explain_custom_without_default_is_blank() {
+        let remote = remote_cfg(&[("default", "remote-default")]);
+        let models = AiModels::from_config(Some(&json!({ "dashscope": { "default": "ds" } })));
+        for r in explain_scene_models(AiProvider::Custom, &remote, &models) {
+            assert_eq!(
+                (r.model.as_str(), r.source),
+                ("", ModelSource::Default),
+                "{}",
+                r.key
+            );
+        }
+    }
+
+    #[test]
+    fn explain_scene_only_without_remote_entry_uses_fallback() {
+        let rows = explain_scene_models(
+            AiProvider::DashScope,
+            &remote_cfg(&[("default", "d")]),
+            &AiModels::default(),
+        );
+        assert_eq!(row(&rows, "labelRebuttal").model, "qwen4-max");
+        assert_eq!(row(&rows, "matchSearch").model, "d");
+    }
+
+    #[test]
+    fn explain_serializes_for_the_frontend() {
+        let rows = explain_scene_models(
+            AiProvider::DashScope,
+            &remote_cfg(&[]),
+            &AiModels::default(),
+        );
+        assert_eq!(
+            serde_json::to_value(row(&rows, "tagSuggest")).unwrap(),
+            json!({ "key": "tagSuggest", "label": "标签建议", "model": "qwen-plus", "source": "recommended" })
+        );
+    }
+
+    #[test]
+    fn ai_scenes_match_call_sites() {
+        let keys: Vec<&str> = AI_SCENES.iter().map(|s| s.key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                "matchCritique",
+                "inGame",
+                "champSelect",
+                "matchSearch",
+                "tagSuggest",
+                "labelRebuttal"
+            ]
+        );
+        let get = |k: &str| AI_SCENES.iter().find(|s| s.key == k).unwrap();
+        // Rust 调用点
+        assert_eq!(
+            get("matchCritique").fallback,
+            crate::ai_review::MATCH_CRITIQUE_FALLBACK
+        );
+        assert_eq!(
+            get("matchCritique").scene_only,
+            crate::ai_review::MATCH_CRITIQUE_SCENE_ONLY
+        );
+        assert_eq!(
+            get("matchSearch").fallback,
+            crate::ai_search::MATCH_SEARCH_FALLBACK
+        );
+        assert!(!get("matchSearch").scene_only);
+        assert_eq!(
+            get("tagSuggest").fallback,
+            crate::ai_tags::TAG_SUGGEST_FALLBACK
+        );
+        assert!(!get("tagSuggest").scene_only);
+        // TS 调用点（services/ai/index.ts 的 DEFAULT_MODEL、review/rebuttal.ts 的 REBUTTAL_MODEL；TS 侧字面量测试见 modelConfig.spec）
+        assert_eq!(get("inGame").fallback, "deepseek-v4.1-flash-1017");
+        assert_eq!(get("champSelect").fallback, "deepseek-v4.1-flash-1017");
+        assert_eq!(
+            (
+                get("labelRebuttal").fallback,
+                get("labelRebuttal").scene_only
+            ),
+            ("qwen4-max", true)
         );
     }
 }

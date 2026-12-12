@@ -41,6 +41,7 @@
 pub mod ai;
 pub mod ai_endpoint;
 pub mod ai_game;
+pub mod ai_model;
 pub mod ai_review;
 pub mod ai_search;
 pub mod ai_tags;
