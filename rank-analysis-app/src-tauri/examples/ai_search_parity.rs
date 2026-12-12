@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
-use rank_analysis_lib::ai_search::parity::{check_golden, check_input_set, synthetic_inputs};
+use rank_analysis_lib::ai_search::parity::{
+    check_golden, check_golden_name, check_input_set, synthetic_inputs,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -76,6 +78,7 @@ fn compare(dir: &Path) {
                 g["name"].as_str().unwrap_or("").to_string(),
                 g["input"].clone(),
             ));
+            check_golden_name(&stem, &g)?;
             check_golden(&g)
         });
         match result {

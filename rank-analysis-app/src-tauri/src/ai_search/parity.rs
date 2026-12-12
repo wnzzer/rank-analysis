@@ -226,6 +226,8 @@ pub fn synthetic_inputs() -> Vec<SyntheticInput> {
         mk("s-null", case("空值", t, raw("null"))),
         mk("s-month-end", case("8月我用金克丝赢的", "2026-03-31", ok(json!({
             "timeRange": { "from": "2025-08-01", "to": "2025-08-31" }, "selfChampionIds": [222] })))),
+        mk("s-bad-month", case("八月到现在", t, ok(json!({
+            "timeRange": { "from": "2026-08-01", "to": "2026-13-01" } })))),
         mk("s-timerange-array", case("怪形状", t, ok(json!({
             "timeRange": ["2026-08-01"], "queueIds": "420", "myTeamChampionIds": [64, 64, 36] })))),
     ]
@@ -391,6 +393,17 @@ pub fn check_input_set(found: &[(String, Value)]) -> Result<(), String> {
     Ok(())
 }
 
+/// 黄金文件名（去掉 `.golden.json` 的部分）必须与其 `name` 字段一致；测试与 CLI 共用
+///
+/// 防止把一份黄金改名冒充另一份：`check_input_set` 按 `name` 配对，文件名不一致会让两边对不上号。
+pub fn check_golden_name(stem: &str, g: &Value) -> Result<(), String> {
+    match g.get("name").and_then(Value::as_str) {
+        Some(name) if name == stem => Ok(()),
+        Some(name) => Err(format!("文件名 {stem} 与 name 字段 {name} 不一致")),
+        None => Err(format!("{stem} 缺 name 字段")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::schema::empty_query;
@@ -423,7 +436,9 @@ mod tests {
                     .to_string_lossy()
                     .trim_end_matches(".golden.json")
                     .to_string();
-                (name.clone(), load(&name))
+                let g = load(&name);
+                check_golden_name(&name, &g).unwrap();
+                (name, g)
             })
             .collect()
     }
@@ -439,7 +454,7 @@ mod tests {
         let inputs = synthetic_inputs();
         let names: HashSet<&str> = inputs.iter().map(|i| i.name).collect();
         assert_eq!(names.len(), inputs.len());
-        assert_eq!(inputs.len(), 17);
+        assert_eq!(inputs.len(), 18);
         for inp in &inputs {
             let v = serde_json::to_value(&inp.case).unwrap();
             let back: SearchCase = serde_json::from_value(v).unwrap();
@@ -456,7 +471,7 @@ mod tests {
     #[test]
     fn committed_goldens_match_rust() {
         let all = all_goldens();
-        assert_eq!(all.len(), 17, "黄金份数");
+        assert_eq!(all.len(), 18, "黄金份数");
         for (name, g) in &all {
             let d = check_golden(g).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(d.is_empty(), "{name}: {d:?}");
@@ -504,6 +519,10 @@ mod tests {
         let any = |f: &dyn Fn(&Value) -> bool| queries.iter().any(|q| f(q));
         assert!(any(&|q| q["intent"] == "count_encounters"
             && q["playerNames"] == json!(["某人#123", "老熟人"])));
+        // 非法月份：to 降级为 null，合法的 from 保留
+        assert!(any(
+            &|q| q["timeRange"] == json!({ "from": "2026-08-01", "to": null })
+        ));
         // 真实日历校验（R2）：2026-02-30 不存在 → from 为 null，合法的 to 保留
         assert!(any(
             &|q| q["timeRange"] == json!({ "from": null, "to": "2026-08-31" })
@@ -596,5 +615,16 @@ mod tests {
         let mut changed = full.clone();
         changed[0].1["today"] = json!("2026-09-02");
         assert!(check_input_set(&changed).is_err(), "输入被改");
+    }
+
+    #[test]
+    fn golden_name_must_match_file_stem() {
+        let all = all_goldens();
+        let (name, g) = &all[0];
+        assert!(check_golden_name(name, g).is_ok());
+        assert!(check_golden_name("s-happy-renamed", g).is_err(), "改名冒充");
+        let mut hollow = g.clone();
+        hollow.as_object_mut().unwrap().remove("name");
+        assert!(check_golden_name(name, &hollow).is_err(), "缺 name");
     }
 }

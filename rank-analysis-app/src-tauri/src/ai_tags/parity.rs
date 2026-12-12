@@ -925,6 +925,17 @@ pub fn check_input_set(found: &[(String, Value)]) -> Result<(), String> {
     Ok(())
 }
 
+/// 黄金文件名（去掉 `.golden.json` 的部分）必须与其 `name` 字段一致；测试与 CLI 共用
+///
+/// 防止把一份黄金改名冒充另一份：`check_input_set` 按 `name` 配对，文件名不一致会让两边对不上号。
+pub fn check_golden_name(stem: &str, g: &Value) -> Result<(), String> {
+    match g.get("name").and_then(Value::as_str) {
+        Some(name) if name == stem => Ok(()),
+        Some(name) => Err(format!("文件名 {stem} 与 name 字段 {name} 不一致")),
+        None => Err(format!("{stem} 缺 name 字段")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,7 +958,12 @@ mod tests {
         files.sort();
         files
             .iter()
-            .map(|f| (f.trim_end_matches(".golden.json").to_string(), load(f)))
+            .map(|f| {
+                let name = f.trim_end_matches(".golden.json").to_string();
+                let g = load(f);
+                check_golden_name(&name, &g).unwrap();
+                (name, g)
+            })
             .collect()
     }
 
@@ -1183,5 +1199,16 @@ mod tests {
         let mut changed = full.clone();
         changed[0].1["goodSeed"] = json!(1);
         assert!(check_input_set(&changed).is_err());
+    }
+
+    #[test]
+    fn golden_name_must_match_file_stem() {
+        let all = all_goldens();
+        let (name, g) = &all[0];
+        assert!(check_golden_name(name, g).is_ok());
+        assert!(check_golden_name("t-happy-renamed", g).is_err(), "改名冒充");
+        let mut hollow = g.clone();
+        hollow.as_object_mut().unwrap().remove("name");
+        assert!(check_golden_name(name, &hollow).is_err(), "缺 name");
     }
 }

@@ -8,7 +8,8 @@
 use std::path::Path;
 
 use rank_analysis_lib::ai_tags::parity::{
-    check_golden, check_input_set, check_vocab_golden, synthetic_inputs, VOCAB_GOLDEN,
+    check_golden, check_golden_name, check_input_set, check_vocab_golden, synthetic_inputs,
+    VOCAB_GOLDEN,
 };
 
 fn main() {
@@ -83,6 +84,7 @@ fn compare(dir: &Path) {
                 g["name"].as_str().unwrap_or("").to_string(),
                 g["input"].clone(),
             ));
+            check_golden_name(&stem, &g)?;
             check_golden(&g)
         });
         match result {
