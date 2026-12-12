@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import type { Game } from '@renderer/types/domain/match'
-import { emptyQuery } from '../schema'
+import { emptyQuery } from '../types'
 import { filterGames, countEncounters } from '../filter'
 
 // ─── fixtures ────────────────────────────────────────────────────────────────
@@ -140,14 +140,22 @@ describe('filterGames', () => {
     expect(filterGames(games, { ...emptyQuery(), queueIds: [450] })).toHaveLength(1)
   })
 
-  it('时间窗含端点:to 当天整天算在内', () => {
+  // 日期边界按本地时间解释(与 Rust 侧「本地今天」一致);对局时间用同一种本地构造方式造,不依赖 TZ 环境
+  it('时间窗含端点:to 当天整天算在内(本地时间)', () => {
     const games = [
-      standardGame({ date: '2026-08-01T00:30:00.000Z' }),
-      standardGame({ date: '2026-08-31T23:00:00.000Z' }),
-      standardGame({ date: '2026-09-01T08:00:00.000Z' })
+      standardGame({ date: new Date('2026-08-01T00:30:00').toISOString() }),
+      standardGame({ date: new Date('2026-08-31T23:00:00').toISOString() }),
+      standardGame({ date: new Date('2026-09-01T08:00:00').toISOString() })
     ]
     const q = { ...emptyQuery(), timeRange: { from: '2026-08-01', to: '2026-08-31' } }
     expect(filterGames(games, q)).toHaveLength(2)
+  })
+
+  it('本地 00:30 的对局落在当天的时间窗内,前一天 23:30 不算', () => {
+    const justAfterMidnight = standardGame({ date: new Date('2026-08-15T00:30:00').toISOString() })
+    const dayBefore = standardGame({ date: new Date('2026-08-14T23:30:00').toISOString() })
+    const q = { ...emptyQuery(), timeRange: { from: '2026-08-15', to: '2026-08-15' } }
+    expect(filterGames([justAfterMidnight, dayBefore], q)).toEqual([justAfterMidnight])
   })
 
   it('玩家名匹配:全名#tag、纯名、大小写不敏感均可', () => {

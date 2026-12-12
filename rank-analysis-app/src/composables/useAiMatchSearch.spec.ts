@@ -1,6 +1,26 @@
+/**
+ * useAiMatchSearch 单元测试:解析走 Rust `parse_match_query`,拉取 / 过滤 / chips 留在 TS;
+ * 重试先清 Rust 侧该句的解析缓存再重跑。
+ */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
-vi.mock('@renderer/services/ai/matchSearch/parse', () => ({ parseMatchQuery: vi.fn() }))
+const tauri = vi.hoisted(() => ({
+  parse: vi.fn(),
+  cleared: [] as string[],
+  order: [] as string[]
+}))
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(async (cmd: string, args: { text: string }) => {
+    tauri.order.push(cmd)
+    if (cmd === 'parse_match_query') return tauri.parse(args.text)
+    if (cmd === 'clear_match_query_cache') {
+      tauri.cleared.push(args.text)
+      return undefined
+    }
+    throw new Error(`unexpected ${cmd}`)
+  })
+}))
 vi.mock('@renderer/services/ai/matchSearch/fetch', () => ({ fetchGamesForQuery: vi.fn() }))
 vi.mock('@renderer/services/ai/champion-names', () => ({
   loadChampionNames: vi.fn().mockResolvedValue(undefined),
@@ -8,12 +28,11 @@ vi.mock('@renderer/services/ai/champion-names', () => ({
 }))
 
 import type { Game } from '@renderer/types/domain/match'
-import { parseMatchQuery } from '@renderer/services/ai/matchSearch/parse'
 import { fetchGamesForQuery } from '@renderer/services/ai/matchSearch/fetch'
-import { emptyQuery } from '@renderer/services/ai/matchSearch/schema'
+import { emptyQuery } from '@renderer/services/ai/matchSearch/types'
 import { useAiMatchSearch } from './useAiMatchSearch'
 
-const mockParse = parseMatchQuery as ReturnType<typeof vi.fn>
+const mockParse = tauri.parse
 const mockFetch = fetchGamesForQuery as ReturnType<typeof vi.fn>
 
 /** 最小对局:自己用 championId,可选带一个队友 */
@@ -26,13 +45,7 @@ function gameOf(opts: { championId: number; win?: boolean; allyName?: string }):
     gameId: Math.random(),
     gameCreationDate: '2026-08-15T12:00:00.000Z',
     queueId: 420,
-    participants: [
-      {
-        teamId: 100,
-        championId: opts.championId,
-        stats: { win: opts.win ?? true }
-      }
-    ],
+    participants: [{ teamId: 100, championId: opts.championId, stats: { win: opts.win ?? true } }],
     gameDetail: {
       participants: players.map((p, i) => ({
         participantId: i + 1,
@@ -50,6 +63,8 @@ function gameOf(opts: { championId: number; win?: boolean; allyName?: string }):
 beforeEach(() => {
   mockParse.mockReset()
   mockFetch.mockReset()
+  tauri.cleared = []
+  tauri.order = []
 })
 
 describe('useAiMatchSearch', () => {
@@ -63,6 +78,7 @@ describe('useAiMatchSearch', () => {
     })
     const s = useAiMatchSearch()
     await s.run('我用女警那把')
+    expect(mockParse).toHaveBeenCalledWith('我用女警那把')
     expect(s.phase.value).toBe('done')
     expect(s.results.value).toHaveLength(1)
     expect(s.results.value[0].participants[0].championId).toBe(51)
@@ -70,8 +86,8 @@ describe('useAiMatchSearch', () => {
     expect(s.chips.value.map(c => c.key)).toContain('self:51')
   })
 
-  it('解析失败进入 error 态并带可展示信息', async () => {
-    mockParse.mockRejectedValue(new Error('AI 未能解析'))
+  it('解析失败(Rust 返回中文字符串)进入 error 态并带可展示信息', async () => {
+    mockParse.mockRejectedValue('AI 未能解析这句描述,请换个说法重试')
     const s = useAiMatchSearch()
     await s.run('???')
     expect(s.phase.value).toBe('error')
@@ -117,7 +133,6 @@ describe('useAiMatchSearch', () => {
     const s = useAiMatchSearch()
     await s.run('x')
     expect(s.results.value).toHaveLength(1)
-
     s.removeChip('self:51')
     expect(s.results.value).toHaveLength(2)
     expect(mockParse).toHaveBeenCalledTimes(1)
@@ -133,5 +148,21 @@ describe('useAiMatchSearch', () => {
     const s = useAiMatchSearch()
     await s.run('x')
     expect(s.progress.value.fetched).toBe(20)
+  })
+
+  it('retry:先清这句的解析缓存,再重新解析', async () => {
+    mockParse.mockRejectedValueOnce('网络错误').mockResolvedValueOnce(emptyQuery())
+    mockFetch.mockResolvedValue({ games: [], source: 'sgp', truncated: false, selfName: '我#1' })
+    const s = useAiMatchSearch()
+    await s.run('上周赢的')
+    expect(s.phase.value).toBe('error')
+    await s.retry('上周赢的')
+    expect(tauri.cleared).toEqual(['上周赢的'])
+    expect(tauri.order).toEqual([
+      'parse_match_query',
+      'clear_match_query_cache',
+      'parse_match_query'
+    ])
+    expect(s.phase.value).toBe('done')
   })
 })

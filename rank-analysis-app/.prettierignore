@@ -48,3 +48,7 @@ src-tauri/tests/fixtures/ai-eval/*.json
 
 # 局内 / 选人 AI 分析对拍黄金（合成数据；TS 生成器在 3c-1 删除后冻结为回归基线）
 src-tauri/tests/fixtures/ai-game/*.json
+
+# 对局搜索 / 标签建议对拍黄金（合成数据；TS 生成器在 3c-2 删除后冻结为回归基线）
+src-tauri/tests/fixtures/ai-search/*.json
+src-tauri/tests/fixtures/ai-tags/*.json

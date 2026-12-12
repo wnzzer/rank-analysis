@@ -117,6 +117,7 @@ pub struct ChampionOption {
 #[tauri::command]
 pub fn get_champion_options() -> Result<Vec<ChampionOption>, String> {
     let mut options = vec![];
+    // AI 搜索也会调这里：锁中毒不得 panic（release 是 panic=abort）
     for (id, item) in asset::CHAMPION_CACHE
         .read()
         .unwrap_or_else(|e| e.into_inner())

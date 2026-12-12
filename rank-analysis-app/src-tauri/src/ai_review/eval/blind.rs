@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::results::ResultRow;
-use crate::match_analysis::js::js_to_fixed;
+use crate::match_analysis::js::{js_to_fixed, Mulberry32};
 
 /// 盲评随机种子（同 TS）
 pub const BLIND_SEED: u32 = 20_261_107;
@@ -24,27 +24,6 @@ fn in_stratum(i: usize, q: i64) -> bool {
         1 => q == 450,
         2 => q == 2400,
         _ => !matches!(q, 420 | 450 | 2400),
-    }
-}
-
-/// 确定性伪随机数（TS `mulberry32`；JS 的 int32 运算与 u32 回绕逐位相同）
-#[derive(Debug, Clone)]
-pub struct Mulberry32 {
-    state: u32,
-}
-
-impl Mulberry32 {
-    pub fn new(seed: u32) -> Self {
-        Mulberry32 { state: seed }
-    }
-
-    /// 下一个 [0, 1) 随机数
-    pub fn next_f64(&mut self) -> f64 {
-        self.state = self.state.wrapping_add(0x6d2b_79f5);
-        let s = self.state;
-        let mut t = (s ^ (s >> 15)).wrapping_mul(1 | s);
-        t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t;
-        f64::from(t ^ (t >> 14)) / 4_294_967_296.0
     }
 }
 
@@ -271,19 +250,6 @@ mod tests {
             output: Some(output.into()),
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn mulberry32_matches_js_reference() {
-        // node：mulberry32(20261107) 的前 4 个值；mulberry32(1) 的前 2 个
-        let mut r = Mulberry32::new(BLIND_SEED);
-        assert_eq!(r.next_f64(), 0.5752212475053966);
-        assert_eq!(r.next_f64(), 0.9473166286479682);
-        assert_eq!(r.next_f64(), 0.7246167063713074);
-        assert_eq!(r.next_f64(), 0.7238236565608531);
-        let mut r = Mulberry32::new(1);
-        assert_eq!(r.next_f64(), 0.6270739405881613);
-        assert_eq!(r.next_f64(), 0.002735721180215478);
     }
 
     #[test]

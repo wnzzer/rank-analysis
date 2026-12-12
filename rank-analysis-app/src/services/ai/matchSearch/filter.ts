@@ -46,12 +46,12 @@ function containsAllChampions(detail: Participant[], indexes: number[], wanted: 
   return wanted.every(id => indexes.some(i => detail[i]?.championId === id))
 }
 
-/** 时间窗判断:from 起于当日 00:00,to 含当日整天 */
+/** 时间窗判断:按本地时间解释(与 Rust 侧「本地今天」一致),from 起于当日 00:00,to 含当日整天 */
 function inTimeRange(game: Game, from: string | null, to: string | null): boolean {
   const t = new Date(game.gameCreationDate).getTime()
   if (Number.isNaN(t)) return false
-  if (from && t < new Date(`${from}T00:00:00.000Z`).getTime()) return false
-  if (to && t > new Date(`${to}T23:59:59.999Z`).getTime()) return false
+  if (from && t < new Date(`${from}T00:00:00`).getTime()) return false
+  if (to && t > new Date(`${to}T23:59:59.999`).getTime()) return false
   return true
 }
 

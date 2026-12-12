@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { emptyQuery } from '../schema'
+import { emptyQuery } from '../types'
 import { queryToChips, removeChipFromQuery } from '../chips'
 
 const championName = (id: number) => ({ 51: '皮城女警', 222: '暴走萝莉' })[id] ?? `英雄${id}`

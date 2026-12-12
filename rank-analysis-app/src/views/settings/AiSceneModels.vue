@@ -1,20 +1,23 @@
 <!--
   按功能指定模型（默认收起）：每个功能一行。
   没改过的显示实际会用的模型与来源（内置推荐 / 跟随默认）；改过的显示用户填的值，可恢复。
+  「实际会用哪个」由 Rust `explain_ai_models` 给出，与真正发请求同一套取值，不会说一套做一套。
 -->
 <script setup lang="ts">
+import { ref, watch } from 'vue'
 import { NButton, NCollapse, NCollapseItem } from 'naive-ui'
-import { AI_SCENES, explainModel } from '@renderer/services/ai/modelConfig'
+import { explainSceneModels } from '@renderer/services/ai/modelConfig'
 import type {
   AiScene,
   ConfigurableProvider,
-  ModelSettings
+  ModelSettings,
+  SceneModelExplain
 } from '@renderer/services/ai/modelConfig'
 import ModelInput from './ModelInput.vue'
 
 /**
  * @property provider - 内置服务还是自定义接入点
- * @property settings - 远程推荐与用户改过的模型
+ * @property settings - 用户改过的模型（变化即重新向 Rust 要解释）
  * @property options - 接入点的模型列表（拉不到为空数组）
  */
 const props = defineProps<{
@@ -28,50 +31,54 @@ const emit = defineEmits<{
   save: [scene: AiScene, model: string]
 }>()
 
+/** 各功能「去掉自己的覆盖后」会用的模型（Rust 读远程配置与已保存的 aiModels 算出） */
+const rows = ref<SceneModelExplain[]>([])
+/** 请求代次：调用重叠时（快速切服务 / 连续保存）只认最后一次发出的结果 */
+let seq = 0
+
+// Rust 读的是已保存的配置：父组件在保存成功后才换上新的 models，切服务时换 provider，
+// 两者任一变化都重新要一次，占位文案才不会停在旧值
+watch(
+  () => [props.provider, props.settings.models] as const,
+  async ([provider]) => {
+    const mine = ++seq
+    const next = await explainSceneModels(provider)
+    if (mine === seq) rows.value = next
+  },
+  { immediate: true, deep: true }
+)
+
 /** 用户给这个功能单独填的值；没填为空串 */
 function own(scene: AiScene): string {
   return props.settings.models[props.provider][scene] ?? ''
 }
 
-/**
- * 没单独指定时显示在输入框里的提示：实际会用哪个模型、为什么。
- * 与真正发请求时走的是同一个函数（explainModel → pickModel），不会说一套做一套。
- */
-function followText(scene: (typeof AI_SCENES)[number]): string {
-  // 只看「没单独指定时」会用什么，所以把这个功能自己的覆盖去掉再算
-  const models = { ...props.settings.models }
-  const { [scene.key]: _own, ...rest } = models[props.provider]
-  models[props.provider] = rest
-  const choice = explainModel(scene, props.provider, { ...props.settings, models })
-  if (choice.source === 'recommended') return `内置推荐：${choice.model}`
-  return choice.model ? `跟随默认：${choice.model}` : '跟随默认（还没填默认模型）'
+/** 没单独指定时显示在输入框里的提示：实际会用哪个模型、为什么 */
+function followText(row: SceneModelExplain): string {
+  if (row.source === 'recommended') return `内置推荐：${row.model}`
+  return row.model ? `跟随默认：${row.model}` : '跟随默认（还没填默认模型）'
 }
 </script>
 
 <template>
   <n-collapse class="scene-models">
     <n-collapse-item title="按功能指定模型" name="scenes">
-      <div
-        v-for="scene in AI_SCENES"
-        :key="scene.key"
-        class="scene"
-        :data-test="`scene-${scene.key}`"
-      >
-        <span class="scene__label">{{ scene.label }}</span>
+      <div v-for="row in rows" :key="row.key" class="scene" :data-test="`scene-${row.key}`">
+        <span class="scene__label">{{ row.label }}</span>
         <ModelInput
           class="scene__input"
-          :value="own(scene.key)"
+          :value="own(row.key)"
           :options="options"
-          :placeholder="followText(scene)"
-          @commit="(m: string) => emit('save', scene.key, m)"
+          :placeholder="followText(row)"
+          @commit="(m: string) => emit('save', row.key, m)"
         />
         <n-button
-          v-if="own(scene.key)"
+          v-if="own(row.key)"
           text
           type="primary"
           class="scene__reset"
           data-test="scene-reset"
-          @click="emit('save', scene.key, '')"
+          @click="emit('save', row.key, '')"
         >
           恢复
         </n-button>

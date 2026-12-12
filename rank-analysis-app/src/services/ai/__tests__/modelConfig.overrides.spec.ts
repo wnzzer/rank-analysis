@@ -1,20 +1,16 @@
 /**
- * 用户自己指定模型后的取值顺序：内置服务与自定义接入点各一套，
- * 以及设置页显示用的 explainModel 与 AI_SCENES 表。
+ * 用户改过的模型的读写（loadAiModels / saveModelOverride）、设置页数据（loadModelSettings /
+ * explainSceneModels）与调用点字面量。取值顺序本身在 Rust `ai_model`（pick_model / explain_scene_models）测。
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import {
-  AI_SCENES,
   BUILTIN_DEFAULT_MODEL,
-  explainModel,
+  explainSceneModels,
   loadAiModels,
   loadModelSettings,
-  pickModel,
-  resolveModel,
   saveModelOverride
 } from '../modelConfig'
-import { STAGE2_MODEL } from '../matchDetail/critique'
 import { REBUTTAL_MODEL } from '../review/rebuttal'
 import { DEFAULT_MODEL } from '../stream'
 
@@ -28,125 +24,31 @@ vi.mock('../../ipc', () => ({
 
 const mockInvoke = invoke as ReturnType<typeof vi.fn>
 
-/** 远程配置：有默认模型，标签建议与标注反驳各有专门的模型 */
-const REMOTE = { default: 'remote-default', tagSuggest: 'remote-tag', labelRebuttal: 'remote-reb' }
+const ROWS = [
+  { key: 'inGame', label: '对局中分析', model: 'remote-default', source: 'recommended' }
+]
 
 beforeEach(() => {
   store.config.clear()
   mockInvoke.mockReset()
-  mockInvoke.mockImplementation(async (cmd: string) =>
-    cmd === 'check_claude_region'
-      ? { country: 'CN', allowed: false, error: null }
-      : { schemaVersion: 1, models: REMOTE }
-  )
-})
-
-describe('pickModel · 内置服务', () => {
-  it('没改过：远程的该功能 > 远程 default > 代码内置值', () => {
-    expect(pickModel('dashscope', 'tagSuggest', {}, REMOTE, 'fb')).toEqual({
-      model: 'remote-tag',
-      source: 'recommended'
-    })
-    expect(pickModel('dashscope', 'inGame', {}, REMOTE, 'fb')).toEqual({
-      model: 'remote-default',
-      source: 'recommended'
-    })
-    expect(pickModel('dashscope', 'inGame', {}, undefined, 'fb')).toEqual({
-      model: 'fb',
-      source: 'recommended'
-    })
-  })
-
-  it('sceneOnly：远程没有该功能的条目时跳过远程 default', () => {
-    expect(pickModel('dashscope', 'labelRebuttal', {}, { default: 'd' }, 'fb', true).model).toBe(
-      'fb'
-    )
-    expect(pickModel('dashscope', 'labelRebuttal', {}, REMOTE, 'fb', true).model).toBe('remote-reb')
-  })
-
-  it('用户改了默认模型：压过远程（包括远程给该功能专门配的）', () => {
-    const overrides = { default: 'my-default' }
-    expect(pickModel('dashscope', 'inGame', overrides, REMOTE, 'fb')).toEqual({
-      model: 'my-default',
-      source: 'default'
-    })
-    expect(pickModel('dashscope', 'tagSuggest', overrides, REMOTE, 'fb').model).toBe('my-default')
-    expect(pickModel('dashscope', 'labelRebuttal', overrides, REMOTE, 'fb', true).model).toBe(
-      'my-default'
-    )
-  })
-
-  it('用户给功能单独指定的优先级最高', () => {
-    const overrides = { default: 'my-default', inGame: 'my-ingame' }
-    expect(pickModel('dashscope', 'inGame', overrides, REMOTE, 'fb')).toEqual({
-      model: 'my-ingame',
-      source: 'scene'
-    })
-    expect(pickModel('dashscope', 'champSelect', overrides, REMOTE, 'fb').model).toBe('my-default')
-  })
-
-  it('空白值等于没填', () => {
-    expect(
-      pickModel('dashscope', 'inGame', { inGame: '  ', default: '' }, REMOTE, 'fb').model
-    ).toBe('remote-default')
+  mockInvoke.mockImplementation(async (cmd: string) => {
+    if (cmd === 'get_ai_config') return { schemaVersion: 1, models: { default: 'remote-default' } }
+    if (cmd === 'explain_ai_models') return ROWS
+    return undefined
   })
 })
 
-describe('pickModel · 自定义接入点', () => {
-  it('不读远程配置、不用代码内置值：那些模型名别家没有', () => {
-    expect(pickModel('custom', 'tagSuggest', {}, REMOTE, 'fb')).toEqual({
-      model: '',
-      source: 'default'
-    })
-  })
-
-  it('功能单独指定 > 默认模型', () => {
-    const overrides = { default: 'gpt-x', matchSearch: 'gpt-mini' }
-    expect(pickModel('custom', 'matchSearch', overrides, REMOTE, 'fb')).toEqual({
-      model: 'gpt-mini',
-      source: 'scene'
-    })
-    expect(pickModel('custom', 'inGame', overrides, REMOTE, 'fb')).toEqual({
-      model: 'gpt-x',
-      source: 'default'
-    })
-  })
-})
-
-describe('resolveModel 读用户的设置', () => {
-  it('内置服务：用户的覆盖生效，没改的继续跟远程', async () => {
-    store.config.set('aiModels', { dashscope: { inGame: 'my-ingame' }, custom: { default: 'x' } })
-    expect(await resolveModel('inGame', 'fb')).toBe('my-ingame')
-    expect(await resolveModel('tagSuggest', 'fb')).toBe('remote-tag')
-  })
-
-  it('自定义接入点：只用 custom 那一边的填写', async () => {
-    store.config.set('aiProvider', 'custom')
-    store.config.set('aiModels', {
-      dashscope: { default: 'ds-only' },
-      custom: { default: 'gpt-x', tagSuggest: 'gpt-mini' }
-    })
-    expect(await resolveModel('inGame', 'fb')).toBe('gpt-x')
-    expect(await resolveModel('tagSuggest', 'fb')).toBe('gpt-mini')
-    expect(await resolveModel('labelRebuttal', 'qwen4-max', { sceneOnly: true })).toBe('gpt-x')
-  })
-
-  it('自定义接入点没填默认模型：返回空串，由 stream.ts 报「请先填写」', async () => {
-    store.config.set('aiProvider', 'custom')
-    expect(await resolveModel('inGame', 'fb')).toBe('')
-  })
-
-  it('Claude 地区不可用：回落到内置服务的取值（含用户在内置下的覆盖）', async () => {
-    store.config.set('aiProvider', 'claude')
-    store.config.set('aiModels', { dashscope: { default: 'my-default' } })
-    expect(await resolveModel('inGame', 'fb')).toBe('my-default')
-  })
-
+describe('loadAiModels', () => {
   it('存储里的东西形状不对：当作没改过', async () => {
     for (const junk of ['oops', 42, ['a'], { dashscope: 'nope', custom: [1] }, null]) {
       store.config.set('aiModels', junk)
-      expect(await resolveModel('inGame', 'fb')).toBe('remote-default')
+      expect(await loadAiModels()).toEqual({ dashscope: {}, custom: {} })
     }
+  })
+
+  it('只留非空字符串并去首尾空白', async () => {
+    store.config.set('aiModels', { dashscope: { default: '  ', inGame: ' x ' }, custom: { a: 1 } })
+    expect(await loadAiModels()).toEqual({ dashscope: { inGame: 'x' }, custom: {} })
   })
 })
 
@@ -165,16 +67,14 @@ describe('saveModelOverride', () => {
   })
 })
 
-describe('设置页的显示', () => {
-  it('explainModel 与实际发请求用的模型一致', async () => {
+describe('设置页的数据', () => {
+  it('loadModelSettings：推荐默认模型取远程 default', async () => {
     store.config.set('aiModels', { dashscope: { champSelect: 'my-cs' } })
     const settings = await loadModelSettings()
-    expect(settings.recommendedDefault).toBe('remote-default')
-    for (const scene of AI_SCENES) {
-      const shown = explainModel(scene, 'dashscope', settings).model
-      const used = await resolveModel(scene.key, scene.fallback, { sceneOnly: scene.sceneOnly })
-      expect(shown, scene.key).toBe(used)
-    }
+    expect(settings).toEqual({
+      models: { dashscope: { champSelect: 'my-cs' }, custom: {} },
+      recommendedDefault: 'remote-default'
+    })
   })
 
   it('远程配置拉不到时推荐默认模型是代码内置值', async () => {
@@ -183,15 +83,16 @@ describe('设置页的显示', () => {
     expect((await loadModelSettings()).recommendedDefault).toBe(BUILTIN_DEFAULT_MODEL)
   })
 
-  it('AI_SCENES 的内置值与各功能代码里传给 resolveModel 的一致', () => {
-    // 表里的值只用于显示，真正调用处各自传 fallback；两边漂移会让设置页说一套、实际做一套
-    const fallback = (key: string) => AI_SCENES.find(s => s.key === key)?.fallback
+  it('explainSceneModels：按服务问 Rust；IPC 失败为空表', async () => {
+    expect(await explainSceneModels('custom')).toEqual(ROWS)
+    expect(mockInvoke).toHaveBeenCalledWith('explain_ai_models', { provider: 'custom' })
+    mockInvoke.mockRejectedValue(new Error('ipc down'))
+    expect(await explainSceneModels('dashscope')).toEqual([])
+  })
+
+  it('调用点字面量与 Rust ai_model::AI_SCENES 的副本一致', () => {
+    // 表在 Rust；TS 调用点各自传 fallback，两边漂移会让设置页说一套、实际做一套
     expect(DEFAULT_MODEL).toBe(BUILTIN_DEFAULT_MODEL)
-    expect(fallback('matchCritique')).toBe(STAGE2_MODEL)
-    expect(fallback('inGame')).toBe(DEFAULT_MODEL)
-    expect(fallback('champSelect')).toBe(DEFAULT_MODEL)
-    expect(fallback('matchSearch')).toBe(DEFAULT_MODEL)
-    expect(fallback('labelRebuttal')).toBe(REBUTTAL_MODEL)
-    expect(AI_SCENES.find(s => s.key === 'labelRebuttal')?.sceneOnly).toBe(true)
+    expect(REBUTTAL_MODEL).toBe('qwen4-max')
   })
 })

@@ -279,6 +279,29 @@ pub fn u16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
+/// JS `mulberry32` 确定性伪随机数（3b-2 盲评与 3c-2 标签词库抽样共用）
+///
+/// TS 版本里 `a += 0x6d2b79f5` 在 double 上累加、位运算前取 int32，与 u32 回绕逐位相同。
+#[derive(Debug, Clone)]
+pub struct Mulberry32 {
+    state: u32,
+}
+
+impl Mulberry32 {
+    pub fn new(seed: u32) -> Self {
+        Mulberry32 { state: seed }
+    }
+
+    /// 下一个 [0, 1) 随机数
+    pub fn next_f64(&mut self) -> f64 {
+        self.state = self.state.wrapping_add(0x6d2b_79f5);
+        let s = self.state;
+        let mut t = (s ^ (s >> 15)).wrapping_mul(1 | s);
+        t = t.wrapping_add((t ^ (t >> 7)).wrapping_mul(61 | t)) ^ t;
+        f64::from(t ^ (t >> 14)) / 4_294_967_296.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +594,20 @@ mod tests {
             assert_eq!(value.to_bits(), want.to_bits(), "{text}");
             assert_eq!(js_num_string(direct), text);
         }
+    }
+
+    #[test]
+    fn mulberry32_matches_js_reference() {
+        // node：mulberry32(20261107) 的前 4 个值；mulberry32(1) 的前 2 个（tagSuggest 版本同值）
+        let mut r = Mulberry32::new(20_261_107);
+        assert_eq!(r.next_f64(), 0.5752212475053966);
+        assert_eq!(r.next_f64(), 0.9473166286479682);
+        assert_eq!(r.next_f64(), 0.7246167063713074);
+        assert_eq!(r.next_f64(), 0.7238236565608531);
+        let mut r = Mulberry32::new(1);
+        assert_eq!(r.next_f64(), 0.6270739405881613);
+        assert_eq!(r.next_f64(), 0.002735721180215478);
+        let mut r = Mulberry32::new(2_147_483_646);
+        assert_eq!(r.next_f64(), 0.9936443585902452);
     }
 }
