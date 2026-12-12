@@ -383,6 +383,28 @@ mod tests {
         assert!(parse_stage1(&profile(|p| p["goodCandidates"][0]["countMin"] = json!(0))).is_err());
     }
 
+    #[test]
+    fn stage1_rejects_exactly_three_good() {
+        assert!(parse_stage1(&profile(|p| {
+            p["goodCandidates"].as_array_mut().unwrap().pop();
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn stage1_rejects_exactly_three_bad() {
+        assert!(parse_stage1(&profile(|p| {
+            p["badCandidates"].as_array_mut().unwrap().pop();
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn stage1_accepts_count_min_one() {
+        let p = parse_stage1(&profile(|p| p["goodCandidates"][0]["countMin"] = json!(1))).unwrap();
+        assert_eq!(p.good_candidates[0].count_min, 1.0);
+    }
+
     // ---- TS validator.spec · parseStage2 ----
 
     #[test]
@@ -421,6 +443,28 @@ mod tests {
     fn stage2_drops_too_long_name() {
         let n = parse_stage2(&naming(|n| {
             n["good"] = three_good(json!({ "id": "g1", "name": "排位顶级独行侠王", "desc": "x" }))
+        }))
+        .unwrap();
+        assert_eq!(n.good.len(), 2);
+    }
+
+    #[test]
+    fn stage2_keeps_seven_code_point_name() {
+        // 𠮷 是辅助平面字符（UTF-16 占 2 个码元）：长度按码点数，同 TS `Array.from(name).length`
+        for name in ["排位顶级独行侠", "𠮷排位顶级独行"] {
+            let n = parse_stage2(&naming(|n| {
+                n["good"] = three_good(json!({ "id": "g1", "name": name, "desc": "x" }))
+            }))
+            .unwrap();
+            assert_eq!(n.good.len(), 3, "{name}");
+            assert_eq!(n.good[0].name, name);
+        }
+    }
+
+    #[test]
+    fn stage2_drops_eight_code_point_name() {
+        let n = parse_stage2(&naming(|n| {
+            n["good"] = three_good(json!({ "id": "g1", "name": "𠮷排位顶级独行侠", "desc": "x" }))
         }))
         .unwrap();
         assert_eq!(n.good.len(), 2);
