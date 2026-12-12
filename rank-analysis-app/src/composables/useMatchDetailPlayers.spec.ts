@@ -154,7 +154,7 @@ describe('useMatchDetailPlayers - CHERRY mode grouping', () => {
   })
 })
 
-describe('useMatchDetailPlayers - 伤害徽章与 WeGame 式 MVP', () => {
+describe('useMatchDetailPlayers - 伤害徽章与简评', () => {
   /** 无死亡低伤"蹭分型"(KDA 18) vs 真核 carry(全场最高输出/参团/经济)——
    *  旧纯 KDA 逻辑会把 MVP 给前者，新综合评分应给 carry */
   function makeGame(): Game {
@@ -253,15 +253,22 @@ describe('useMatchDetailPlayers - 伤害徽章与 WeGame 式 MVP', () => {
     expect(farmer.badges.some(b => b.key === 'damage')).toBe(false)
   })
 
-  it('综合评分把 MVP 给 carry 而非纯 KDA 蹭分型；败方最高分得 SVP', () => {
-    const { detailPlayers } = useMatchDetailPlayers(ref(makeGame()), ref(''))
+  it('按参与者 ID 匹配简评和奖项，缺失时不伪造零分', () => {
+    const game = makeGame()
+    game.quickScores = {
+      2: { rating: 8.7, label: '碾压', award: 'MVP' },
+      3: { rating: 7.8, label: '尽力', award: 'SVP' },
+      1: { rating: 4.3, label: '', award: '' }
+    }
+    const { detailPlayers } = useMatchDetailPlayers(ref(game), ref(''))
     const byId = (id: number) => detailPlayers.value.find(p => p.participantId === id)!
     expect(byId(2).mvpTag).toBe('MVP')
     expect(byId(1).mvpTag).toBe('')
     expect(byId(3).mvpTag).toBe('SVP')
     expect(byId(4).mvpTag).toBe('')
-    // 评分单调性：carry 分应高于蹭分型
-    expect(byId(2).score).toBeGreaterThan(byId(1).score)
+    expect(byId(2).score).toBe(8.7)
+    expect(byId(3).scoreLabel).toBe('尽力')
+    expect(byId(4).score).toBeNull()
   })
 })
 

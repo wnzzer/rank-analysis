@@ -82,8 +82,22 @@ export interface GameDetail {
   participants: Participant[]
 }
 
+export interface QuickScore {
+  rating: number
+  label: string
+  award: 'MVP' | 'SVP' | ''
+  summary?: string
+  comparison?: {
+    baseline: number
+    relative: number
+    band: 'high' | 'normal' | 'low'
+    laned: boolean
+  }
+}
+
 export interface Game {
   mvp: string
+  quickScores?: Record<number, QuickScore>
   gameDetail: GameDetail
   gameId: number
   gameCreationDate: string

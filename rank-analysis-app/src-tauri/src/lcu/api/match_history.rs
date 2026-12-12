@@ -5,7 +5,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
-use crate::lcu::api::model::{Participant, ParticipantIdentity, Stats};
+use crate::ai_review::{prompt::plain_score::percentile_of, REMAKE_MAX_SECONDS};
+use crate::lcu::api::model::{Participant, ParticipantIdentity};
+use crate::match_analysis::scoring::baseline::{
+    baseline_queue, cell_key, lookup_thresholds, position_key, z_score, DEFAULT_SCORING_DATA,
+};
+use crate::match_analysis::scoring::metrics::Metric;
+use crate::match_analysis::snapshot::SnapshotPlayer;
+use crate::match_analysis::{analyze, from_lcu, input::LcuGame, NameTable};
 use moka::future::Cache;
 use serde::{Deserialize, Serialize};
 
@@ -37,44 +44,6 @@ pub(crate) fn resolve_queue_name_cn(queue_id: i32, game_mode: &str) -> String {
     }
 }
 
-/// WeGame 式综合评分（0~10）：KDA、输出、参团率、承伤、经济、补刀、推塔 七维加权。
-///
-/// 各维归一到 0..1（KDA 用饱和函数 `kda/(kda+3)`，其余除以全场最大值），加权和乘 10。
-/// 权重：KDA 26% / 输出 22% / 参团 18% / 承伤 10% / 经济 10% / 补刀 8% / 推塔 6%。
-///
-/// ⚠️ 与前端 `useMatchDetailPlayers.ts::computeMatchScore` 同式——两端必须同步修改。
-pub(crate) fn wegame_score(
-    stats: &Stats,
-    team_kills: i32,
-    (max_damage, max_taken, max_gold, max_cs, max_turret): (i32, i32, i32, i32, i32),
-) -> f64 {
-    let kda = (stats.kills as f64 + stats.assists as f64) / f64::from(stats.deaths.max(1));
-    let n_kda = kda / (kda + 3.0);
-    let kp = if team_kills > 0 {
-        (f64::from(stats.kills + stats.assists) / f64::from(team_kills)).min(1.0)
-    } else {
-        0.0
-    };
-    let norm = |v: i32, m: i32| {
-        if m > 0 {
-            f64::from(v) / f64::from(m)
-        } else {
-            0.0
-        }
-    };
-    10.0 * (0.26 * n_kda
-        + 0.22 * norm(stats.total_damage_dealt_to_champions, max_damage)
-        + 0.18 * kp
-        + 0.10 * norm(stats.total_damage_taken, max_taken)
-        + 0.10 * norm(stats.gold_earned, max_gold)
-        + 0.08
-            * norm(
-                stats.total_minions_killed + stats.neutral_minions_killed,
-                max_cs,
-            )
-        + 0.06 * norm(stats.damage_dealt_to_turrets, max_turret))
-}
-
 /// 对局记录响应：平台 ID、索引范围、对局列表。
 #[derive(Serialize, Deserialize, Debug, Default, Clone)]
 pub struct MatchHistory {
@@ -98,6 +67,12 @@ pub struct GamesWrapper {
 pub struct Game {
     #[serde(rename = "mvp", default)] // 计算出的是否是本局的MVp
     pub mvp: String,
+    #[serde(
+        rename = "quickScores",
+        default,
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    pub quick_scores: HashMap<i64, QuickScore>,
     #[serde(rename = "queueName", default)]
     pub queue_name: String, // 中文名，对queueId的中文翻译
 
@@ -340,66 +315,158 @@ impl MatchHistory {
                 ((my_damage_taken / total_damage_taken as f64) * 100.0) as i32;
             my_stats.heal_rate = ((my_heal / total_heal as f64) * 100.0) as i32;
 
-            // MVP/SVP：WeGame 式综合评分——胜方最高分 MVP、败方最高分 SVP（此前为纯 KDA）。
-            // 评分函数 wegame_score 与前端 useMatchDetailPlayers.ts 同式，两端需同步修改。
-            let detail = &game.game_detail.participants;
-
-            // 参团率分母：所属队伍总击杀（CHERRY 按 subteam 分组）；同时收集全场各维最大值
-            let mut group_kills: HashMap<i32, i32> = HashMap::new();
-            let mut max_v = (0i32, 0i32, 0i32, 0i32, 0i32); // damage/taken/gold/cs/turret
-            for p in detail {
-                let key = if is_cherry && p.stats.player_subteam_id > 0 {
-                    p.stats.player_subteam_id
-                } else {
-                    p.team_id
-                };
-                *group_kills.entry(key).or_insert(0) += p.stats.kills;
-                max_v.0 = max_v.0.max(p.stats.total_damage_dealt_to_champions);
-                max_v.1 = max_v.1.max(p.stats.total_damage_taken);
-                max_v.2 = max_v.2.max(p.stats.gold_earned);
-                max_v.3 = max_v
-                    .3
-                    .max(p.stats.total_minions_killed + p.stats.neutral_minions_killed);
-                max_v.4 = max_v.4.max(p.stats.damage_dealt_to_turrets);
-            }
-            let score_of = |p: &Participant| {
-                let key = if is_cherry && p.stats.player_subteam_id > 0 {
-                    p.stats.player_subteam_id
-                } else {
-                    p.team_id
-                };
-                wegame_score(&p.stats, *group_kills.get(&key).unwrap_or(&0), max_v)
-            };
-
-            let my_participant_id = game.participants[0].participant_id;
-            if let Some(me) = detail
-                .iter()
-                .find(|p| p.participant_id == my_participant_id)
-            {
-                let my_score = score_of(me);
-                // 与我同胜负侧的最高分（并列时我也算最高，与旧逻辑"平分我胜出"一致）
-                let best = detail
-                    .iter()
-                    .filter(|p| p.stats.win == me.stats.win)
-                    .map(&score_of)
-                    .fold(f64::MIN, f64::max);
-                if my_score >= best - 1e-9 {
-                    game.mvp = if me.stats.win {
-                        "MVP".to_string()
-                    } else {
-                        "SVP".to_string()
-                    };
-                }
-            }
+            game.calculate_scores();
         }
 
         Ok(())
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct QuickScore {
+    pub rating: f64,
+    pub label: String,
+    pub award: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<DamageComparison>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct DamageComparison {
+    pub baseline: f64,
+    pub relative: f64,
+    pub band: String,
+    pub laned: bool,
+}
+
+fn damage_comparison(
+    player: &SnapshotPlayer,
+    queue_id: i64,
+    laned: bool,
+) -> Option<DamageComparison> {
+    let position = position_key(player.team_position, laned);
+    if player.gold <= 0 || player.damage < 0 || (laned && position == "*") {
+        return None;
+    }
+    let key = cell_key(
+        baseline_queue(queue_id)?,
+        position,
+        &player.champion_id.to_string(),
+    );
+    let cell = DEFAULT_SCORING_DATA.baseline.cells.get(&key)?;
+    let stats = *cell.metrics.get(Metric::DamagePerGold.as_str())?;
+    if stats.mean <= 0.0 {
+        return None;
+    }
+    let actual = player.damage as f64 / player.gold as f64;
+    let deviation = z_score(Some(actual), Some(stats))?;
+    let band = if deviation >= 0.5 {
+        "high"
+    } else if deviation <= -0.5 {
+        "low"
+    } else {
+        "normal"
+    };
+    Some(DamageComparison {
+        baseline: stats.mean * 100.0,
+        relative: (actual / stats.mean - 1.0) * 100.0,
+        band: band.to_owned(),
+        laned,
+    })
+}
+
+fn quick_summary(player: &SnapshotPlayer, arena: bool) -> String {
+    if arena || player.gold <= 0 {
+        return format!(
+            "本局打出 {} 点英雄伤害，承受 {} 点伤害。",
+            player.damage, player.taken
+        );
+    }
+    if player.damage_taken_share >= player.damage_share + 10.0 {
+        return format!(
+            "占全队 {:.1}% 的经济，承担了 {:.1}% 的伤害，送出 {} 次助攻。",
+            player.gold_share, player.damage_taken_share, player.assists
+        );
+    }
+    format!(
+        "占全队 {:.1}% 的经济，打出了 {:.1}% 的英雄伤害。",
+        player.gold_share, player.damage_share
+    )
+}
+
+impl Game {
+    pub(crate) fn calculate_scores(&mut self) {
+        self.mvp.clear();
+        self.quick_scores.clear();
+        if i64::from(self.game_duration) < REMAKE_MAX_SECONDS
+            || self.game_detail.participants.is_empty()
+        {
+            return;
+        }
+        let Ok(game) = LcuGame::from_app_game(self) else {
+            return;
+        };
+        let analysis = analyze(&from_lcu(
+            &game,
+            None,
+            &NameTable::default(),
+            game.queried_puuid(),
+        ));
+        let snapshot = &analysis.snapshot;
+        let mut best = [None, None];
+        for (player, score) in snapshot.players.iter().zip(&analysis.scores) {
+            let cell = lookup_thresholds(
+                &DEFAULT_SCORING_DATA.thresholds,
+                snapshot.queue_id,
+                player.team_position,
+                snapshot.mode_context.has_lanes,
+                false,
+            );
+            let rating = percentile_of(score.total, &cell.total) / 10.0;
+            let id = player.participant_id;
+            let candidate = (rating, score.total, std::cmp::Reverse(id));
+            let leader = &mut best[usize::from(player.win)];
+            if Some(candidate) > *leader {
+                *leader = Some(candidate);
+            }
+            self.quick_scores.insert(
+                id,
+                QuickScore {
+                    rating,
+                    label: score.label.as_str().to_owned(),
+                    award: String::new(),
+                    summary: quick_summary(player, snapshot.game_mode == "CHERRY"),
+                    comparison: damage_comparison(
+                        player,
+                        snapshot.queue_id,
+                        snapshot.mode_context.has_lanes,
+                    ),
+                },
+            );
+        }
+        for (winner, award) in best.into_iter().zip(["SVP", "MVP"]) {
+            if let Some((_, _, std::cmp::Reverse(id))) = winner {
+                if let Some(score) = self.quick_scores.get_mut(&id) {
+                    score.award = award.to_owned();
+                }
+                if self
+                    .participants
+                    .first()
+                    .is_some_and(|player| i64::from(player.participant_id) == id)
+                {
+                    self.mvp = award.to_owned();
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod mvp_score_tests {
     use super::*;
+    use crate::lcu::api::model::Stats;
 
     /// 测试造数：kda=(击杀,死亡,助攻)，econ=(输出,承伤,金币,补刀,推塔)
     fn stats(kda: (i32, i32, i32), econ: (i32, i32, i32, i32, i32), win: bool) -> Stats {
@@ -455,6 +522,9 @@ mod mvp_score_tests {
     fn game_with_me(me: Participant) -> MatchHistory {
         let mut game = Game {
             game_mode: "CLASSIC".to_string(),
+            game_duration: 1800,
+            queue_id: 420,
+            map_id: 11,
             participants: vec![me],
             ..Default::default()
         };
@@ -467,15 +537,81 @@ mod mvp_score_tests {
     }
 
     #[test]
-    fn composite_score_prefers_carry_over_no_death_farmer() {
-        let team_kills = 10 + 9;
-        let max_v = (40_000, 30_000, 15_000, 200, 5_000);
-        let s_farmer = wegame_score(&farmer().stats, team_kills, max_v);
-        let s_carry = wegame_score(&carry().stats, team_kills, max_v);
-        assert!(
-            s_carry > s_farmer,
-            "carry {s_carry:.2} 应高于蹭分型 {s_farmer:.2}"
+    fn remake_or_missing_detail_has_no_rating() {
+        let mut game = game_with_me(carry()).games.games.remove(0);
+        game.game_duration = 299;
+        game.calculate_scores();
+        assert!(game.quick_scores.is_empty());
+        game.game_duration = 1800;
+        game.game_detail = Default::default();
+        game.calculate_scores();
+        assert!(game.quick_scores.is_empty());
+    }
+
+    #[test]
+    fn comparison_requires_exact_champion_and_position_with_valid_gold() {
+        use crate::match_analysis::position::TeamPosition;
+        let game = LcuGame::from_app_game(&game_with_me(carry()).games.games[0]).unwrap();
+        let mut player = analyze(&from_lcu(&game, None, &NameTable::default(), None))
+            .snapshot
+            .players
+            .remove(1);
+        player.champion_id = 101;
+        player.team_position = TeamPosition::Bottom;
+        player.damage = 0;
+        let low = damage_comparison(&player, 420, true).unwrap();
+        assert_eq!(low.band, "low");
+        assert_eq!(low.relative, -100.0);
+        player.damage = (player.gold as f64 * low.baseline / 100.0).round() as i64;
+        assert_eq!(
+            damage_comparison(&player, 420, true).unwrap().band,
+            "normal"
         );
+        player.damage *= 3;
+        assert_eq!(damage_comparison(&player, 420, true).unwrap().band, "high");
+        assert!(damage_comparison(&player, 1700, false).is_none());
+        player.gold = 0;
+        assert!(damage_comparison(&player, 420, true).is_none());
+        player.gold = 15000;
+        player.champion_id = 999999;
+        assert!(damage_comparison(&player, 420, true).is_none());
+        player.team_position = TeamPosition::Unknown;
+        assert!(damage_comparison(&player, 420, true).is_none());
+    }
+
+    #[test]
+    fn quick_scores_cover_every_player_without_timeline() {
+        let mut history = game_with_me(carry());
+        history.calculate().unwrap();
+        let scores = &history.games.games[0].quick_scores;
+        assert_eq!(scores.len(), 3);
+        assert!(scores[&2].rating >= scores[&1].rating);
+        assert_eq!(scores[&2].award, "MVP");
+        assert_eq!(scores[&6].award, "SVP");
+        assert_eq!(
+            scores[&2].summary,
+            "占全队 62.5% 的经济，打出了 83.3% 的英雄伤害。"
+        );
+        assert!(scores
+            .values()
+            .all(|score| (0.0..=10.0).contains(&score.rating)));
+    }
+
+    #[test]
+    fn summary_highlights_tanking_and_avoids_arena_team_shares() {
+        let mut game = game_with_me(farmer()).games.games.remove(0);
+        Arc::make_mut(&mut game.game_detail).participants[0]
+            .stats
+            .total_damage_taken = 60_000;
+        game.calculate_scores();
+        assert!(game.quick_scores[&1]
+            .summary
+            .contains("承担了 66.7% 的伤害，送出 8 次助攻"));
+        game.game_mode = "CHERRY".to_owned();
+        game.queue_id = 1700;
+        game.calculate_scores();
+        assert!(!game.quick_scores[&1].summary.contains("全队"));
+        assert!(game.quick_scores[&1].comparison.is_none());
     }
 
     #[test]

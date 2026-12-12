@@ -12,7 +12,6 @@ import {
   groupRateColor,
   healColorAndTaken,
   otherColor,
-  dotFillCount,
   safeRelativePercent,
   formatCompactNumber,
   winRateColor,
@@ -309,56 +308,6 @@ describe('composition', () => {
     it('should return 50 when wins equal losses', () => {
       const result = winRate(5, 5)
       expect(result).toBe(50)
-    })
-  })
-
-  describe('dotFillCount', () => {
-    /**
-     * 测试：当传入100时应返回5
-     */
-    it('should return 5 when rate is 100', () => {
-      const result = dotFillCount(100)
-      expect(result).toBe(5)
-    })
-
-    /**
-     * 测试：当传入0时应返回0
-     */
-    it('should return 0 when rate is 0', () => {
-      const result = dotFillCount(0)
-      expect(result).toBe(0)
-    })
-
-    /**
-     * 测试：当传入undefined时应返回0
-     */
-    it('should return 0 when rate is undefined', () => {
-      const result = dotFillCount(undefined)
-      expect(result).toBe(0)
-    })
-
-    /**
-     * 测试：当传入50时应返回3（四舍五入）
-     */
-    it('should return 3 when rate is 50', () => {
-      const result = dotFillCount(50)
-      expect(result).toBe(3)
-    })
-
-    /**
-     * 测试：当传入超过100时应限制为5
-     */
-    it('should cap at 5 when rate exceeds 100', () => {
-      const result = dotFillCount(150)
-      expect(result).toBe(5)
-    })
-
-    /**
-     * 测试：当传入负数时应限制为0
-     */
-    it('should floor at 0 when rate is negative', () => {
-      const result = dotFillCount(-50)
-      expect(result).toBe(0)
     })
   })
 

@@ -13,7 +13,7 @@ export {
   otherColor,
   winRateColor
 } from '@renderer/utils/colors'
-export { dotFillCount, safeRelativePercent, formatCompactNumber } from '@renderer/utils/format'
+export { safeRelativePercent, formatCompactNumber } from '@renderer/utils/format'
 export { winRate } from '@renderer/utils/rank'
 export { searchSummoner } from '@renderer/utils/navigation'
 export { modeOptions, initModeOptions } from '@renderer/composables/useGameModes'
