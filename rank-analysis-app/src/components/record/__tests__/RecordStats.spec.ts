@@ -39,6 +39,9 @@ describe('战绩卡简评', () => {
     expect(wrapper.get('.rating').text()).toBe('9.4碾压')
     expect(wrapper.get('.conversion .high').text()).toBe('286%')
     expect(wrapper.get('.metric').text()).toContain('48%')
+    expect((wrapper.get('.metric').element as HTMLElement).style.getPropertyValue('--share')).toBe(
+      '48%'
+    )
     expect(wrapper.get('.review-tip').text()).toContain('占全队 26.0%')
     expect(wrapper.get('.review-tip').text()).toContain('同英雄同位置基准 192.3% · 高 48.9%')
   })
@@ -53,9 +56,14 @@ describe('战绩卡简评', () => {
     expect(wrapper.get('.remake').text()).toContain('不评分')
     expect(wrapper.find('.conversion').exists()).toBe(false)
   })
-  it('无评分或零金币时不冒用他人分数、不显示 0% 伤转', () => {
+  it('无评分时只突出伤转，缺分原因留在浮窗，不冒用其他玩家的评分', () => {
+    const wrapper = render()
+    expect(wrapper.get('.unscored').text()).toBe('伤转286%')
+    expect(wrapper.find('.rating').exists()).toBe(false)
+    expect(wrapper.get('.review-tip').text()).toContain('本局暂无评分数据')
+  })
+  it('零金币时不显示 0% 伤转', () => {
     const wrapper = render(undefined, 300, 0)
-    expect(wrapper.get('.review').text()).toContain('暂无评分')
-    expect(wrapper.get('.conversion b').text()).toBe('—')
+    expect(wrapper.get('.unscored b').text()).toBe('—')
   })
 })

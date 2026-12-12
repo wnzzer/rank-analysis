@@ -1,32 +1,50 @@
 <template>
   <div class="record-stats">
-    <n-tooltip v-for="row in rows" :key="row.name" placement="top">
-      <template #trigger>
-        <div class="metric font-number" :aria-label="row.name">
-          <n-icon :size="13" :color="row.color"><component :is="row.icon" /></n-icon>
-          <span>{{ formatCompactNumber(row.value) }}</span>
-          <span class="share">{{ hasDetail && row.share != null ? `${row.share}%` : '—' }}</span>
-        </div>
-      </template>
-      {{ row.name }} · {{ row.value?.toLocaleString() ?? '—'
-      }}<template v-if="hasDetail && row.share != null">，占全队 {{ row.share }}%</template>
-    </n-tooltip>
-    <div v-if="remake" class="review remake">重开<br />不评分</div>
+    <div class="metrics">
+      <n-tooltip v-for="row in rows" :key="row.name" placement="top">
+        <template #trigger>
+          <div
+            class="metric font-number"
+            :aria-label="row.name"
+            :style="{ '--tone': row.color, '--share': shareWidth(row.share) }"
+          >
+            <n-icon :size="12" :color="row.color"><component :is="row.icon" /></n-icon>
+            <span class="value">{{ formatCompactNumber(row.value) }}</span>
+            <span class="share">{{ hasDetail && row.share != null ? `${row.share}%` : '—' }}</span>
+          </div>
+        </template>
+        {{ row.name }} · {{ row.value?.toLocaleString() ?? '—'
+        }}<template v-if="hasDetail && row.share != null">，占全队 {{ row.share }}%</template>
+      </n-tooltip>
+    </div>
+    <div v-if="remake" class="review remake">
+      <b>重开</b>
+      <span>不评分</span>
+    </div>
     <n-tooltip v-else placement="left" :max-width="256">
       <template #trigger>
-        <div class="review">
-          <div
-            v-if="quick"
-            class="rating"
-            :class="{ great: quick.rating >= 8, good: quick.rating >= 7 && quick.rating < 8 }"
-          >
-            <b class="font-number">{{ quick.rating.toFixed(1) }}</b
-            ><span>{{ quick.label }}</span>
-          </div>
-          <div v-else class="unavailable">暂无评分</div>
-          <div class="conversion">
-            伤转<b class="font-number" :class="comparison?.band">{{ conversion }}</b>
-          </div>
+        <div
+          class="review"
+          :class="[
+            quick ? 'scored' : 'unscored',
+            quick && quick.rating >= 8 && 'great',
+            quick && quick.rating >= 7 && quick.rating < 8 && 'good'
+          ]"
+        >
+          <template v-if="quick">
+            <div class="rating">
+              <b class="font-number">{{ quick.rating.toFixed(1) }}</b>
+              <span>{{ quick.label }}</span>
+            </div>
+            <div class="conversion">
+              <span class="caption">伤转</span>
+              <b class="font-number" :class="comparison?.band">{{ conversion }}</b>
+            </div>
+          </template>
+          <template v-else>
+            <span class="caption">伤转</span>
+            <b class="hero font-number">{{ conversion }}</b>
+          </template>
         </div>
       </template>
       <div class="review-tip">
@@ -71,6 +89,10 @@ const relative = computed(() => {
   if (Math.abs(delta) < 0.05) return '持平'
   return `${delta > 0 ? '高' : '低'} ${Math.abs(delta).toFixed(1)}%`
 })
+function shareWidth(share?: number | null): string {
+  if (!hasDetail.value || share == null) return '0%'
+  return `${Math.min(100, Math.max(0, share))}%`
+}
 const rows = computed(() => {
   const stats = player.value.stats
   return [
@@ -102,11 +124,10 @@ const rows = computed(() => {
 <style scoped>
 .record-stats {
   display: grid;
-  grid-template-columns: 1fr 67px;
-  grid-template-rows: repeat(3, 18px);
+  grid-template-columns: minmax(0, 1fr) 70px;
   column-gap: 6px;
-  align-items: center;
-  padding: var(--space-4) var(--space-6);
+  align-items: stretch;
+  padding: 4px;
   background: var(--surface-sunken);
   border: 1px solid var(--sunken-border);
   border-radius: var(--radius-md);
@@ -114,67 +135,137 @@ const rows = computed(() => {
   font-size: var(--font-size-xs);
   color: var(--text-secondary);
 }
-.metric {
-  grid-column: 1;
+.metrics {
   display: grid;
-  grid-template-columns: 13px 1fr 31px;
+  grid-template-rows: repeat(3, 18px);
   align-items: center;
+  padding-left: 2px;
+}
+.metric {
+  position: relative;
+  display: grid;
+  grid-template-columns: 14px 1fr 32px;
+  align-items: center;
+  height: 100%;
+  line-height: 1.1;
+  box-sizing: border-box;
+  padding-bottom: 2px;
   text-align: right;
   color: var(--text-primary);
   font-size: var(--font-size-sm);
   font-weight: 500;
   letter-spacing: 0;
 }
+.metric::before,
+.metric::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 1px;
+}
+.metric::before {
+  background: var(--border-subtle);
+  opacity: 0.6;
+}
+.metric::after {
+  right: auto;
+  width: var(--share);
+  background: var(--tone);
+  opacity: 0.85;
+}
 .share {
   color: var(--text-secondary);
   font-size: var(--font-size-xs);
 }
+
 .review {
-  grid-column: 2;
-  grid-row: 1 / 4;
-  border-left: 1px solid var(--border-subtle);
-  padding-left: 6px;
-  line-height: 1.3;
-}
-.rating,
-.conversion {
   display: flex;
-  justify-content: space-between;
-  align-items: baseline;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  padding: 3px 5px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  line-height: 1.2;
+  cursor: default;
 }
-.rating,
-.conversion b {
-  color: var(--text-primary);
+.review.great {
+  background: color-mix(in srgb, var(--accent-gold) 14%, transparent);
+}
+.review.good {
+  background: color-mix(in srgb, var(--semantic-win-bright) 12%, transparent);
 }
 .rating {
-  font-weight: 600;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  color: var(--text-primary);
 }
 .rating b {
   font-size: var(--font-size-xl);
+  font-weight: 700;
   letter-spacing: 0;
+  line-height: 1;
 }
-.conversion {
-  margin-top: 4px;
+.rating span {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
 }
-.conversion b {
-  font-size: var(--font-size-base);
-  font-weight: 500;
-  letter-spacing: 0;
-}
-.rating.great {
+.review.great .rating {
   color: var(--accent-gold);
 }
-.rating.good,
+.review.good .rating {
+  color: var(--semantic-win-bright);
+}
+.conversion {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.conversion b {
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.caption {
+  color: var(--text-secondary);
+  font-size: var(--font-size-xs);
+}
+.unscored {
+  align-items: center;
+  gap: 3px;
+  text-align: center;
+}
+.hero {
+  color: var(--text-primary);
+  font-size: var(--font-size-xl);
+  font-weight: 700;
+  letter-spacing: 0;
+  line-height: 1.1;
+}
 .conversion .high {
   color: var(--semantic-win-bright);
 }
 .conversion .low {
   color: var(--semantic-loss-bright);
 }
-.remake,
-.unavailable {
+.remake {
+  align-items: center;
+  gap: 1px;
   text-align: center;
-  line-height: 1.6;
+  background: transparent;
+  border: 1px dashed var(--border-subtle);
+}
+.remake b {
+  color: var(--text-primary);
+  font-size: var(--font-size-base);
+}
+.remake span {
+  font-size: var(--font-size-2xs);
 }
 .review-tip {
   display: grid;
