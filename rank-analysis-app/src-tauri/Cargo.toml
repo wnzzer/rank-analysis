@@ -87,6 +87,9 @@ sevenz-rust2 = { version = "0.22", default-features = false }
 flate2 = "1"
 # AI 复盘后处理：JS 正则的回溯与前后断言语义（regex crate 不支持），见 ai_review/grounding
 fancy-regex = "0.14"
+# 对局搜索的「今天」取本地日期（ai_search::io）。Cargo.lock 里本来就有（含 clock 所需的 iana-time-zone /
+# windows-link），提为直接依赖不新增 crate
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # ---- Windows 专属依赖 ----
 # 这些 crate 只在 Windows 编译，避免 macOS/Linux 上因目标平台不支持而编译失败。

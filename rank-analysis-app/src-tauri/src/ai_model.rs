@@ -20,6 +20,9 @@ pub const DEFAULT_CLAUDE_MODEL: &str = "claude-opus-5-5";
 /// 自定义接入点没配完时给用户的提示（同 TS `CUSTOM_ENDPOINT_INCOMPLETE`）
 pub const CUSTOM_ENDPOINT_INCOMPLETE: &str = "自定义接入点还没配置完，请先到 设置 → AI 模型 填写";
 
+/// OpenAI 兼容 JSON 模式（TS `jsonMode: true` → `responseFormat: 'json_object'`）
+pub const JSON_RESPONSE_FORMAT: &str = "json_object";
+
 /// 用户选的 AI 服务（配置键 `aiProvider`）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiProvider {

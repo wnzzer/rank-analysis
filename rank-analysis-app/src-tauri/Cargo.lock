@@ -4322,6 +4322,7 @@ name = "rank-analysis"
 version = "0.0.0"
 dependencies = [
  "base64 0.21.7",
+ "chrono",
  "env_logger",
  "fancy-regex",
  "flate2",
