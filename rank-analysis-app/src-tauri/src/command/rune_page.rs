@@ -17,6 +17,98 @@ use crate::lcu::util::http::{
 use crate::opgg::detail::RuneBuild;
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
+use tauri::Emitter;
+
+#[derive(Clone, Copy, Default, Debug, Serialize, PartialEq)]
+pub struct RuneControl {
+    paused: bool,
+    revision: u64,
+    #[serde(skip)]
+    resuming: bool,
+}
+
+impl RuneControl {
+    fn change(&mut self, paused: bool) {
+        self.resuming = self.paused && !paused;
+        self.paused = paused;
+        self.revision += 1;
+    }
+
+    pub fn ticket(self) -> Option<u64> {
+        (!self.paused).then_some(self.revision)
+    }
+
+    fn observe(&mut self, ticket: u64, current: CurrentPage, persistent: bool) -> CurrentPage {
+        if self.ticket() != Some(ticket) {
+            return CurrentPage::Unknown;
+        }
+        if std::mem::take(&mut self.resuming) {
+            return if persistent || current == CurrentPage::UserOwned {
+                CurrentPage::Reclaimable
+            } else {
+                current
+            };
+        }
+        if persistent || current == CurrentPage::UserOwned {
+            self.change(true);
+            return CurrentPage::UserOwned;
+        }
+        current
+    }
+}
+
+static CONTROL: Mutex<RuneControl> = Mutex::new(RuneControl {
+    paused: false,
+    revision: 0,
+    resuming: false,
+});
+static WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tauri::command]
+pub fn get_rune_control() -> RuneControl {
+    *CONTROL.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn change_control(app: &tauri::AppHandle, revision: u64, paused: bool) -> RuneControl {
+    let mut state = CONTROL.lock().unwrap_or_else(|err| err.into_inner());
+    if state.revision == revision && state.paused != paused {
+        state.change(paused);
+        let _ = app.emit("rune-control", *state);
+    }
+    *state
+}
+
+#[tauri::command]
+pub async fn set_rune_paused(
+    app: tauri::AppHandle,
+    paused: bool,
+    revision: u64,
+) -> Result<RuneControl, String> {
+    if crate::lcu::api::phase::get_phase().await? != crate::constant::game::CHAMPSELECT {
+        return Err("当前不在选人阶段".into());
+    }
+    change_control(&app, revision, paused);
+    let _write = WRITE.lock().await;
+    Ok(get_rune_control())
+}
+
+pub fn observe_page(
+    app: &tauri::AppHandle,
+    ticket: u64,
+    page: Option<&PerkPage>,
+    rune: &RuneBuild,
+) -> CurrentPage {
+    let mut state = CONTROL.lock().unwrap_or_else(|err| err.into_inner());
+    let current = state.observe(
+        ticket,
+        inspect_current_page(page, rune),
+        page.is_some_and(|page| !page.is_temporary),
+    );
+    if current == CurrentPage::UserOwned {
+        let _ = app.emit("rune-control", *state);
+    }
+    current
+}
 
 /// 页名后缀：认领「自己建的页」的唯一标记
 const PAGE_NAME_SUFFIX: &str = " (RA)";
@@ -192,6 +284,9 @@ fn override_matches(stored: &Option<(i32, String)>, champion_id: i32, position: 
 
 /// 清空写入记录、手动接管与自有页 id（离开选人期时调用：三者的生命周期都是一次选人期）
 pub fn clear_applied() {
+    let mut control = CONTROL.lock().unwrap_or_else(|err| err.into_inner());
+    control.change(false);
+    control.resuming = false;
     *LAST_APPLIED.lock().unwrap_or_else(|p| p.into_inner()) = None;
     *LAST_APPLIED_RUNE.lock().unwrap_or_else(|p| p.into_inner()) = None;
     *MANUAL_OVERRIDE.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -392,10 +487,11 @@ fn failed(reason: &str) -> ApplyRuneResult {
 ///
 /// 流程：GET 全部页 → 有自己的页则 PUT 原地改写，否则 POST 新建（不重试）→ 成功记录幂等键。
 /// **任何分支都不发起 DELETE**；失败只返回分类，不做补救性写操作。
-pub async fn apply_rune_page_core(
+async fn apply_rune_page_core(
     champion_id: i32,
     position: &str,
     rune: &RuneBuild,
+    revision: u64,
 ) -> ApplyRuneResult {
     let body = page_body(
         page_name(&champion_display_name(champion_id), position),
@@ -410,6 +506,9 @@ pub async fn apply_rune_page_core(
         }
     };
 
+    if get_rune_control().revision != revision {
+        return failed("cancelled");
+    }
     let result = match plan_write(&pages, owned_page_id()) {
         WritePlan::Update(id) => {
             lcu_put::<serde_json::Value, _>(&format!("lol-perks/v1/pages/{}", id), &body)
@@ -429,6 +528,11 @@ pub async fn apply_rune_page_core(
                 page_id,
                 champion_id
             );
+            let mut control = CONTROL.lock().unwrap_or_else(|err| err.into_inner());
+            if control.revision != revision {
+                return failed("cancelled");
+            }
+            control.resuming = false;
             remember_owned_page(page_id);
             record_applied(AppliedKey::of(champion_id, position, rune));
             *LAST_APPLIED_RUNE.lock().unwrap_or_else(|p| p.into_inner()) = Some(rune.clone());
@@ -445,6 +549,20 @@ pub async fn apply_rune_page_core(
     }
 }
 
+pub async fn apply_automatic(
+    ticket: u64,
+    champion_id: i32,
+    position: &str,
+    rune: &RuneBuild,
+) -> Option<ApplyRuneResult> {
+    let _write = WRITE.lock().await;
+    if get_rune_control().ticket() != Some(ticket) {
+        return None;
+    }
+    let result = apply_rune_page_core(champion_id, position, rune, ticket).await;
+    (get_rune_control().ticket() == Some(ticket)).then_some(result)
+}
+
 /// 把推荐符文写成客户端的临时符文页。
 ///
 /// # 参数
@@ -458,13 +576,26 @@ pub async fn apply_rune_page_core(
 /// 这是**手动**路径：成功后记下手动接管，本次选人期自动任务不再为这个英雄这条路写入。
 #[tauri::command]
 pub async fn apply_rune_page(
+    app: tauri::AppHandle,
     champion_id: i32,
     position: String,
     rune: RuneBuild,
 ) -> Result<ApplyRuneResult, String> {
-    let result = apply_rune_page_core(champion_id, &position, &rune).await;
+    let _write = WRITE.lock().await;
+    let revision = {
+        let mut control = CONTROL.lock().unwrap_or_else(|err| err.into_inner());
+        control.revision += 1;
+        let _ = app.emit("rune-control", *control);
+        control.revision
+    };
+    let result = apply_rune_page_core(champion_id, &position, &rune, revision).await;
     if result.ok {
-        mark_manual_override(champion_id, &position);
+        let mut control = CONTROL.lock().unwrap_or_else(|err| err.into_inner());
+        if control.revision == revision {
+            mark_manual_override(champion_id, &position);
+            control.revision += 1;
+            let _ = app.emit("rune-control", *control);
+        }
     }
     Ok(result)
 }
@@ -484,6 +615,33 @@ pub fn get_last_applied_rune() -> Option<LastAppliedRune> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn takeover_persists_until_explicit_resume_and_only_bypasses_once() {
+        use super::CurrentPage::*;
+        for (page, persistent) in [(UserOwned, false), (Matches, true)] {
+            let mut state = super::RuneControl::default();
+            assert_eq!(state.observe(0, page, persistent), UserOwned);
+            assert!(state.ticket().is_none());
+            state.change(false);
+            let ticket = state.ticket().unwrap();
+            assert_eq!(state.observe(0, page, persistent), Unknown);
+            assert_eq!(state.observe(ticket, page, persistent), Reclaimable);
+            assert_eq!(state.observe(ticket, page, persistent), UserOwned);
+            assert!(state.paused);
+        }
+    }
+    #[test]
+    fn pause_invalidates_pending_work_even_after_resume_and_new_round() {
+        let mut state = super::RuneControl::default();
+        let pending = state.ticket().unwrap();
+        state.change(true);
+        assert_eq!(state.ticket(), None);
+        state.change(false);
+        assert_ne!(state.ticket(), Some(pending));
+        let resumed = state.ticket().unwrap();
+        state.change(false);
+        assert_ne!(state.ticket(), Some(resumed));
+    }
     use super::*;
     use crate::lcu::util::http::LcuWriteError;
 

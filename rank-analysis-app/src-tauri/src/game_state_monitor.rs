@@ -255,7 +255,11 @@ impl GameStateMonitor {
 
         // 符文写入记录只在一次选人期内有效：手动应用没有常驻任务替它收尾，
         // 由这里统一清掉，推荐栏才不会把上一局的写入显示成本局「已应用」。
-        if new_state.phase.as_deref() != Some(crate::constant::game::CHAMPSELECT) {
+        if new_state
+            .phase
+            .as_deref()
+            .is_some_and(|phase| phase != crate::constant::game::CHAMPSELECT)
+        {
             crate::command::rune_page::clear_applied();
         }
 
