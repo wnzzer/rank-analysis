@@ -52,7 +52,9 @@ describe('fetchGamesForQuery', () => {
   })
 
   it('提前停止按本地日界：from 当天本地 00:30 的对局继续翻页并保留，前一天本地 23:30 才停', async () => {
-    // 用本地构造（不带 Z）造对局时间，与 fetch.ts 的本地 00:00 下限同一口径
+    // 用本地构造（不带 Z）造对局时间，与 fetch.ts 的本地 00:00 下限同一口径。
+    // 注意：只有本地时区非 UTC 时才能区分「本地日界」与「UTC 日界」（UTC 下两者重合，本例恒过）。
+    // 不能在用例里钉 TZ：vitest 1.x 默认 threads 池里 vi.stubEnv('TZ', …) 对 Date 不生效（实测）。
     const at = (local: string): Game =>
       ({
         gameId: new Date(local).getTime(),

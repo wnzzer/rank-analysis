@@ -22,14 +22,25 @@ const tauri = vi.hoisted(() => ({
   cancelCalls: [] as string[],
   adoptedCalls: [] as string[],
   saved: [] as unknown[],
-  suggestMode: 'pending' as 'pending' | 'resolve' | 'reject'
+  suggestMode: 'pending' as 'pending' | 'resolve' | 'reject',
+  saveFails: false
 }))
+
+/** 测试用到的各命令参数（invoke mock 按命令取字段） */
+interface MockInvokeArgs {
+  request: { requestId: string; force: boolean }
+  onEvent: { onmessage: (evt: unknown) => void }
+  requestId: string
+  configs: unknown
+  suggestionId: string
+}
 
 vi.mock('@tauri-apps/api/core', () => ({
   Channel: class {
     onmessage: (evt: unknown) => void = () => {}
   },
-  invoke: vi.fn((cmd: string, args: any) => {
+  invoke: vi.fn((cmd: string, rawArgs?: unknown) => {
+    const args = (rawArgs ?? {}) as MockInvokeArgs
     switch (cmd) {
       case 'suggest_tags':
         tauri.suggestCalls.push({
@@ -46,6 +57,7 @@ vi.mock('@tauri-apps/api/core', () => ({
       case 'get_all_tag_configs':
         return Promise.resolve([{ id: 'existing', name: 'X' }])
       case 'save_tag_configs':
+        if (tauri.saveFails) return Promise.reject(new Error('save-failed'))
         tauri.saved.push(args.configs)
         return Promise.resolve()
       case 'mark_tag_suggestion_adopted':
@@ -124,6 +136,7 @@ beforeEach(() => {
   tauri.adoptedCalls = []
   tauri.saved = []
   tauri.suggestMode = 'pending'
+  tauri.saveFails = false
 })
 
 afterEach(() => {
@@ -277,6 +290,58 @@ describe('AISuggestModal', () => {
     tauri.suggestMode = 'reject'
     const w = await open()
     expect(w.text()).toContain('boom-invoke')
+    w.unmount()
+  })
+  it('过期事件：旧请求的回调在代次作废后仍被调用也忽略', async () => {
+    const w = await open()
+    // 重跑前抓住旧请求的「活」回调（绕过摘回调，只靠 runToken 自我作废）
+    const staleHandler = tauri.suggestCalls[0].channel.onmessage
+    send(0, { kind: 'stage1Done' }) // 已收到事件：取消不留补发定时器
+    const refresh = w.findAll('button').find(b => b.text().includes('重新生成'))!
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(tauri.suggestCalls).toHaveLength(2)
+    staleHandler({ kind: 'done', suggestions: result(), cached: false })
+    await flushPromises()
+    expect(w.text()).not.toContain('中路雕将')
+    expect(w.find('[data-test="tag-suggest-loading"]').exists()).toBe(true)
+    send(1, { kind: 'insufficient', gameCount: 4 })
+    await flushPromises()
+    expect(w.text()).toContain('近期对局太少（4 局）')
+    w.unmount()
+  })
+
+  it('invoke 返回后、1.5 秒窗口内收到 done：显示结果且不再报中断', async () => {
+    vi.useFakeTimers()
+    tauri.suggestMode = 'resolve'
+    const w = mount(AISuggestModal, { props: { show: true }, global: { stubs } })
+    await flushPromises()
+    vi.advanceTimersByTime(1000)
+    send(0, { kind: 'done', suggestions: result(), cached: true })
+    await flushPromises()
+    expect(w.text()).toContain('中路雕将')
+    vi.advanceTimersByTime(2000)
+    await flushPromises()
+    expect(w.text()).toContain('中路雕将')
+    expect(w.text()).not.toContain('意外中断')
+    expect(vi.getTimerCount()).toBe(0)
+    w.unmount()
+  })
+
+  it('保存失败：不标记已采用、不通知刷新', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    tauri.saveFails = true
+    const w = await open()
+    send(0, { kind: 'done', suggestions: result({ bad: [] }), cached: false })
+    await flushPromises()
+    const adoptBtn = w.findAll('button').find(b => b.text().trim() === '采用')!
+    await adoptBtn.trigger('click')
+    await flushPromises()
+    expect(tauri.adoptedCalls).toEqual([])
+    expect(w.emitted('adopted')).toBeUndefined()
+    expect(w.text()).not.toContain('已采用')
+    expect(errSpy).toHaveBeenCalled()
+    errSpy.mockRestore()
     w.unmount()
   })
 })
