@@ -43,11 +43,14 @@ const SYSTEM_PROMPT = `你是英雄联盟战绩检索条件解析器。把玩家
 6. 队列映射:「排位」没细分时 = [420,440];「单双排」=420;「灵活组排」=440;「匹配」=430;其余按队列清单名称对应。
 7. 不确定的信息宁可省略,不要猜。所有数字必须来自清单,禁止编造。`
 
-/** 上个月的中文叫法(如「8月」),用于日历月示例 */
+/**
+ * 上个月的中文叫法(如「8月」),用于日历月示例
+ * 取「上月 1 日」的月份,与 prevMonthRangeJson 同口径;直接 setUTCMonth(m-1) 在月末会溢出(3-31 → 3-03)
+ */
 function prevMonthCn(today: string): string {
   const d = new Date(`${today}T00:00:00.000Z`)
-  d.setUTCMonth(d.getUTCMonth() - 1)
-  return `${d.getUTCMonth() + 1}月`
+  const first = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() - 1, 1))
+  return `${first.getUTCMonth() + 1}月`
 }
 
 /** 上个月的边界 JSON(如 {"from":"2026-08-01","to":"2026-08-31"}) */

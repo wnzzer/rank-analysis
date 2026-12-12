@@ -7,6 +7,7 @@
 //! - `condition`：候选 → 标签条件
 //! - `prompt`：两阶段提示词
 //! - `io`：生产 IO
+//! - `parity`：与 TS 黄金逐字对拍（黄金冻结为回归基线）
 //!
 //! 流程（同 TS `requestTagSuggestions` + `runTwoStage`）：puuid → 结果缓存（非强制刷新时）→ 近 20 局 →
 //! 特征（不足 5 局即 `insufficient`）→ 词库抽样 + 反重复禁用名 → 场景模型 → 阶段 1（JSON、聚合、解析失败重试 1 次）
@@ -17,6 +18,7 @@ pub mod condition;
 pub mod features;
 pub mod io;
 pub mod jsjson;
+pub mod parity;
 pub mod prompt;
 pub mod validator;
 pub mod vocab;

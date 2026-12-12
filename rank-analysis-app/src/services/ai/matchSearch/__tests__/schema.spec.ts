@@ -80,6 +80,17 @@ describe('validateParsedQuery', () => {
     expect(inverted.timeRange).toEqual({ from: null, to: null })
   })
 
+  it('按真实日历校验:不存在的日期降级为 null,闰年 02-29 合法', () => {
+    const check = (d: string): string | null =>
+      validateParsedQuery({ timeRange: { from: d } }, CHAMPS, QUEUES).timeRange.from
+    expect(check('2026-02-30')).toBeNull()
+    expect(check('2026-04-31')).toBeNull()
+    expect(check('2026-02-29')).toBeNull()
+    expect(check('2026-13-01')).toBeNull()
+    expect(check('2024-02-29')).toBe('2024-02-29')
+    expect(check('2026-12-31')).toBe('2026-12-31')
+  })
+
   it('非法枚举降级:result→any,intent→list', () => {
     const q = validateParsedQuery({ result: 'DRAW', intent: 'summarize' }, CHAMPS, QUEUES)
     expect(q.result).toBe('any')

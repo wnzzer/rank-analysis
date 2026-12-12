@@ -35,4 +35,11 @@ describe('buildMatchSearchPrompt', () => {
     expect(user).toContain('2026-08-02')
     expect(user).toContain('2026-08-25')
   })
+
+  it('日历月示例取上月 1 日的月份(月末不溢出)', () => {
+    const marchEnd = buildMatchSearchPrompt('8月', { ...CTX, today: '2026-03-31' }).user
+    expect(marchEnd).toContain('(如「2月」)才用该月边界 → {"from":"2026-02-01","to":"2026-02-28"}')
+    const janEnd = buildMatchSearchPrompt('8月', { ...CTX, today: '2026-01-31' }).user
+    expect(janEnd).toContain('(如「12月」)才用该月边界 → {"from":"2025-12-01","to":"2025-12-31"}')
+  })
 })

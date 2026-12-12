@@ -46,5 +46,11 @@ src-tauri/tests/fixtures/ai-review/*.json
 # ai-eval 指标 / 汇总 / 盲评对拍黄金（合成数据；TS 生成器已删除，冻结为回归基线）
 src-tauri/tests/fixtures/ai-eval/*.json
 
+<<<<<<< HEAD
 # 局内 / 选人 AI 分析对拍黄金（合成数据；TS 生成器在 3c-1 删除后冻结为回归基线）
 src-tauri/tests/fixtures/ai-game/*.json
+=======
+# 对局搜索 / 标签建议对拍黄金（合成数据；TS 生成器在 3c-2 删除后冻结为回归基线）
+src-tauri/tests/fixtures/ai-search/*.json
+src-tauri/tests/fixtures/ai-tags/*.json
+>>>>>>> fb4d0c6 (test(ai): 对局搜索与标签建议 TS↔Rust 逐字对拍与合成黄金)

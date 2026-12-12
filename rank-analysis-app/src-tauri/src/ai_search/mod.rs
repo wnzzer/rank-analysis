@@ -4,12 +4,14 @@
 //! - `prompt`：提示词（逐字移植）
 //! - `schema`：JSON 提取、校验、两条确定性修正
 //! - `io`：生产 IO（英雄 / 队列清单直调 Rust 函数，模型走 3b-1 的 `stream_chat`）
+//! - `parity`：与 TS 黄金逐字对拍（黄金冻结为回归基线）
 //!
 //! 本地过滤（`filter.ts` / `chips.ts`）与分页拉战绩（`fetch.ts`）是展示层，留在 TS（计划决定 1）。
 //! 一次性返回、不流式、不可取消（同 TS）。
 
 pub mod date;
 pub mod io;
+pub mod parity;
 pub mod prompt;
 pub mod schema;
 

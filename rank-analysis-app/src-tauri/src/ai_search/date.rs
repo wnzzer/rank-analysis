@@ -93,7 +93,7 @@ pub fn days_ago(today: &str, n: i64) -> String {
 
 /// 上个月的中文叫法（如「8月」）：取「上月 1 日」的月份，与 `prev_month_range_json` 同一口径
 ///
-/// 修掉 TS `setUTCMonth(month - 1)` 的溢出（TS 在 3-31 会得到 3-3 →「3月」；计划主控修订 R3）。
+/// 修掉原 TS `setUTCMonth(month - 1)` 的溢出（3-31 会得到 3-3 →「3月」；计划主控修订 R3，TS 侧已在对拍提交同口径修复）。
 pub fn prev_month_cn(today: &str) -> String {
     let (y, m, _) = today_parts(today);
     let (_, pm, _) = civil_from_days(days_from_civil(y, m - 1, 1));

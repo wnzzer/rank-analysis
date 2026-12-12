@@ -45,7 +45,10 @@ function isoDateOrNull(raw: unknown): string | null {
   if (typeof raw !== 'string') return null
   const s = raw.trim().slice(0, 10)
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return null
-  return Number.isNaN(new Date(`${s}T00:00:00.000Z`).getTime()) ? null : s
+  // 按真实日历校验:V8 会把 2026-02-30 顺延成 03-02,往返不等即不是真实日期(2024-02-29 合法)
+  const d = new Date(`${s}T00:00:00.000Z`)
+  if (Number.isNaN(d.getTime())) return null
+  return d.toISOString().slice(0, 10) === s ? s : null
 }
 
 /**
