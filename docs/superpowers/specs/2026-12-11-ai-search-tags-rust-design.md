@@ -74,3 +74,63 @@
 
 - 删除上述 TS；对拍生成器随 TS 删除，黄金冻结为回归基线
 - 落地备注写明：`stream.ts` / `resolveModel` 留给子项目 2 的标签申诉
+
+## 落地备注（3c-2，2026-12）
+
+**落地内容**
+
+- **Rust 模块：**
+  - `ai_search/{date,prompt,schema,io,parity}`
+  - `ai_tags/{jsjson,features,vocab,vocab_words,validator,condition,prompt,io,parity}`
+  - `ai_model` 新增 `AI_SCENES` / `explain_scene_models`
+  - mulberry32 移到 `match_analysis::js`
+- **命令：**
+  - `parse_match_query` / `clear_match_query_cache`
+  - `suggest_tags`（请求 `{ request: { requestId, force } }`，取消复用 `cancel_ai_stream`）
+  - `mark_tag_suggestion_adopted`：结果缓存搬到 Rust 后，为「已采用」灰态新增
+  - `explain_ai_models` / `resolve_ai_model`
+
+**对局搜索**
+
+- **「今天」：** 用**本地日期**（`chrono::Local`），与规格一致，修掉了 TS 用 UTC 导致国服 0–8 点「今天」算成前一天的问题。提示词、时间窗钳制与缓存键共用这一个「今天」。本地过滤 `filter.ts` / `fetch.ts` 的日期边界同步改为本地时间。
+- **缓存：**
+  - 缓存键 `<today>:<标准化文本>`。
+  - 标准化 = U+3000 与 U+FF01–U+FF5E 转半角后 JS trim（非 NFKC），标准化文本同时进提示词与位置词判断。
+  - 只存校验通过的结果，上限 200 条；英雄清单未加载时的降级结果不缓存。
+- **顺手修：**
+  - 日期校验改用真实日历（`2026-02-30` 等不存在的日期判为 null）。
+  - 提示词示例「上个月」按上月 1 日取月份（月末日不再写错月份）。
+  - TS 侧在生成黄金前同口径修过。
+
+**标签建议**
+
+- **事件：** `stage1Done` / `stage2 { text }` / 终止事件三选一：`done { suggestions, cached }` | `insufficient { gameCount }` | `error { message, parseError }`。
+- **取消：** 关弹窗 / 卸载即取消（500 ms 补发、1.5 s 防卡）。取消不推终止事件，不写结果缓存与反重复。取消与通道断开的 9 道防线经逐条变异验证。
+- **其他行为：**
+  - puuid 每次现取（TS 缓存后从不失效）。
+  - 字段类型不符的单局被跳过、不影响其余对局（TS 弱类型会勉强使用）。
+- **阶段 2 提示词：** 候选对象由保序 JSON（`ai_tags::jsjson`）原样回写，重复键、下标形键、数字写法与 `JSON.stringify` 一致。
+
+**对拍与删除**
+
+- **对拍：**
+  - 对局搜索 18 份、标签建议 8 份，另有词库黄金（6 组抽样）。
+  - 合成输入由 Rust 构造，TS 生成器走生产入口出黄金，逐字节 / 严格 JSON 一致。
+  - 比较器拒收空壳、截断、篡改，以及文件名与 `name` 不一致的黄金。
+  - TS 删除后生成器一并删除，`tests/fixtures/ai-search/`、`ai-tags/` 冻结为回归基线。以后改提示词须同时改黄金。
+- **删除：**
+  - `matchSearch/{parse,prompt,schema}.ts`
+  - `tagSuggest/` 整目录
+  - `shared/twoStage.ts`（含 spec）
+  - `stream.ts` 的 `requestAIContent`
+  - `modelConfig.ts` 的 `pickModel` / `explainModel` / `AI_SCENES` / `DEFAULT_CLAUDE_MODEL` / `ModelSettings.remote`
+- **保留：** `fetch.ts` / `filter.ts` / `chips.ts` 作为展示层保留，`emptyQuery` 移到 `matchSearch/types.ts`。
+- **设置页：** 「按功能指定模型」的占位文案改由 `explain_ai_models` 计算。保存覆盖或切换服务商后重取，以最后一次请求为准。
+
+**遗留**
+
+- `stream.ts`（`requestAIContentStream`）与 TS `resolveModel`（改为 `resolve_ai_model` 薄封装）留给子项目 2 的标签申诉（`review/rebuttal.ts`）；3c-1 范围的 `services/ai/index.ts` 合入前也仍用它们。
+- **已知既有缺陷（未修）：** 标签建议特征里 `lane` 恒空、`wardScore` 恒 0、各「占比」按只有本人计算。原因是 Rust 战绩结构不含 `teamPosition` / `timeline` / `visionScore`，LCU 列表只带本人；修要扩战绩结构，超出本期。
+- **与 `JSON.parse` 的已知差异：** serde_json 拒收孤立代理项、溢出成 Infinity 的数字与嵌套 > 128 层，按解析失败处理，合成黄金不覆盖。
+- **真机验收推迟：** 执行时客户端正在对局中，不满足大厅门控。
+- 已知小限制：标签建议阶段 1 不推事件，若 webview 重载 / 窗口未经卸载直接关闭（取消没发出），请求要到 `stage1Done` 推送失败时才发现通道已断（最多跑完两次阶段 1）；正常关弹窗 / 卸载都会即时取消。设置页「按功能指定模型」的行来自 `explain_ai_models`，首个响应到达前为空（Rust 侧不会失败，实际为毫秒级）
