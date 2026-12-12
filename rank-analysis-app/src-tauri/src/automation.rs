@@ -1085,7 +1085,6 @@ fn should_apply_runes(
 
 /// 离开选人期：清空写入记录、失败与补写计数，下一局从头来。
 fn reset_rune_apply_state(failures: &mut KeyedAttempts, reasserts: &mut KeyedAttempts) {
-    crate::command::rune_page::clear_applied();
     *failures = KeyedAttempts::default();
     *reasserts = KeyedAttempts::default();
 }
@@ -1117,10 +1116,8 @@ async fn start_apply_runes_automation(app: tauri::AppHandle) {
     log::info!("Starting apply runes automation");
     let mut ticker = interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    // 开关刚打开时不信任已有记录（可能来自本局更早的手动应用），宁可多写一次同样的内容
     let mut failures = KeyedAttempts::default();
     let mut reasserts = KeyedAttempts::default();
-    reset_rune_apply_state(&mut failures, &mut reasserts);
 
     loop {
         ticker.tick().await;
@@ -1163,6 +1160,9 @@ async fn start_apply_runes_automation(app: tauri::AppHandle) {
         use crate::command::{champion_build, rune_page, rune_preset};
 
         let state = app.state::<crate::state::AppState>();
+        let Some(ticket) = rune_page::get_rune_control().ticket() else {
+            continue;
+        };
         // 先只算分路（不拉 OP.GG）：匹配我的方案只需要它
         let Some(target) = champion_build::resolve_build_target(
             &state,
@@ -1202,10 +1202,9 @@ async fn start_apply_runes_automation(app: tauri::AppHandle) {
 
         let key = rune_page::AppliedKey::of(me.champion_id, &target.position, &rune);
         let last = rune_page::last_applied();
-        // 只在「这套已经写过」时才去读当前页：首写路径的 LCU 请求数与从前一致
-        let current = if last.as_ref() == Some(&key) {
+        let current = if let Some((_, previous)) = rune_page::last_applied_rune() {
             match rune_page::fetch_current_page().await {
-                Ok(page) => rune_page::inspect_current_page(page.as_ref(), &rune),
+                Ok(page) => rune_page::observe_page(&app, ticket, page.as_ref(), &previous),
                 Err(e) => {
                     log::debug!("apply runes: read current page failed: {}", e);
                     rune_page::CurrentPage::Unknown
@@ -1229,7 +1228,11 @@ async fn start_apply_runes_automation(app: tauri::AppHandle) {
             );
         }
 
-        let result = rune_page::apply_rune_page_core(me.champion_id, &target.position, &rune).await;
+        let Some(result) =
+            rune_page::apply_automatic(ticket, me.champion_id, &target.position, &rune).await
+        else {
+            continue;
+        };
         if !result.ok {
             failures.record(&key);
             log::error!(
@@ -1290,6 +1293,9 @@ async fn start_rune_guard_automation(app: tauri::AppHandle) {
             }
             Err(_) => continue,
         }
+        let Some(ticket) = rune_page::get_rune_control().ticket() else {
+            continue;
+        };
         let Some((key, rune)) = rune_page::last_applied_rune() else {
             continue;
         };
@@ -1317,7 +1323,7 @@ async fn start_rune_guard_automation(app: tauri::AppHandle) {
         }
 
         let current = match rune_page::fetch_current_page().await {
-            Ok(page) => rune_page::inspect_current_page(page.as_ref(), &rune),
+            Ok(page) => rune_page::observe_page(&app, ticket, page.as_ref(), &rune),
             Err(e) => {
                 log::debug!("rune guard: read current page failed: {}", e);
                 continue;
@@ -1339,7 +1345,11 @@ async fn start_rune_guard_automation(app: tauri::AppHandle) {
             key.champion_id
         );
 
-        let result = rune_page::apply_rune_page_core(key.champion_id, &key.position, &rune).await;
+        let Some(result) =
+            rune_page::apply_automatic(ticket, key.champion_id, &key.position, &rune).await
+        else {
+            continue;
+        };
         if !result.ok {
             log::warn!("rune guard: reassert failed: {:?}", result.reason);
         }
@@ -1872,7 +1882,7 @@ mod apply_runes_tests {
         reasserts.record(&k);
 
         reset_rune_apply_state(&mut failures, &mut reasserts);
-
+        crate::command::rune_page::clear_applied();
         assert!(last_applied().is_none());
         assert!(
             crate::command::rune_page::owned_page_id().is_none(),

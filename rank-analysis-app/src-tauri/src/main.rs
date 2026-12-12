@@ -185,6 +185,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             command::champion_build::get_champion_build,
             command::rune_page::apply_rune_page,
             command::rune_page::get_last_applied_rune,
+            command::rune_page::get_rune_control,
+            command::rune_page::set_rune_paused,
             command::config::put_config,
             command::config::get_config,
             // command::config::get_http_server_port,

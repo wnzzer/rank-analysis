@@ -78,6 +78,8 @@ interface Props {
   selectedKey: string | null
   applyState?: ApplyState
   autoApply?: boolean
+  paused?: boolean
+  guarded?: boolean
   locked?: boolean
   isAutoTarget?: boolean
   remembered?: boolean
@@ -181,6 +183,20 @@ describe('BuildRecommendBar 渲染', () => {
 })
 
 describe('BuildRecommendBar 按钮', () => {
+  it('暂停后允许手动应用，换英雄加载时仍能恢复', async () => {
+    const wrapper = mountBar({ autoApply: true, isAutoTarget: true, paused: true })
+    expect(applyButton(wrapper).attributes('disabled')).toBeUndefined()
+    await applyButton(wrapper).trigger('click')
+    expect(wrapper.emitted('apply')).toHaveLength(1)
+    await wrapper.setProps({ loading: true, options: [] })
+    expect(wrapper.get('.build-pause').text()).toBe('恢复自动应用')
+    await wrapper.get('.build-pause').trigger('click')
+    expect(wrapper.emitted('toggle-pause')).toHaveLength(1)
+  })
+  it('未开启自动应用时也能暂停手动方案的守护', () => {
+    expect(mountBar({ guarded: true }).get('.build-pause').text()).toBe('本局暂停符文守护')
+    expect(mountBar().find('.build-pause').exists()).toBe(false)
+  })
   it('手动模式：应用符文，点击发出 apply', async () => {
     const w = mountBar()
     expect(applyButton(w).text()).toBe('应用符文')

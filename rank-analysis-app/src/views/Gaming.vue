@@ -197,6 +197,10 @@
           :selected-key="championBuild.selectedKey.value"
           :apply-state="championBuild.applyState.value"
           :auto-apply="autoApplyRunes"
+          :paused="runeControl.paused"
+          :pausing="pausingRunes || runeControl.revision < 0"
+          :guarded="guardedRunes"
+          @toggle-pause="toggleRunePause"
           :locked="myPlayer?.pickState === 'locked'"
           :is-auto-target="
             championBuild.autoTarget.value !== null &&
@@ -238,6 +242,8 @@
 
 <script lang="ts" setup>
 import { computed, onMounted, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { useRouter } from 'vue-router'
 import { getConfigByIpc, putConfigByIpc } from '@renderer/services/ipc'
 import { SettingsOutline, SparklesOutline } from '@vicons/ionicons5'
@@ -538,6 +544,54 @@ async function handleSaveRule(): Promise<void> {
  * 自动应用推荐符文开关。只在挂载时读一次：开关在设置页，切过去再回来本页会重新挂载。
  */
 const autoApplyRunes = ref(false)
+type RuneControl = { paused: boolean; revision: number }
+const runeControl = ref<RuneControl>({ paused: false, revision: -1 })
+const pausingRunes = ref(false)
+const guardedRunes = ref(false)
+function updateRuneControl(state: RuneControl) {
+  if (state && state.revision >= runeControl.value.revision) runeControl.value = state
+}
+watch(
+  () => sessionData.phase,
+  (phase, _, cleanup) => {
+    guardedRunes.value = false
+    runeControl.value = { paused: false, revision: -1 }
+    if (phase !== 'ChampSelect') return
+    let active = true
+    const subscription = listen<RuneControl>('rune-control', event => {
+      if (active) updateRuneControl(event.payload)
+    })
+    cleanup(() => {
+      active = false
+      void subscription.then(off => off()).catch(() => {})
+    })
+    void subscription
+      .then(async () => {
+        const state = await invoke<RuneControl>('get_rune_control')
+        if (active) updateRuneControl(state)
+        const last = await invoke('get_last_applied_rune')
+        if (active && last) guardedRunes.value = true
+      })
+      .catch(() => {})
+  },
+  { immediate: true }
+)
+
+async function toggleRunePause() {
+  if (pausingRunes.value) return
+  pausingRunes.value = true
+  try {
+    const state = await invoke<RuneControl>('set_rune_paused', {
+      paused: !runeControl.value.paused,
+      revision: runeControl.value.revision
+    })
+    updateRuneControl(state)
+  } catch {
+    message.warning('未能切换本局符文状态，请重试')
+  } finally {
+    pausingRunes.value = false
+  }
+}
 onMounted(async () => {
   try {
     autoApplyRunes.value = (await getConfigByIpc<boolean>(CONFIG_KEYS.applyRunesSwitch)) ?? false
@@ -553,6 +607,7 @@ onMounted(async () => {
 async function handleApplyRunes(): Promise<void> {
   const fromPreset = championBuild.selected.value?.source === 'preset'
   const result = await championBuild.apply()
+  if (result?.ok) guardedRunes.value = true
   if (!result || result.ok) return
   const stale = fromPreset && result.reason === 'lcu_rejected'
   message.error(applyFailureText(result.reason) + (stale ? '，方案可能已过期，可重新记住' : ''))

@@ -24,6 +24,9 @@ const props = withDefaults(
     applyState?: ApplyState
     /** 是否开启了自动应用符文 */
     autoApply?: boolean
+    paused?: boolean
+    pausing?: boolean
+    guarded?: boolean
     /** 我是否已锁定英雄——自动应用只在锁定后写入 */
     locked?: boolean
     /** 选中的正是自动任务会写的那张（且未被手动接管） */
@@ -37,6 +40,7 @@ const props = withDefaults(
 defineEmits<{
   (e: 'select', key: string): void
   (e: 'apply'): void
+  (e: 'toggle-pause'): void
   (e: 'toggle-remember'): void
 }>()
 
@@ -116,10 +120,11 @@ const APPLY_LABELS: Record<ApplyState, string> = {
  * 才写，不给一个此刻不会兑现的「应用中」。选了别的卡则恢复为可点——点了即手动接管。
  */
 const autoWaiting = computed(
-  () => props.autoApply && props.isAutoTarget && props.applyState === 'idle'
+  () => !props.paused && props.autoApply && props.isAutoTarget && props.applyState === 'idle'
 )
 const applyLabel = computed(() => {
   if (autoWaiting.value) return props.locked ? '自动应用中…' : '锁定后自动应用'
+  if (props.paused && props.applyState === 'applied') return '应用符文'
   return APPLY_LABELS[props.applyState]
 })
 /** 写入中防连点；自动模式等待写入时是状态指示不可点。已应用仍可再点，失败永远可重试 */
@@ -132,8 +137,11 @@ const applyDisabled = computed(() => props.applyState === 'applying' || autoWait
     <span class="sk build-sk-card" />
     <span class="sk build-sk-card" />
   </div>
-  <div v-else-if="options.length" class="build-bar sk-reveal">
-    <div class="build-cards">
+  <div
+    v-if="(!loading && options.length) || autoApply || guarded || paused"
+    class="build-bar sk-reveal"
+  >
+    <div v-if="!loading && options.length" class="build-cards">
       <n-tooltip v-for="o in options" :key="o.key" trigger="hover" placement="bottom-start">
         <template #trigger>
           <button
@@ -188,7 +196,8 @@ const applyDisabled = computed(() => props.applyState === 'applying' || autoWait
           alt=""
         />
       </div>
-      <span class="build-evidence">
+      <span v-if="paused" class="build-insufficient">本局已暂停，可在客户端调整</span>
+      <span v-else-if="!loading && options.length" class="build-evidence">
         {{ evidence }}<template v-if="build?.stale"> · 版本 {{ build.patch }}</template>
       </span>
       <span v-if="selected && !selected.sufficient" class="build-insufficient">
@@ -196,22 +205,43 @@ const applyDisabled = computed(() => props.applyState === 'applying' || autoWait
       </span>
 
       <div class="build-actions">
+        <template v-if="!loading && options.length">
+          <button
+            type="button"
+            class="build-remember"
+            :class="{ 'build-remember-on': remembered }"
+            @click="$emit('toggle-remember')"
+          >
+            {{ remembered ? '★ 已记住' : '☆ 记住' }}
+          </button>
+          <button
+            type="button"
+            class="build-apply"
+            :class="`build-apply-${applyState}`"
+            :disabled="applyDisabled"
+            @click="$emit('apply')"
+          >
+            {{ applyLabel }}
+          </button>
+        </template>
         <button
+          v-if="autoApply || guarded || paused || applyState === 'applied'"
           type="button"
-          class="build-remember"
-          :class="{ 'build-remember-on': remembered }"
-          @click="$emit('toggle-remember')"
+          class="build-remember build-pause"
+          :aria-pressed="paused"
+          :disabled="pausing"
+          title="仅本次选人有效；暂停自动写入和补写，不撤销当前符文"
+          @click="$emit('toggle-pause')"
         >
-          {{ remembered ? '★ 已记住' : '☆ 记住' }}
-        </button>
-        <button
-          type="button"
-          class="build-apply"
-          :class="`build-apply-${applyState}`"
-          :disabled="applyDisabled"
-          @click="$emit('apply')"
-        >
-          {{ applyLabel }}
+          {{
+            paused
+              ? autoApply
+                ? '恢复自动应用'
+                : '恢复符文守护'
+              : autoApply
+                ? '本局暂停自动应用'
+                : '本局暂停符文守护'
+          }}
         </button>
       </div>
     </div>
@@ -316,6 +346,7 @@ const applyDisabled = computed(() => props.applyState === 'applying' || autoWait
 /* ---- 第二行：依据 + 核心装 + 操作 ---- */
 .build-info {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-12);
   min-height: 28px;
@@ -345,6 +376,7 @@ const applyDisabled = computed(() => props.applyState === 'applying' || autoWait
 
 .build-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--space-8);
   margin-left: auto;
 }
