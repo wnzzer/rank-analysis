@@ -1,8 +1,9 @@
 //! # 标签建议对拍（3c-2）
 //!
-//! 输入由 [`synthetic_inputs`] 构造（`examples/ai_tags_parity -- --emit-inputs` 写出），TS 生成器
+//! 输入由 [`synthetic_inputs`] 构造（`examples/ai_tags_parity -- --emit-inputs` 写出），原 TS 生成器
 //! `scripts/parity/aiTagsGolden.eval.ts` 走生产入口 `requestTagSuggestions` 出黄金（另出 `vocab.golden.json`）；
-//! TS 删除后黄金冻结。比对没有登记表、没有容差：两阶段提示词逐字节、模型参数逐字段、结果严格 JSON
+//! TS 编排已删除（3c-2 Task 9），生成器随之删除，黄金冻结为回归基线。比对没有登记表、没有容差：
+//! 两阶段提示词逐字节、模型参数逐字段、结果严格 JSON
 //! （只去掉随机的 `id`；`generatedAt` 由夹具钉死）、反重复与缓存状态逐项。只有合成数据。
 
 use std::collections::{BTreeSet, HashSet, VecDeque};

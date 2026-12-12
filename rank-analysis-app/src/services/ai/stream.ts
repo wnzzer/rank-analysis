@@ -1,5 +1,5 @@
 /**
- * 经 Rust 命令 stream_ai_analysis 的流式 AI 请求，以及基于 sessionStorage 的结果缓存包装。
+ * 经 Rust 命令 stream_ai_analysis 的流式 AI 请求（标签申诉、对局页分析仍用；对局搜索 / 标签建议 / 复盘已迁 Rust）。
  *
  * 发往哪里：用户选了自定义接入点 → 他填的地址与密钥；否则按模型名前缀——
  * `claude-` 走 Oracle 中转，其余直连内置的阿里云。
@@ -8,7 +8,7 @@
 import { invoke, Channel } from '@tauri-apps/api/core'
 import { getConfigByIpc } from '../ipc'
 import { CONFIG_KEYS } from '../configKeys'
-import type { AIAnalysisResult, StreamCallbacks } from './types'
+import type { StreamCallbacks } from './types'
 import { BUILTIN_DEFAULT_MODEL, isClaudeModel, loadAiModels, loadProvider } from './modelConfig'
 
 export const DEFAULT_SYSTEM_PROMPT =
@@ -131,40 +131,4 @@ export async function requestAIContentStream(
   } catch (error: any) {
     settle(() => callbacks.onError(error?.message || String(error) || '流式请求失败'))
   }
-}
-
-/**
- * 带 sessionStorage 缓存的非流式请求（内部实际仍用流式 API 聚合）
- */
-export async function requestAIContent(
-  prompt: string,
-  cacheKey: string,
-  systemPrompt: string = DEFAULT_SYSTEM_PROMPT,
-  model?: string,
-  opts: AiRequestOptions = {}
-): Promise<AIAnalysisResult> {
-  const cached = sessionStorage.getItem(cacheKey)
-  if (cached) {
-    return { success: true, content: cached }
-  }
-
-  return new Promise(resolve => {
-    let fullContent = ''
-    requestAIContentStream(
-      prompt,
-      {
-        onChunk: chunk => {
-          fullContent += chunk
-        },
-        onDone: () => {
-          sessionStorage.setItem(cacheKey, fullContent)
-          resolve({ success: true, content: fullContent })
-        },
-        onError: error => resolve({ success: false, error })
-      },
-      systemPrompt,
-      model,
-      opts
-    )
-  })
 }

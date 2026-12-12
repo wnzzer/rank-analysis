@@ -3,6 +3,7 @@
  * (src-tauri/src/command/user_tag_config.rs) 严格同构。
  *
  * Operator 序列化为字符串符号（"<", ">=" 等），不是枚举名。
+ * TagEvent / TagSuggestOutcome 对应 Rust src-tauri/src/ai_tags/mod.rs 的事件。
  */
 
 export type Operator = '>' | '>=' | '<' | '<=' | '==' | '!='
@@ -62,3 +63,21 @@ export interface TagSuggestResult {
   droppedCount: number
   generatedAt: string // ISO timestamp
 }
+
+/**
+ * Rust `ai_tags::TagEvent`（`suggest_tags` 经 Channel 推送）：
+ * 每请求恰好一个终止事件 done / insufficient / error，被取消时没有
+ */
+export type TagEvent =
+  | { kind: 'stage1Done' }
+  | { kind: 'stage2'; text: string }
+  | { kind: 'done'; suggestions: TagSuggestResult; cached: boolean }
+  | { kind: 'insufficient'; gameCount: number }
+  | { kind: 'error'; message: string; parseError: boolean }
+
+/** 弹窗展示的终态 */
+export type TagSuggestOutcome =
+  | { kind: 'ok'; result: TagSuggestResult }
+  | { kind: 'insufficient'; gameCount: number }
+  | { kind: 'aiError'; error: string }
+  | { kind: 'parseError'; error: string }
