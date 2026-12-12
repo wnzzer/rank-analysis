@@ -117,7 +117,11 @@ fn flatten_metas(snap: &OpggSnapshot) -> Vec<ChampionMeta> {
 }
 
 /// 批量收集指定英雄的克制数据（快照中没有的英雄直接缺席结果）。
-fn collect_counters(snap: &OpggSnapshot, champion_ids: &[i32]) -> HashMap<i32, Vec<LaneCounter>> {
+/// `pub(crate)`：局内 / 选人 AI 分析（`ai_game::io`）直接读快照。
+pub(crate) fn collect_counters(
+    snap: &OpggSnapshot,
+    champion_ids: &[i32],
+) -> HashMap<i32, Vec<LaneCounter>> {
     champion_ids
         .iter()
         .filter_map(|id| snap.counters.get(id).map(|v| (*id, v.clone())))

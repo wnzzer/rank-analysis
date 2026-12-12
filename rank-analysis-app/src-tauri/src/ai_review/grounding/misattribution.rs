@@ -903,7 +903,7 @@ mod perf_tests {
 
     #[test]
     fn long_whitespace_runs_stay_linear() {
-        // 判线性看「输入放大 4 倍、耗时放大多少倍」：线性约 4 倍、二次方约 16 倍。
+        // 判线性看「输入放大 8 倍、耗时放大多少倍」：线性约 8 倍、二次方约 64 倍，门槛 24 两头都留足余量
         // 不用绝对耗时阈值——并行跑全量测试时机器负载会让单例偶发超时。
         let shapes: [fn(&str) -> String; 10] = [
             |w| format!("- 赵信：5{w}"),
@@ -919,7 +919,7 @@ mod perf_tests {
         ];
         let m = material();
         let best_of = |text: &str| {
-            (0..3)
+            (0..5)
                 .map(|_| {
                     let t = Instant::now();
                     let _ = strip_misattributed_sentences(text, &m);
@@ -928,13 +928,13 @@ mod perf_tests {
                 .fold(f64::INFINITY, f64::min)
         };
         for shape in shapes {
-            let small = best_of(&shape(&" ".repeat(2500)));
+            let small = best_of(&shape(&" ".repeat(1250)));
             let big = best_of(&shape(&" ".repeat(10000)));
             // 小输入太快（< 1ms）时比值不可靠，以 1ms 为下限
             let ratio = big / small.max(0.001);
             assert!(
-                ratio < 9.0,
-                "非线性：放大 4 倍耗时 {ratio:.1} 倍（{small:.4}s → {big:.4}s）"
+                ratio < 24.0,
+                "非线性：放大 8 倍耗时 {ratio:.1} 倍（{small:.4}s → {big:.4}s）"
             );
         }
     }

@@ -117,7 +117,11 @@ pub struct ChampionOption {
 #[tauri::command]
 pub fn get_champion_options() -> Result<Vec<ChampionOption>, String> {
     let mut options = vec![];
-    for (id, item) in asset::CHAMPION_CACHE.read().unwrap().iter() {
+    for (id, item) in asset::CHAMPION_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
         let champion = item.clone();
         let known_alias = constant::game::CHAMPION_MAP
             .get(&(*id as u16))

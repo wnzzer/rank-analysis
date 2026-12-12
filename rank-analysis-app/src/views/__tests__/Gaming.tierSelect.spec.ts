@@ -85,13 +85,6 @@ vi.mock('@tauri-apps/api/window', () => ({
   getCurrentWindow: () => ({ label: 'main' })
 }))
 
-// Gaming.vue 通过 useGamingAIAnalysis 静态引入 @renderer/services/ai；本测试不点击
-// AI 分析按钮，用轻量 stub 换掉真实实现，避免拖入 prompts/matchDetail 整条分析链路。
-vi.mock('@renderer/services/ai', () => ({
-  analyzeChampSelectWithAIStream: vi.fn(),
-  analyzeGameWithAIStream: vi.fn()
-}))
-
 const messageMock = vi.hoisted(() => ({
   success: vi.fn(),
   error: vi.fn(),
