@@ -7,10 +7,6 @@ export function formatDamageConversion(damage: number, gold: number): string {
   return `${Math.round((damage / gold) * 100)}%`
 }
 
-export function dotFillCount(rate: number | undefined): number {
-  return Math.min(5, Math.max(0, Math.round((((rate ?? 0) as number) / 100) * 5)))
-}
-
 export function safeRelativePercent(value: number, maxValue: number) {
   if (maxValue <= 0 || value <= 0) {
     return 0

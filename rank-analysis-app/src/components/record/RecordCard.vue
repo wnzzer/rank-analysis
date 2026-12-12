@@ -17,7 +17,7 @@
     <!-- 固定列网格：所有卡片共用同一套列轨道，行与行严格对齐
          （旧 space-between 弹性布局会让列落点随内容漂移） -->
     <div class="record-card-grid">
-      <n-flex vertical :size="1" class="record-card-result">
+      <n-flex vertical class="record-card-result">
         <span
           class="font-number record-card-result-label"
           :class="isWin ? 'record-card-text-win' : 'record-card-text-loss'"
@@ -30,12 +30,6 @@
           <n-icon class="record-card-meta-icon"><Time /></n-icon>
           {{ Math.ceil(games.gameDuration / 60) }}分
         </span>
-        <span
-          v-if="quick"
-          class="record-card-meta font-number"
-          :title="`${quick.label} · 终局表现百分位 ÷ 10，完整复盘纳入时间线后可能变化`"
-          >简评 {{ quick.rating.toFixed(1) }}</span
-        >
       </n-flex>
       <div class="record-card-champion">
         <LazyImg
@@ -176,35 +170,7 @@
         </n-flex>
       </n-flex>
 
-      <!-- 输出/承伤/治疗统计盒（原版观感：图标+圆点+数值+百分比）；列宽固定保证行间对齐 -->
-      <div class="record-card-stats-block">
-        <StatDots
-          :icon="FlameOutline"
-          tooltip="对英雄伤害 · 百分比 = 占全队伤害的比例"
-          :color="otherColor(games.participants[0].stats?.damageDealtToChampionsRate, isDark)"
-          :icon-background="isDark ? 'rgba(229, 167, 50, 0.18)' : 'rgba(229, 167, 50, 0.14)'"
-          :value="
-            formatCompactNumber(games.participants[0].stats?.totalDamageDealtToChampions ?? 0)
-          "
-          :percent="games.participants[0].stats?.damageDealtToChampionsRate ?? 0"
-        />
-        <StatDots
-          :icon="ShieldOutline"
-          tooltip="承受伤害 · 百分比 = 占全队承伤的比例"
-          :color="healColorAndTaken(games.participants[0].stats?.damageTakenRate, isDark)"
-          :icon-background="isDark ? 'rgba(92, 163, 234, 0.2)' : 'rgba(92, 163, 234, 0.12)'"
-          :value="formatCompactNumber(games.participants[0].stats?.totalDamageTaken ?? 0)"
-          :percent="games.participants[0].stats?.damageTakenRate ?? 0"
-        />
-        <StatDots
-          :icon="HeartOutline"
-          tooltip="治疗量 · 百分比 = 占全队治疗的比例"
-          :color="healColorAndTaken(games.participants[0].stats?.healRate, isDark)"
-          :icon-background="isDark ? 'rgba(88, 182, 109, 0.2)' : 'rgba(88, 182, 109, 0.14)'"
-          :value="formatCompactNumber(games.participants[0].stats?.totalHeal ?? 0)"
-          :percent="games.participants[0].stats?.healRate ?? 0"
-        />
-      </div>
+      <RecordStats :game="games" />
 
       <div class="record-card-teams">
         <TeamAvatarGroup
@@ -231,17 +197,15 @@
 </template>
 
 <script lang="ts" setup>
-import { Time, CalendarNumber, FlameOutline, ShieldOutline, HeartOutline } from '@vicons/ionicons5'
+import { Time, CalendarNumber } from '@vicons/ionicons5'
 import { computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { formatCompactNumber } from '@renderer/utils/format'
-import { healColorAndTaken, otherColor } from '@renderer/utils/colors'
 import { assetPrefix } from '@renderer/services/http'
 import { useTheme } from '@renderer/composables/useTheme'
 import { augmentRarityClass } from '@renderer/utils/augment'
 import type { Game } from '@renderer/types/domain/match'
 import AssetTooltipContent from './AssetTooltipContent.vue'
-import StatDots from './StatDots.vue'
+import RecordStats from './RecordStats.vue'
 import TeamAvatarGroup from './TeamAvatarGroup.vue'
 import LazyImg from '@renderer/components/common/LazyImg.vue'
 import { inject } from 'vue'
@@ -262,7 +226,6 @@ const emit = defineEmits<{
 const { isDark } = useTheme()
 
 const isWin = computed(() => props.games.participants[0].stats.win)
-const quick = computed(() => props.games.quickScores?.[props.games.participants[0].participantId])
 
 // n-card content-style uses tokens via inline CSS string so naive-ui internals respect spacing scale
 const contentStyleStr = 'padding: var(--space-8) var(--space-12);'
@@ -615,20 +578,6 @@ function openDetail() {
 /* 分隔符淡化：让三个数字成为主角（详情页同款纪律） */
 .record-card-kda-sep {
   color: var(--text-tertiary);
-}
-
-/* === 输出/承伤/治疗统计盒（原版观感：带边框玻璃盒 + StatDots），定宽保对齐 === */
-.record-card-stats-block {
-  display: flex;
-  flex-direction: column;
-  gap: 0;
-  padding: var(--space-4) var(--space-8);
-  /* 凹面不浮起：暗色玻璃盒 + 细边 + 小投影，亮色淡灰凹面、无边无影 */
-  background: var(--surface-sunken);
-  border: 1px solid var(--sunken-border);
-  border-radius: var(--radius-md);
-  min-width: 0;
-  box-shadow: var(--sunken-shadow);
 }
 
 /* === 队伍头像列：两行胶囊 = 我方/敌方，列宽足够 5 人单行排布 === */

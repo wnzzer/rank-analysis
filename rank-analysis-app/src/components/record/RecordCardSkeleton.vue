@@ -102,8 +102,6 @@ const contentStyleStr = 'padding: var(--space-8) var(--space-12);'
   height: 24px;
 }
 
-/* 与 RecordCard .record-card-stats-block 同内边距/边框 + 3 行 × 18px（StatDots 图标高）
-   → 同高，决定整张卡的高度 */
 .record-card-skeleton-stats {
   display: flex;
   flex-direction: column;
