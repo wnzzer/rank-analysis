@@ -5,8 +5,8 @@
  * 内存 → 磁盘 → 网络三级缓存，永不失败）。换模型改 JSON 即可，不需要发版。
  * 场景未单独配置时用 `default`；IPC 本身失败（理论上不会）时回落调用方给的内置默认值。
  *
- * 用户在设置里选了 Claude 且区域检测通过时，改从 `claudeModels` 取（模型名以 `claude-` 开头，
- * stream.ts 据此路由到 Claude 中转）；区域不可用 / 检测失败一律静默回落 DashScope，绝不让 AI 不可用。
+ * 选了 Claude 时的 `claudeModels` 取值与区域回落都在 Rust `ai_model::resolve_scene_model` 里
+ * （返回的模型名以 `claude-` 开头，stream.ts 据此路由到 Claude 中转）；本文件不再做模型挑选。
  *
  * ## 用户自己指定的模型
  *
