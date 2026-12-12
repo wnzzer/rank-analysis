@@ -102,7 +102,7 @@ fn run(args: &[String]) -> i32 {
         }
     };
     println!("{}", corpus.stats.describe());
-    let text = to_js_json(&label_distribution(&corpus.games, &data, a.input.fixes()));
+    let text = to_js_json(&label_distribution(&corpus.games, &data, a.input.labels()));
     println!("{text}");
     if let Some(out) = &a.out {
         if let Err(e) = write_atomic(out, &text) {

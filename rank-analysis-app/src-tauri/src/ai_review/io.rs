@@ -27,36 +27,56 @@ use crate::match_analysis::input::{LcuGame, NameTable};
 /// 时间线记忆上限（同 TS `MEMO_LIMIT`）
 pub const TIMELINE_MEMO_LIMIT: usize = 30;
 
-/// gameId → 拉取结果（含失败），插入序淘汰最旧
+type TimelineResult = (Option<SlimTimeline>, TimelineStatus);
+type TimelineCell = std::sync::Arc<tokio::sync::OnceCell<TimelineResult>>;
+
 #[derive(Default)]
-pub struct TimelineMemo {
-    entries: VecDeque<(i64, (Option<SlimTimeline>, TimelineStatus))>,
+struct TimelineMemo {
+    entries: VecDeque<(String, i64, TimelineCell)>,
 }
 
 impl TimelineMemo {
-    /// 命中
-    pub fn get(&self, game_id: i64) -> Option<(Option<SlimTimeline>, TimelineStatus)> {
-        self.entries
+    fn cell(&mut self, platform: &str, game_id: i64) -> TimelineCell {
+        if let Some((_, _, cell)) = self
+            .entries
             .iter()
-            .find(|(id, _)| *id == game_id)
-            .map(|(_, r)| r.clone())
-    }
-
-    /// 写入；同局覆盖（位置不变），超限淘汰最旧
-    pub fn put(&mut self, game_id: i64, result: (Option<SlimTimeline>, TimelineStatus)) {
-        if let Some(e) = self.entries.iter_mut().find(|(id, _)| *id == game_id) {
-            e.1 = result;
-            return;
+            .find(|(region, id, _)| region == platform && *id == game_id)
+        {
+            return cell.clone();
         }
-        self.entries.push_back((game_id, result));
-        while self.entries.len() > TIMELINE_MEMO_LIMIT {
+        let cell = TimelineCell::default();
+        self.entries
+            .push_back((platform.to_owned(), game_id, cell.clone()));
+        if self.entries.len() > TIMELINE_MEMO_LIMIT {
             self.entries.pop_front();
         }
+        cell
     }
 }
-
 static TIMELINE_MEMO: LazyLock<Mutex<TimelineMemo>> =
     LazyLock::new(|| Mutex::new(TimelineMemo::default()));
+
+pub(crate) async fn load_timeline(game: &LcuGame, enabled: bool) -> TimelineResult {
+    if !enabled {
+        return (None, TimelineStatus::Disabled);
+    }
+    if game.platform_id.is_empty() {
+        return (None, TimelineStatus::Unavailable);
+    }
+    let cell = TIMELINE_MEMO
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .cell(&game.platform_id, game.game_id);
+    cell.get_or_init(|| async {
+        match crate::command::sgp::get_match_timeline(game.platform_id.clone(), game.game_id).await
+        {
+            Ok(timeline) => (Some(timeline), TimelineStatus::Ok),
+            Err(_) => (None, TimelineStatus::Unavailable),
+        }
+    })
+    .await
+    .clone()
+}
 static PROFILE_CACHE: LazyLock<ProfileCache> = LazyLock::new(ProfileCache::default);
 
 /// 战绩列表 JSON（`get_match_history_by_puuid` 返回给前端的形状）→ 该玩家的近期对局
@@ -163,42 +183,7 @@ impl ReviewBackend for AppBackend {
         &'a self,
         game: &'a LcuGame,
     ) -> BoxFuture<'a, (Option<SlimTimeline>, TimelineStatus)> {
-        Box::pin(async move {
-            // 开关关闭（键不存在视为开）→ disabled，不记忆：用户可能随时打开
-            if !config_switch_on("aiUseTimeline").await {
-                return (None, TimelineStatus::Disabled);
-            }
-            if let Some(hit) = TIMELINE_MEMO
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(game.game_id)
-            {
-                return hit;
-            }
-            let result = if game.platform_id.is_empty() {
-                (None, TimelineStatus::Unavailable)
-            } else {
-                // 与 get_match_timeline 同口径：每次真实拉取前无条件计一次（开关关闭 / 备忘命中不计）
-                crate::observability::track_feature("match_timeline_fetch");
-                match crate::lcu::api::timeline::fetch_game_timeline(
-                    &game.platform_id,
-                    game.game_id,
-                )
-                .await
-                {
-                    Ok(tl) => (Some(tl), TimelineStatus::Ok),
-                    Err(e) => {
-                        log::warn!("AI 复盘时间线不可用，按终局数据复盘: {e}");
-                        (None, TimelineStatus::Unavailable)
-                    }
-                }
-            };
-            TIMELINE_MEMO
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .put(game.game_id, result.clone());
-            result
-        })
+        Box::pin(async move { load_timeline(game, config_switch_on("aiUseTimeline").await).await })
     }
 
     fn champion_names(&self) -> HashMap<i64, String> {
@@ -280,14 +265,16 @@ mod tests {
 
     #[test]
     fn timeline_memo_keeps_latest_30_in_insertion_order() {
-        let mut m = TimelineMemo::default();
-        for id in 0..(TIMELINE_MEMO_LIMIT as i64 + 1) {
-            m.put(id, (None, TimelineStatus::Unavailable));
+        let mut memo = TimelineMemo::default();
+        let first = memo.cell("A", 1);
+        assert!(Arc::ptr_eq(&first, &memo.cell("A", 1)));
+        assert!(!Arc::ptr_eq(&first, &memo.cell("B", 1)));
+        for id in 2..TIMELINE_MEMO_LIMIT as i64 {
+            memo.cell("A", id);
         }
-        assert!(m.get(0).is_none(), "最旧的被淘汰");
-        assert_eq!(m.get(1), Some((None, TimelineStatus::Unavailable)));
-        m.put(1, (None, TimelineStatus::Ok));
-        assert_eq!(m.get(1), Some((None, TimelineStatus::Ok)), "同局覆盖");
+        assert!(Arc::ptr_eq(&first, &memo.cell("A", 1)));
+        memo.cell("A", 99);
+        assert!(!Arc::ptr_eq(&first, &memo.cell("A", 1)));
     }
 
     #[test]

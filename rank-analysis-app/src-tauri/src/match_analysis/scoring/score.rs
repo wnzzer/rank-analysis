@@ -33,7 +33,7 @@ use crate::match_analysis::position::TeamPosition;
 use crate::match_analysis::snapshot::{MatchSnapshot, SnapshotPlayer};
 use crate::match_analysis::timeline::SnapshotTimeline;
 use crate::match_analysis::timeline::{CardInput, RosterPlayer};
-use crate::match_analysis::Fixes;
+use crate::match_analysis::LabelMode;
 
 /// 单个玩家的打分输入（TS `PlayerScoringInput`）
 ///
@@ -92,15 +92,14 @@ pub fn score_players(
     ctx: ScoringContext,
     data: &ScoringData,
 ) -> Vec<PlayerScore> {
-    score_players_with(players, ctx, data, Fixes::ALL)
+    score_players_with(players, ctx, data, LabelMode::Current)
 }
 
-/// 同 [`score_players`]，修复开关由调用方给（对拍 / 复测专用）；`fixes.p3_l1` 决定标签走 [`decide_label_p3`] 还是 TS 原判定
 pub fn score_players_with(
     players: &[PlayerScoringInput],
     ctx: ScoringContext,
     data: &ScoringData,
-    fixes: Fixes,
+    labels: LabelMode,
 ) -> Vec<PlayerScore> {
     // TS 的 localCache 按指标惰性计算；结果只依赖全体玩家该指标的值，这里预先算齐 22 个指标
     let local: HashMap<Metric, Option<MetricStats>> = END_METRICS
@@ -177,7 +176,7 @@ pub fn score_players_with(
                 team_best,
                 team_worst,
             };
-            let label = if fixes.p3_l1 {
+            let label = if labels == LabelMode::Current {
                 decide_label_p3(&li, p.timeline.and_then(|t| t.gold_diff14))
             } else {
                 decide_label(&li)
@@ -247,15 +246,14 @@ pub fn score_snapshot(
     timeline: Option<&SnapshotTimeline>,
     data: &ScoringData,
 ) -> Vec<PlayerScore> {
-    score_snapshot_with(snapshot, timeline, data, Fixes::ALL)
+    score_snapshot_with(snapshot, timeline, data, LabelMode::Current)
 }
 
-/// 同 [`score_snapshot`]，修复开关由调用方给（对拍 / 复测专用）
 pub fn score_snapshot_with(
     snapshot: &MatchSnapshot,
     timeline: Option<&SnapshotTimeline>,
     data: &ScoringData,
-    fixes: Fixes,
+    labels: LabelMode,
 ) -> Vec<PlayerScore> {
     score_players_with(
         &snapshot_scoring_inputs(snapshot, timeline),
@@ -264,7 +262,7 @@ pub fn score_snapshot_with(
             has_lanes: snapshot.mode_context.has_lanes,
         },
         data,
-        fixes,
+        labels,
     )
 }
 
@@ -317,7 +315,6 @@ pub fn scoring_inputs_from_summary(g: &SgpSummary, slim: Option<&SlimTimeline>) 
         has_item_build: true,
         map_id: if has_lanes { 11 } else { 12 },
         // 只有卡片层读开关（P2-F2 死亡卡文本），这里只算阵亡归责与指标，不受影响
-        fixes: Fixes::ALL,
     });
     let deaths = card_input.as_ref().map(attribute_deaths);
     let metrics = match (&card_input, &deaths) {
@@ -1015,7 +1012,7 @@ mod tests {
         score_snapshot(
             &snap.0,
             snap.1.as_ref(),
-            &crate::match_analysis::parity::PARITY_SCORING_DATA,
+            &crate::match_analysis::test_support::PARITY_SCORING_DATA,
         )
     }
 
@@ -1128,13 +1125,17 @@ mod tests {
         assert_blame_closure('b');
     }
 
-    /// 修复开关：`score_players` = 全开；`Fixes::NONE` 得到 TS 原判定
     #[test]
-    fn should_apply_p3_l1_only_when_fix_enabled() {
+    fn production_labels_differ_from_legacy_without_changing_scores() {
         let mut players = game();
         carry(vec![death(4, 20, DeathKind::Solo, 1.0)])(&mut players[3]);
         let data = unit_scoring_data();
-        let pure = score_players_with(&players, CTX, &data, crate::match_analysis::Fixes::NONE);
+        let pure = score_players_with(
+            &players,
+            CTX,
+            &data,
+            crate::match_analysis::LabelMode::Legacy,
+        );
         let all = score_players(&players, CTX, &data);
         assert_eq!(pure[3].label.as_str(), "被连累");
         assert_eq!(all[3].label.as_str(), "甩锅");
@@ -1161,7 +1162,7 @@ mod tests {
             queue_id: 420,
             has_lanes: false,
         };
-        let out = score_players_with(&players, ctx, &unit_scoring_data(), Fixes::ALL);
+        let out = score_players_with(&players, ctx, &unit_scoring_data(), LabelMode::Current);
         for s in &out {
             assert_eq!(s.sub.lane, None);
             assert_ne!(s.label, VerdictLabel::Dominant);

@@ -18,7 +18,7 @@ use crate::match_analysis::scoring::baseline::{
 };
 use crate::match_analysis::scoring::score::{score_players_with, PlayerScore, PlayerScoringInput};
 use crate::match_analysis::scoring::sub_scores::{SubScoreKey, SUB_SCORE_KEYS};
-use crate::match_analysis::Fixes;
+use crate::match_analysis::LabelMode;
 
 /// `meta.note`（TS `NOTE`）
 pub const NOTE: &str =
@@ -73,7 +73,7 @@ pub fn build_baseline(corpus: &[CorpusGame], built_at: &str) -> Baseline {
 pub fn score_pass(
     corpus: &[CorpusGame],
     baseline: &Baseline,
-    fixes: Fixes,
+    labels: LabelMode,
     mut visit: impl FnMut(&CorpusGame, &[PlayerScoringInput], &[PlayerScore], bool),
 ) {
     let data = ScoringData {
@@ -90,7 +90,7 @@ pub fn score_pass(
             } else {
                 &c.end
             };
-            let scores = score_players_with(inputs, c.ctx, &data, fixes);
+            let scores = score_players_with(inputs, c.ctx, &data, labels);
             visit(c, inputs, &scores, with_timeline);
         }
     }
@@ -356,11 +356,11 @@ impl BuildOutput {
 }
 
 /// 基准 → 一遍打分 → 阈值 + 合理性检查
-pub fn build_all(corpus: &[CorpusGame], fixes: Fixes, built_at: &str) -> BuildOutput {
+pub fn build_all(corpus: &[CorpusGame], labels: LabelMode, built_at: &str) -> BuildOutput {
     let baseline = build_baseline(corpus, built_at);
     let mut th = ThresholdAcc::default();
     let mut sa = SanityAcc::default();
-    score_pass(corpus, &baseline, fixes, |c, i, s, tl| {
+    score_pass(corpus, &baseline, labels, |c, i, s, tl| {
         th.add_game(c, i, s, tl);
         sa.add_game(c, i, s, tl);
     });
@@ -451,7 +451,7 @@ mod tests {
         let corpus: Vec<CorpusGame> = (0..60)
             .map(|i| ten_player_game(420, true, 400.0 + f64::from(i) * 3.0))
             .collect();
-        let out = build_all(&corpus, Fixes::NONE, "t");
+        let out = build_all(&corpus, LabelMode::Legacy, "t");
         let mut keys: Vec<&str> = out.thresholds.cells.keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn should_gate_empty_corpus() {
-        let out = build_all(&[], Fixes::NONE, "t");
+        let out = build_all(&[], LabelMode::Legacy, "t");
         assert_eq!(
             gate_errors(&out),
             vec![

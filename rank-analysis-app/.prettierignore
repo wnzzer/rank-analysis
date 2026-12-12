@@ -29,18 +29,15 @@ yarn.lock
 
 # 生成的评分基准与大型测试 fixture（整体重写会产生巨大 diff，不做格式化）
 src/data/baseline/*.json
-src/services/ai/shared/scoring/__tests__/fixtures/*.json
-scripts/baseline/__tests__/fixtures/*.json
+src-tauri/tests/fixtures/match-review/*.json
 scripts/baseline/raw
-src/services/ai/shared/timeline/__tests__/fixtures/*.json
+src/components/record/review/__tests__/fixtures/*.json
 
-# Rust 对拍黄金文件（scripts/parity 生成，子项目 2 删除）
-src-tauri/tests/fixtures/parity/*.json
-# 对拍黄金生成时的 R₀ 基准与阈值（parity 钉住用，子项目 2 随对拍删除）
+# 对拍黄金生成时的 R₀ 基准与阈值
 src-tauri/tests/fixtures/scoring-data-r0/*.json
 # 胜率模型训练产物（examples/train_wp.rs 生成），不要被 prettier 改写
 src-tauri/src/win_prob/model.json
-# AI 复盘对拍黄金（scripts/parity/aiReviewGolden.eval.ts 生成，子项目 2 删除）
+# AI 复盘对拍黄金
 src-tauri/tests/fixtures/ai-review/*.json
 
 # ai-eval 指标 / 汇总 / 盲评对拍黄金（合成数据；TS 生成器已删除，冻结为回归基线）

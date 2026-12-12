@@ -21,7 +21,7 @@ use crate::match_analysis::scoring::score::{
     scoring_inputs_from_summary, snapshot_scoring_inputs, PlayerScoringInput, ScoringContext,
     LANED_QUEUES,
 };
-use crate::match_analysis::{build_snapshot, build_snapshot_timeline, Fixes};
+use crate::match_analysis::{build_snapshot, build_snapshot_timeline, LabelMode};
 
 /// 收进基准的队列（TS `CORPUS_QUEUES`）
 pub const CORPUS_QUEUES: [i64; 4] = [420, 440, 450, 2400];
@@ -54,12 +54,12 @@ impl InputMode {
         }
     }
 
-    /// 打分用的修复开关：ts-compat 与 TS 同（`Fixes::NONE`，标签为 TS 原判定）；app 为生产（`Fixes::ALL`）。
+    /// 打分用的修复开关：ts-compat 与 TS 同（`LabelMode::Legacy`，标签为 TS 原判定）；app 为生产（`LabelMode::Current`）。
     /// 基准与阈值只看总分与分项，不受开关影响；标签分布受影响
-    pub fn fixes(self) -> Fixes {
+    pub fn labels(self) -> LabelMode {
         match self {
-            Self::TsCompat => Fixes::NONE,
-            Self::App => Fixes::ALL,
+            Self::TsCompat => LabelMode::Legacy,
+            Self::App => LabelMode::Current,
         }
     }
 }
@@ -532,8 +532,8 @@ mod tests {
         assert_eq!(InputMode::parse("app"), Some(InputMode::App));
         assert_eq!(InputMode::parse("x"), None);
         assert_eq!(InputMode::App.as_str(), "app");
-        assert_eq!(InputMode::TsCompat.fixes(), Fixes::NONE);
-        assert_eq!(InputMode::App.fixes(), Fixes::ALL);
+        assert_eq!(InputMode::TsCompat.labels(), LabelMode::Legacy);
+        assert_eq!(InputMode::App.labels(), LabelMode::Current);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! - [`label_distribution`]：420 语料分有 / 无时间线统计各标签人数、败方下路与败方 KDA ≥ 3 的标签分布（JSON 形状同 TS `res`）
 //! - [`label_freq`]：P3-L1 大盘发放频率，对规格「P3 附加：新标签体系」的频率表做容差比对，并检查旧 → 新标签转移都在
-//!   [`P3_L1_TRANSITIONS`] 白名单内（口径同原 `label_freq`：420、有时间线、ts-compat 输入；旧标签 `Fixes::NONE`、新标签只开 `p3_l1`）
+//!   [`P3_L1_TRANSITIONS`] 白名单内（口径同原 `label_freq`：420、有时间线、ts-compat 输入；旧标签 `LabelMode::Legacy`、新标签 `LabelMode::Current`）
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -14,10 +14,10 @@ use crate::match_analysis::position::TeamPosition;
 use crate::match_analysis::scoring::baseline::ScoringData;
 use crate::match_analysis::scoring::labels::P3_L1_TRANSITIONS;
 use crate::match_analysis::scoring::score::score_players_with;
-use crate::match_analysis::Fixes;
+use crate::match_analysis::LabelMode;
 
 /// 标签分布（TS `distribution.eval.ts` 的 `res`）：只看 420；`notl` 用终局口径全部局，`tl` 用有时间线的局
-pub fn label_distribution(corpus: &[CorpusGame], data: &ScoringData, fixes: Fixes) -> Value {
+pub fn label_distribution(corpus: &[CorpusGame], data: &ScoringData, labels: LabelMode) -> Value {
     let mut res = Map::new();
     for (mode, with_timeline) in [("notl", false), ("tl", true)] {
         let mut all: BTreeMap<String, u64> = BTreeMap::new();
@@ -34,7 +34,7 @@ pub fn label_distribution(corpus: &[CorpusGame], data: &ScoringData, fixes: Fixe
                 &c.end
             };
             games += 1;
-            let scores = score_players_with(inputs, c.ctx, data, fixes);
+            let scores = score_players_with(inputs, c.ctx, data, labels);
             for (p, s) in inputs.iter().zip(&scores) {
                 let (k, d, a) = c
                     .kda
@@ -196,15 +196,11 @@ pub struct FreqRun {
 
 /// P3-L1 频率核对：`corpus` 须为 420、有时间线（调用方用 `LoadOptions { queues: [420], require_details, limit }` 读 ts-compat 语料）
 pub fn label_freq(corpus: &[CorpusGame], data: &ScoringData) -> FreqRun {
-    let new_fixes = Fixes {
-        p3_l1: true,
-        ..Fixes::NONE
-    };
     let mut run = FreqRun::default();
     for c in corpus {
         let Some(inputs) = &c.tl else { continue };
-        let old = score_players_with(inputs, c.ctx, data, Fixes::NONE);
-        let new = score_players_with(inputs, c.ctx, data, new_fixes);
+        let old = score_players_with(inputs, c.ctx, data, LabelMode::Legacy);
+        let new = score_players_with(inputs, c.ctx, data, LabelMode::Current);
         let labels: Vec<(bool, &str)> = inputs
             .iter()
             .zip(&new)
@@ -285,7 +281,7 @@ mod tests {
         a.kda[6] = (7, 5, 1, 0);
         let b = a.clone();
         let aram = ten_player_game(450, false, 400.0);
-        let res = label_distribution(&[a, b, aram], &ScoringData::default(), Fixes::ALL);
+        let res = label_distribution(&[a, b, aram], &ScoringData::default(), LabelMode::Current);
         let notl = &res["notl"];
         assert_eq!(notl["games"], 2);
         assert_eq!(notl["n"], 20);

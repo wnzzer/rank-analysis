@@ -474,7 +474,7 @@ pub fn render_score_block(
             lines.push(format!("  减责证据：{}", b.mitigation.join("；")));
         }
         // 被连累不需要证据，但锐评要点出不足：列出落后及以下、最低的至多 2 项
-        if b.label == VerdictLabel::Dragged {
+        if matches!(b.label, VerdictLabel::Dragged | VerdictLabel::Blameless) {
             let mut weak: Vec<&ScorePart> = b
                 .parts
                 .iter()
@@ -667,9 +667,9 @@ mod tests {
         let game: crate::match_analysis::input::LcuGame = serde_json::from_value(g).unwrap();
         let input =
             crate::match_analysis::from_lcu(&game, None, &Default::default(), game.queried_puuid());
-        let an = crate::match_analysis::analyze_with_data(
+        let an = crate::match_analysis::analyze_for_comparison(
             &input,
-            crate::match_analysis::Fixes::NONE,
+            crate::match_analysis::LabelMode::Legacy,
             &DEFAULT_SCORING_DATA,
         );
         let w = build_scored_attribution(&an, &DEFAULT_SCORING_DATA).win_reason;

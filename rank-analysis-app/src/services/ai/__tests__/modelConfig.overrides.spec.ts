@@ -11,8 +11,6 @@ import {
   loadModelSettings,
   saveModelOverride
 } from '../modelConfig'
-import { REBUTTAL_MODEL } from '../review/rebuttal'
-import { DEFAULT_MODEL } from '../stream'
 
 const store = vi.hoisted(() => ({ config: new Map<string, unknown>() }))
 
@@ -88,11 +86,5 @@ describe('设置页的数据', () => {
     expect(mockInvoke).toHaveBeenCalledWith('explain_ai_models', { provider: 'custom' })
     mockInvoke.mockRejectedValue(new Error('ipc down'))
     expect(await explainSceneModels('dashscope')).toEqual([])
-  })
-
-  it('调用点字面量与 Rust ai_model::AI_SCENES 的副本一致', () => {
-    // 表在 Rust；TS 调用点各自传 fallback，两边漂移会让设置页说一套、实际做一套
-    expect(DEFAULT_MODEL).toBe(BUILTIN_DEFAULT_MODEL)
-    expect(REBUTTAL_MODEL).toBe('qwen4-max')
   })
 })

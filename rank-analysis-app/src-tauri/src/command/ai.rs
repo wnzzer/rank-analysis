@@ -1,29 +1,3 @@
-//! # AI 分析命令模块
-//!
-//! 提供流式 AI 分析功能，三个 provider：
-//!
-//! ## 主要功能
-//!
-//! - **流式 AI 请求**: 通过 Tauri Channel 实现 SSE 流式输出到前端
-//! - **DashScope (阿里云，默认 DeepSeek)**: 直连 OpenAI 兼容端点，密钥在 Rust 层解析（见 resolve_api_key）
-//! - **自定义**: 用户在设置里填的 OpenAI 兼容接入点（地址 + 密钥），协议与 DashScope 相同；
-//!   阿里云专有参数只在目标主机是阿里云时才带（见 [`is_dashscope_host`]）
-//! - **Claude**: 经 Oracle 中转（`relay/claude-relay`）。客户端不内置 Anthropic key，
-//!   中转按出口 IP 做区域门控（见 [`check_claude_region`]），并把 Anthropic 流转成与
-//!   DashScope 相同的 SSE 行格式，故两者共用同一套流解析
-//!
-//! ## 使用示例
-//!
-//! ```ts
-//! // 前端调用（参数为 camelCase，与 AiStreamRequest 的 serde rename 对应）
-//! const channel = new Channel<AiStreamEvent>()
-//! channel.onmessage = (e) => { /* e.event: 'chunk' | 'done' | 'error' */ }
-//! await invoke('stream_ai_analysis', {
-//!   request: { prompt: '分析这段战绩...', systemPrompt: '你是LOL分析师...' },
-//!   onEvent: channel
-//! })
-//! ```
-
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -31,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
-use tauri::ipc::Channel;
 use tokio::sync::watch;
 
 /// DashScope OpenAI 兼容接入点（到 `/v1` 为止）。内置服务用它；设置页也把它显示给用户看。
@@ -160,9 +133,6 @@ impl Provider {
         })
     }
 }
-
-/// 前端未指定 model 时的兜底：与远程模型配置的编译期默认一致（选型依据见 `ai_config`）。
-const DEFAULT_MODEL: &str = crate::ai_config::DEFAULT_MODEL;
 
 /// 按优先级解析 DashScope 密钥：用户覆盖 > 运行时环境变量 > 编译期注入。
 /// 空白串视同未配置。纯函数，便于单测。
@@ -315,56 +285,6 @@ fn backoff_delay(attempt: u32) -> Duration {
     })
 }
 
-/// AI 请求参数
-///
-/// `rename_all = "camelCase"`：前端 invoke 传 `systemPrompt` / `apiKey`（camelCase），
-/// 必须与 Rust snake_case 字段对齐，否则 serde 反序列化失败。
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AiStreamRequest {
-    pub prompt: String,
-    pub system_prompt: Option<String>,
-    /// 模型名（如 `qwen-plus`）；缺省用 `DEFAULT_MODEL`
-    pub model: Option<String>,
-    /// 用户在设置中填的覆盖密钥；空 / 缺省时用 env / 编译期注入
-    pub api_key: Option<String>,
-    /// OpenAI 兼容 `response_format.type`（如 `json_object`，强制模型输出合法 JSON）。
-    /// 缺省不传该字段（普通文本/markdown 输出）。Claude 下转为中转的 `jsonMode`。
-    pub response_format: Option<String>,
-    /// `"claude"` 走 Claude 中转；`"custom"` 走 `base_url` 指向的自定义接入点；缺省 / 其他值走 DashScope
-    pub provider: Option<String>,
-    /// 自定义接入点地址（到 `/v1` 为止）。`provider` 为 `custom` 时必填，其余忽略
-    pub base_url: Option<String>,
-}
-
-/// 手写 `Debug`：密钥不进日志 / panic 信息
-impl std::fmt::Debug for AiStreamRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AiStreamRequest")
-            .field("prompt", &self.prompt)
-            .field("system_prompt", &self.system_prompt)
-            .field("model", &self.model)
-            .field("api_key", &redacted(&self.api_key))
-            .field("response_format", &self.response_format)
-            .field("provider", &self.provider)
-            .field("base_url", &self.base_url)
-            .finish()
-    }
-}
-
-/// AI 流式响应事件
-#[derive(Debug, Clone, Serialize)]
-pub struct AiStreamEvent {
-    /// 事件类型: "chunk" | "done" | "error"
-    pub event: String,
-    /// 数据内容（chunk 时为文本，error 时为错误信息）
-    pub data: Option<String>,
-}
-
-/// `stream_ai_analysis` 缺省 systemPrompt 时的兜底（canonical 提示词在前端 `stream.ts`）
-const FALLBACK_SYSTEM_PROMPT: &str =
-    "你是一个LOL游戏分析师，擅长分析玩家战绩和给出游戏建议。请用简洁、专业、直接的中文回复。";
-
 /// 一次流式对话发往哪里（TS `stream.ts` 的 `RequestTarget`）。
 ///
 /// - `api_key`: 用户自己的密钥；DashScope 留空走 env / 编译期注入，Claude 留空用中转内置 key，自定义留空不带
@@ -399,7 +319,7 @@ fn redacted(key: &Option<String>) -> Option<&'static str> {
 pub enum AiError {
     /// 没成：配置缺失、HTTP 错误、首字超时、流中断。文本即给用户看的错误
     Failed(String),
-    /// 请求头含非法字符（密钥 / 设备 ID / 中转 token）：`stream_ai_analysis` 沿用原 `?` 行为让命令 reject
+    /// 请求头含非法字符（密钥 / 设备 ID / 中转 token）：请求失败
     Rejected(String),
     /// 被 [`cancel_ai_stream`] 取消
     Cancelled,
@@ -537,7 +457,7 @@ async fn or_cancel<T>(
 ///
 /// # 返回
 /// - `Ok(全文)`：流正常结束（各增量按序拼接）
-/// - `Err(Failed)`：配置缺失 / HTTP 错误 / 超时 / 流中断 / 流内错误；文本与改造前 `stream_ai_analysis` 的 error 事件逐字相同
+/// - `Err(Failed)`：配置缺失 / HTTP 错误 / 超时 / 流中断 / 流内错误
 /// - `Err(Rejected)`：请求头非法（改造前在这些地方 `?` 直接 reject 命令）
 /// - `Err(Cancelled)`：`opts.cancel` 被置位（每个等待点都检查）
 ///
@@ -787,80 +707,6 @@ async fn stream_chat_with(
         }
     }
     Ok(full)
-}
-
-/// `stream_chat` 的结果 → `stream_ai_analysis` 的终止事件与命令返回值（纯函数，便于单测）
-fn finish_event(result: Result<String, AiError>) -> (Option<AiStreamEvent>, Result<(), String>) {
-    match result {
-        Ok(_) => (
-            Some(AiStreamEvent {
-                event: "done".to_string(),
-                data: None,
-            }),
-            Ok(()),
-        ),
-        Err(AiError::Failed(msg)) => (
-            Some(AiStreamEvent {
-                event: "error".to_string(),
-                data: Some(msg),
-            }),
-            Ok(()),
-        ),
-        Err(AiError::Rejected(msg)) => (None, Err(msg)),
-        Err(AiError::Cancelled) => (None, Ok(())),
-    }
-}
-
-/// 流式 AI 分析命令（选人建议、对局中分析、战绩搜索、标签等仍走它；AI 复盘改走 `analyze_match_ai`）
-///
-/// # 参数
-/// - `request`: AI 请求参数（包含 prompt 和可选的 system_prompt）
-/// - `on_event`: Tauri Channel，事件 `chunk` / `done` / `error`
-///
-/// # 返回值
-/// 失败以 `error` 事件告知（命令 Ok）；仅请求头非法时 `Err`（沿用原行为）
-#[tauri::command]
-pub async fn stream_ai_analysis(
-    request: AiStreamRequest,
-    on_event: Channel<AiStreamEvent>,
-) -> Result<(), String> {
-    let target = ChatTarget {
-        provider: Provider::parse(request.provider.as_deref()),
-        model: request
-            .model
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string()),
-        api_key: request.api_key.clone(),
-        base_url: request.base_url.clone(),
-    };
-    let system_prompt = request
-        .system_prompt
-        .clone()
-        .unwrap_or_else(|| FALLBACK_SYSTEM_PROMPT.to_string());
-    let opts = ChatOptions {
-        response_format: request.response_format.clone(),
-        cancel: CancelSignal::never(),
-        ..ChatOptions::default()
-    };
-    let mut on_chunk = |c: &str| {
-        let _ = on_event.send(AiStreamEvent {
-            event: "chunk".to_string(),
-            data: Some(c.to_string()),
-        });
-    };
-    let result = stream_chat(
-        &target,
-        &system_prompt,
-        &request.prompt,
-        &opts,
-        &mut on_chunk,
-    )
-    .await;
-    let (event, ret) = finish_event(result);
-    if let Some(e) = event {
-        let _ = on_event.send(e);
-    }
-    ret
 }
 
 /// Claude 区域检测结果（由中转按本机出口 IP 判定）
@@ -1383,28 +1229,6 @@ mod tests {
         assert!(new_sig.is_cancelled());
     }
 
-    #[test]
-    fn finish_event_maps_results_like_the_old_command() {
-        let pair = |e: Option<AiStreamEvent>| e.map(|e| (e.event, e.data));
-        let (e, r) = finish_event(Ok("x".to_string()));
-        assert_eq!(pair(e), Some(("done".to_string(), None)));
-        assert_eq!(r, Ok(()));
-        let (e, r) = finish_event(Err(AiError::Failed("boom".to_string())));
-        assert_eq!(
-            pair(e),
-            Some(("error".to_string(), Some("boom".to_string())))
-        );
-        assert_eq!(r, Ok(()));
-        let (e, r) = finish_event(Err(AiError::Rejected("Invalid API key: x".to_string())));
-        assert!(e.is_none());
-        assert_eq!(r, Err("Invalid API key: x".to_string()));
-        let (e, r) = finish_event(Err(AiError::Cancelled));
-        assert!(e.is_none());
-        assert_eq!(r, Ok(()));
-        assert_eq!(AiError::Failed("m".into()).message(), "m");
-        assert_eq!(AiError::Cancelled.message(), "");
-    }
-
     // ═════ 无代理客户端 + 脚本化假接入点 ═════
 
     use std::sync::atomic::AtomicUsize;
@@ -1763,18 +1587,6 @@ mod tests {
             base_url: Some("http://127.0.0.1/v1".to_string()),
         };
         let s = format!("{t:?}");
-        assert!(!s.contains("sk-very-secret"), "{s}");
-        assert!(s.contains("<redacted>"), "{s}");
-        let req = AiStreamRequest {
-            prompt: "p".to_string(),
-            system_prompt: None,
-            model: None,
-            api_key: Some("sk-very-secret".to_string()),
-            response_format: None,
-            provider: None,
-            base_url: None,
-        };
-        let s = format!("{req:?}");
         assert!(!s.contains("sk-very-secret"), "{s}");
         assert!(s.contains("<redacted>"), "{s}");
     }

@@ -3,24 +3,27 @@
  * 变体：无时间线、大乱斗（无分路）、斗魂竞技场（无基准）。
  */
 import type { Game } from '@renderer/types/domain/match'
-import {
-  reviewModelFromGame,
-  type ReviewModel
-} from '@renderer/services/ai/review/buildReviewModel'
-import { buildPuuidMap, remapTimeline } from '@renderer/services/ai/shared/timeline/remap'
-import type { SlimTimeline } from '@renderer/services/ai/shared/timeline/types'
-import b from '@renderer/services/ai/shared/scoring/__tests__/fixtures/regression-b.json'
-
-const fx = b as unknown as { game: Game; slim: SlimTimeline }
-
-/** 回归局 B 的对局（可打补丁改队列/时长） */
+import type { ReviewModel } from '@renderer/services/ai/review/buildReviewModel'
+import b from '../../../../../src-tauri/tests/fixtures/match-review/regression-b.json'
+import ranked from './fixtures/ranked.json'
+import notl from './fixtures/notl.json'
+import aram from './fixtures/aram.json'
+import kiwi from './fixtures/kiwi.json'
+import arena from './fixtures/arena.json'
 export function gameB(patch: Partial<Game> = {}): Game {
-  return { ...fx.game, ...patch }
+  return { ...b.game, ...patch } as unknown as Game
 }
-
-/** 回归局 B 的视图模型 */
 export function modelB(opts: { patch?: Partial<Game>; timeline?: boolean } = {}): ReviewModel {
-  const g = gameB(opts.patch)
-  const tl = opts.timeline === false ? null : remapTimeline(fx.slim, buildPuuidMap(g))
-  return reviewModelFromGame(g, tl)
+  const queue = opts.patch?.queueId
+  const view =
+    queue === 1700
+      ? arena
+      : queue === 450
+        ? aram
+        : queue === 2400
+          ? kiwi
+          : opts.timeline === false
+            ? notl
+            : ranked
+  return structuredClone(view) as unknown as ReviewModel
 }

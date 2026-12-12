@@ -93,7 +93,7 @@ fn run(args: &[String]) -> i32 {
     score_pass(
         &corpus.games,
         &data.baseline,
-        a.input.fixes(),
+        a.input.labels(),
         |c, i, s, tl| acc.add_game(c, i, s, tl),
     );
     let rep = acc.finish();

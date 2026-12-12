@@ -10,8 +10,6 @@
  */
 
 import type { Game, Participant, MatchPlayerIdentity } from '@renderer/types/domain/match'
-import { assignTeamPositions } from '../shared/positionAssign'
-import { inferTeamPosition } from '../shared/positionInfer'
 import type { ParsedMatchQuery, EncounterStats } from './types'
 
 /** 一局对局按「我」的视角拆出的双方成员(带 identities 对齐下标) */
@@ -64,39 +62,6 @@ function identityMatches(identity: MatchPlayerIdentity, wanted: string): boolean
   return full === w || gameName === w || full.includes(w)
 }
 
-/**
- * 推断「我」这一局的分路:优先对我方整队做排除法(与 AI 复盘同一套
- * positionAssign 逻辑),gameDetail 缺阵容时退化为逐人启发式。
- */
-function selfPositionOf(game: Game): string {
-  const self = game.participants[0]
-  if (!self) return 'UNKNOWN'
-  const myTeam = (game.gameDetail?.participants ?? []).filter(p => p.teamId === self.teamId)
-  if (myTeam.length > 0) {
-    const selfIdx = myTeam.findIndex(
-      p => p.championId === self.championId && p.teamId === self.teamId
-    )
-    if (selfIdx >= 0) {
-      const assigned = assignTeamPositions(
-        myTeam.map(p => ({
-          championId: p.championId,
-          spellIds: [p.spell1Id, p.spell2Id],
-          minionsKilled: p.stats?.totalMinionsKilled ?? 0,
-          jungleMinionsKilled: p.stats?.neutralMinionsKilled ?? 0,
-          participantId: p.participantId
-        })),
-        game.queueId
-      )
-      return assigned[selfIdx]
-    }
-  }
-  return inferTeamPosition({
-    teamPosition: '',
-    spellIds: [self.spell1Id, self.spell2Id],
-    championId: self.championId
-  })
-}
-
 /** 时间窗 + 队列的前置过滤(list 与 count 两种意图共用) */
 function baseFilter(game: Game, q: ParsedMatchQuery): boolean {
   if (!inTimeRange(game, q.timeRange.from, q.timeRange.to)) return false
@@ -105,7 +70,7 @@ function baseFilter(game: Game, q: ParsedMatchQuery): boolean {
 }
 
 /** 单局是否命中全部条件 */
-function gameMatches(game: Game, q: ParsedMatchQuery): boolean {
+function gameMatches(game: Game, q: ParsedMatchQuery, position: string): boolean {
   if (!baseFilter(game, q)) return false
 
   const self = game.participants[0]
@@ -117,8 +82,7 @@ function gameMatches(game: Game, q: ParsedMatchQuery): boolean {
   if (q.selfChampionIds.length > 0 && !q.selfChampionIds.includes(self.championId)) return false
 
   // 我玩的位置:多个是「其中之一」
-  if (q.selfPositions.length > 0 && !(q.selfPositions as string[]).includes(selfPositionOf(game)))
-    return false
+  if (q.selfPositions.length > 0 && !(q.selfPositions as string[]).includes(position)) return false
 
   const detail = game.gameDetail?.participants ?? []
   const { myTeam, enemyTeam, selfIndex } = splitTeams(game)
@@ -152,8 +116,8 @@ function gameMatches(game: Game, q: ParsedMatchQuery): boolean {
  * @param games - 待筛对局(participants[0] 为被查玩家)
  * @param q - 已校验的查询条件
  */
-export function filterGames(games: Game[], q: ParsedMatchQuery): Game[] {
-  return games.filter(g => gameMatches(g, q))
+export function filterGames(games: Game[], q: ParsedMatchQuery, positions: string[] = []): Game[] {
+  return games.filter((game, index) => gameMatches(game, q, positions[index] ?? 'UNKNOWN'))
 }
 
 /**

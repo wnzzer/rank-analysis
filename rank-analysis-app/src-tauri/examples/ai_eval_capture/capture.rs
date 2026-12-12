@@ -329,9 +329,7 @@ mod tests {
 
     // examples/ai_eval_capture/ 往上两级是 src-tauri/、三级是 rank-analysis-app/
     const DETAILS: &str = include_str!("../../tests/fixtures/sgp_details_sample.json");
-    const REG_A: &str = include_str!(
-        "../../../src/services/ai/shared/scoring/__tests__/fixtures/regression-a.json"
-    );
+    const REG_A: &str = include_str!("../../tests/fixtures/match-review/regression-a.json");
 
     /// 假网络：按路径回放；记录调用
     struct MockNet {

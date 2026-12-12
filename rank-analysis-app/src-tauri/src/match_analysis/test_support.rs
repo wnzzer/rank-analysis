@@ -24,6 +24,18 @@ pub(crate) fn merge_shallow(base: &mut Value, overrides: Value) {
     }
 }
 
+pub(crate) static PARITY_SCORING_DATA: std::sync::LazyLock<super::scoring::baseline::ScoringData> =
+    std::sync::LazyLock::new(|| super::scoring::baseline::ScoringData {
+        baseline: serde_json::from_str(include_str!(
+            "../../tests/fixtures/scoring-data-r0/baseline.json"
+        ))
+        .expect("对拍基准可解析"),
+        thresholds: serde_json::from_str(include_str!(
+            "../../tests/fixtures/scoring-data-r0/thresholds.json"
+        ))
+        .expect("对拍阈值可解析"),
+    });
+
 /// 10 人：1-5 蓝方胜、6-10 红方，按上野中下辅（TS `makeScoringGame`）
 pub(crate) fn make_scoring_game() -> Value {
     let participants: Vec<Value> = (1..=10_i64)
@@ -127,12 +139,8 @@ pub(crate) fn make_scoring_timeline() -> SlimTimeline {
 /// 读入库回归局：`'a'` 或 `'b'` → (LCU 对局, 未 remap 的时间线)
 pub(crate) fn regression_fixture(which: char) -> (LcuGame, SlimTimeline) {
     let text = match which {
-        'a' => include_str!(
-            "../../../src/services/ai/shared/scoring/__tests__/fixtures/regression-a.json"
-        ),
-        'b' => include_str!(
-            "../../../src/services/ai/shared/scoring/__tests__/fixtures/regression-b.json"
-        ),
+        'a' => include_str!("../../tests/fixtures/match-review/regression-a.json"),
+        'b' => include_str!("../../tests/fixtures/match-review/regression-b.json"),
         other => panic!("没有回归局 {other}"),
     };
     let v: Value = serde_json::from_str(text).expect("fixture 是合法 JSON");

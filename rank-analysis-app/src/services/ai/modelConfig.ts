@@ -11,7 +11,7 @@
  * ## 用户自己指定的模型
  *
  * 设置页「AI 模型」里每个值都能改，改过的存在配置键 `aiModels` 里（只存改过的）。取值顺序只在 Rust
- * `ai_model`（3c-2 起：`resolveModel` 调命令 `resolve_ai_model`，设置页显示调 `explain_ai_models`）。
+ * `ai_model`（3c-2 起：设置页显示调 `explain_ai_models`）。
  */
 
 import { invoke } from '@tauri-apps/api/core'
@@ -202,33 +202,4 @@ export function prewarmAi(): void {
   loadProvider()
     .then(p => (p === 'claude' ? invoke('prewarm_claude_relay') : undefined))
     .catch(() => {})
-}
-
-/**
- * 解析某场景应使用的模型名（Rust 命令 `resolve_ai_model` 的薄封装；取值顺序见 Rust `ai_model`）
- * @param scene - AI 场景
- * @param fallback - 代码内置值；IPC 失败时直接用它
- * @param opts.sceneOnly - true 时跳过远程的 default：场景配置 > fallback（给「专门挑过模型」的场景用）
- * @returns 选自定义接入点但没填默认模型时为空串（stream.ts 会报「请先填写」）
- * @example
- * ```ts
- * const model = await resolveModel('labelRebuttal', REBUTTAL_MODEL, { sceneOnly: true })
- * ```
- */
-export async function resolveModel(
-  scene: AiScene,
-  fallback: string,
-  opts: { sceneOnly?: boolean } = {}
-): Promise<string> {
-  try {
-    const model = await invoke<unknown>('resolve_ai_model', {
-      scene,
-      fallback,
-      sceneOnly: opts.sceneOnly ?? false
-    })
-    return typeof model === 'string' ? model : fallback
-  } catch {
-    // 非 Tauri 环境 / IPC 失败：绝不阻断 AI 请求
-    return fallback
-  }
 }

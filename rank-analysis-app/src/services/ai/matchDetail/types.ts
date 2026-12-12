@@ -1,14 +1,8 @@
-/**
- * matchDetail 模块的核心类型。
- *
- * AttributionResult 是归因骨架：由 TS 评分模块确定性生成（scoredAttribution.ts），
- * Stage 2 消费它转写为面向用户的 markdown 锐评。
- */
-import type { DeathKind } from '../shared/scoring/deathAttribution'
-import type { ScoreLevel } from './plainScore'
+export type VerdictLabel =
+  'Carry' | '碾压' | '尽力' | '犯罪' | '被爆' | '甩锅' | '被连累' | '缚地灵' | '正常'
 
-export type VerdictLabel = 'Carry' | '尽力' | '犯罪' | '被爆' | '被连累' | '缚地灵' | '正常'
-
+type DeathKind = 'solo' | 'isolated' | 'ganked' | 'fight' | 'collapse' | 'other'
+type ScoreLevel = '大幅落后' | '落后' | '持平' | '领先' | '大幅领先'
 export type MitigatingFactorKind = 'off-role' | 'first-time-champion' | 'team-collapse' | 'targeted'
 
 export interface MitigatingFactor {

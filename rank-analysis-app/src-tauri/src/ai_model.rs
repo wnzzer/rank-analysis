@@ -1,7 +1,6 @@
 //! # AI 场景 → 模型与接入点解析
 //!
 //! TS `services/ai/modelConfig.ts` 的 `pickModel` / `resolveModel` 与 `stream.ts` 的 `resolveTarget` 的 Rust 版。
-//! Rust 内部发起的 AI 请求（AI 复盘）走这里；3c-2 起 TS 的 `pickModel` / `explainModel` 已删除，TS `resolveModel` 是命令 `resolve_ai_model` 的薄封装；取值顺序只在这里。
 //!
 //! 取值顺序（同 TS）：
 //! - 选 Claude 且地区可用：`claudeModels` 场景 > `claudeModels.default` > [`DEFAULT_CLAUDE_MODEL`]（非 `claude-` 名字一律拒绝）

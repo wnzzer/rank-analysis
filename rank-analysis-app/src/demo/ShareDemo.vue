@@ -92,9 +92,9 @@ const SHARE_CARDS: Array<{
     ])
   },
   {
-    title: '被连累（洗冤蓝）',
+    title: '甩锅（洗冤蓝）',
     champ: 'jinx',
-    card: card('被连累', 'jinx', false, '9/9/6', [
+    card: card('甩锅', 'jinx', false, '9/9/6', [
       fact('9 次阵亡，本人责任只算 4 次', '队友先崩 3 次 · 以少打多 2 次'),
       fact('发育大幅领先同位置同英雄'),
       fact('KDA 队内第 3，评分队内第 1')
@@ -162,14 +162,14 @@ const TOASTS: ToastDemo[] = [
     }
   },
   {
-    title: '已揭晓 · 被连累',
+    title: '已揭晓 · 甩锅',
     props: {
       ...t('jinx'),
       state: 'revealed',
       win: false,
       kda: '9/9/6',
       lpText: '-18 LP',
-      label: '被连累',
+      label: '甩锅',
       tone: 'vindicate',
       tagline: '输了，但锅不在我',
       headline: '9 次阵亡，本人责任只算 4 次'
@@ -217,9 +217,9 @@ const TOASTS: ToastDemo[] = [
       win: true,
       kda: '8/3/10',
       lpText: '+17 LP',
-      label: '尽力',
+      label: '碾压',
       tone: 'brag',
-      tagline: '赢了，我出力不少',
+      tagline: '这把对线打穿了',
       headline: 'KDA 队内第 4，评分队内第 1'
     }
   }

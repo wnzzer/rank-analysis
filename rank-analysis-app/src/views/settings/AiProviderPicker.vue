@@ -3,7 +3,7 @@
 
   内置与自定义的地址、密钥、模型在 AiEndpointForm 里配；这里只管选哪一个，以及 Claude 自己的密钥。
   Claude 受 Anthropic 服务地区限制：挂载时经中转按出口 IP 检测，不可用则卡片置灰；
-  已选 Claude 但地区不可用时 resolveModel 会静默回落到内置服务，这里给出提示。
+  已选 Claude 但地区不可用时后端会静默回落到内置服务，这里给出提示。
   选中 Claude 时带流光边框 + 粒子迸发特效（prefers-reduced-motion 下关闭）。
 -->
 <template>

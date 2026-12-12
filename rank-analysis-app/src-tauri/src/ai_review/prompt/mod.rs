@@ -65,9 +65,11 @@ pub(crate) mod fixtures {
     use crate::match_analysis::input::LcuGame;
     use crate::match_analysis::scoring::baseline::ScoringData;
     use crate::match_analysis::test_support::{make_scoring_game, make_scoring_timeline};
-    use crate::match_analysis::{analyze_with_data, from_lcu, Fixes, MatchAnalysis, NameTable};
+    use crate::match_analysis::{
+        analyze_for_comparison, from_lcu, LabelMode, MatchAnalysis, NameTable,
+    };
 
-    /// TS `buildMatchSnapshot(makeScoringGame(), undefined, tl ? makeScoringTimeline() : undefined)` + 评分（`Fixes::NONE`）
+    /// TS `buildMatchSnapshot(makeScoringGame(), undefined, tl ? makeScoringTimeline() : undefined)` + 评分（`LabelMode::Legacy`）
     pub(crate) fn scoring_analysis(with_timeline: bool, data: &ScoringData) -> MatchAnalysis {
         let game: LcuGame =
             serde_json::from_value(make_scoring_game()).expect("makeScoringGame 可解析");
@@ -76,7 +78,7 @@ pub(crate) mod fixtures {
             // 同 TS：时间线已是 LCU participantId，不经 remap
             input.timeline = Some(make_scoring_timeline());
         }
-        analyze_with_data(&input, Fixes::NONE, data)
+        analyze_for_comparison(&input, LabelMode::Legacy, data)
     }
 }
 
@@ -125,17 +127,18 @@ mod tests {
 
     // ═════ 7 份无时间线快照（noTimelineBaseline.spec.ts.snap，逐字） ═════
 
-    const SNAP: &str = include_str!(
-        "../../../../src/services/ai/matchDetail/__tests__/__snapshots__/noTimelineBaseline.spec.ts.snap"
-    );
+    const SNAP: &str =
+        include_str!("../../../tests/fixtures/match-review/noTimelineBaseline.spec.ts.snap");
 
     /// 取 vitest 快照：`exports[\`<名>\`] = \`\n"<内容>"\n\`;`，反转义模板字符串里的 `\\` `\`` `\$`
     fn snap(name: &str) -> String {
+        let normalized = SNAP.replace("\r\n", "\n");
+        let source = normalized.as_str();
         let key = format!("exports[`无时间线 prompt 逐字基线（d4a10c7） > {name}`] = `\n\"");
-        let start = SNAP.find(&key).unwrap_or_else(|| panic!("快照缺 {name}")) + key.len();
-        let end = start + SNAP[start..].find("\"\n`;").expect("快照结尾");
+        let start = source.find(&key).unwrap_or_else(|| panic!("快照缺 {name}")) + key.len();
+        let end = start + source[start..].find("\"\n`;").expect("快照结尾");
         let mut out = String::new();
-        let mut chars = SNAP[start..end].chars();
+        let mut chars = source[start..end].chars();
         while let Some(c) = chars.next() {
             if c == '\\' {
                 if let Some(n) = chars.next() {
@@ -467,16 +470,16 @@ mod tests {
             "蓝方运营优势滚雪球",
             "测试玩家",
             "## 一句话定论",
-            "## 谁尽力了",
+            "## 谁打得好",
             "## 谁要背锅",
             "## 谁被打爆",
             "## 关键证据",
             "辱骂",
             "地域黑",
             "人身攻击",
-            "尽力 →「谁尽力了」",
+            "尽力 →「谁打得好」",
             "犯罪/缚地灵 →「谁要背锅」",
-            "被爆/被连累 →「谁被打爆 / 被连累」",
+            "被爆/甩锅 →「谁被打爆 / 甩锅」",
             "只能出现在自己 label 对应的那一个章节",
             "只能照抄【玩家名册】",
             "数据性比较",
@@ -793,7 +796,7 @@ mod tests {
         let m = mat(&an.snapshot, None, &p);
         let o = overview::build_overview_prompt(&a, &m, &[]);
         assert!(o.contains("  短板：对线大幅落后（14 分钟对位经济落后 1209）"));
-        assert!(o.contains("被连累玩家在惋惜之外必须点出"));
+        assert!(o.contains("甩锅玩家在惋惜之外必须点出"));
         let pr = player::build_player_prompt(&a, &m, pid, &[], None);
         assert!(pr.contains("  短板：对线大幅落后（14 分钟对位经济落后 1209）"));
         assert!(pr.contains("label 为被连累时「责任归因」与「改进建议」必须点出"));

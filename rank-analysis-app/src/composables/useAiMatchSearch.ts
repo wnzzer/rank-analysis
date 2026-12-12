@@ -62,6 +62,7 @@ export function useAiMatchSearch(): {
 
   /** 拉取到的原始对局(筛选前),供删 chip 后本地重筛 */
   let rawGames: Game[] = []
+  let positions: string[] = []
 
   const queueName = (id: number): string =>
     modeOptions.value.find(m => m.value === id)?.label ?? `队列${id}`
@@ -80,7 +81,7 @@ export function useAiMatchSearch(): {
       results.value = games
     } else {
       encounterStats.value = null
-      results.value = filterGames(rawGames, q)
+      results.value = filterGames(rawGames, q, positions)
     }
   }
 
@@ -108,6 +109,10 @@ export function useAiMatchSearch(): {
       const fetched = await fetchGamesForQuery(query.value, p => {
         progress.value = p
       })
+      positions =
+        query.value.selfPositions.length && fetched.games.length
+          ? await invoke<string[]>('infer_positions', { games: fetched.games })
+          : []
       rawGames = fetched.games
       meta.value = {
         source: fetched.source,

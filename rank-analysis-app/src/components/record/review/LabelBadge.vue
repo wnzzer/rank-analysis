@@ -1,11 +1,12 @@
 <template>
-  <span class="review-label" :class="`review-label--${tone}`">{{ label }}</span>
+  <span class="review-label" :class="`review-label--${tone}`">{{
+    label === '被连累' ? '甩锅' : label
+  }}</span>
 </template>
 
 <script setup lang="ts">
 /**
  * 评分标签徽章。配色与 AI 锐评章节一致（styles/ai-report.css）：
- * Carry = 金色（谁尽力了，排第一），尽力 = 胜利绿（谁尽力了），被连累/被爆 = 琥珀（谁被打爆/被连累），犯罪/缚地灵 = 失败红（谁要背锅），
  * 正常 = 中性灰。
  * @property label - 评分标签
  */
@@ -17,6 +18,8 @@ const props = defineProps<{ label: VerdictLabel }>()
 /** 标签 → 色调 */
 const TONE: Record<VerdictLabel, 'carry' | 'good' | 'warn' | 'bad' | 'neutral'> = {
   Carry: 'carry',
+  碾压: 'carry',
+  甩锅: 'warn',
   尽力: 'good',
   被连累: 'warn',
   被爆: 'warn',

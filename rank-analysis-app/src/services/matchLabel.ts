@@ -6,9 +6,7 @@
  * 上传内容只含对局标识、所选玩家的位置与英雄、模型快照，不含 puuid / 召唤师名。
  */
 import { invoke } from '@tauri-apps/api/core'
-import { getVersion } from '@tauri-apps/api/app'
 import type { PlayerView } from '@renderer/services/ai/review/buildReviewModel'
-import { BASELINE } from '@renderer/services/ai/shared/scoring/data'
 
 /** 同意分享的配置键：未设置 = 未决定（首次提交时询问） */
 export const MATCH_LABEL_SHARE_KEY = 'matchLabelShare'
@@ -107,14 +105,10 @@ export function modelPicks(players: PlayerView[]): {
   keyPid: number | null
   blamePid: number | null
 } {
-  const best = players.reduce<PlayerView | null>(
-    (acc, p) => (acc === null || p.total > acc.total ? p : acc),
-    null
-  )
-  const worstLoser = players
-    .filter(p => !p.win)
-    .reduce<PlayerView | null>((acc, p) => (acc === null || p.total < acc.total ? p : acc), null)
-  return { keyPid: best?.participantId ?? null, blamePid: worstLoser?.participantId ?? null }
+  const picks = players[0]?.modelPicks
+  const present = (id: number | null | undefined) =>
+    players.some(player => player.participantId === id) ? (id ?? null) : null
+  return { keyPid: present(picks?.keyPid), blamePid: present(picks?.blamePid) }
 }
 
 /** 提交时的模型快照 */
@@ -191,14 +185,8 @@ export function compareSummary(
  * 模型版本号：基准构建时间 + 应用版本，随标注一起保存，便于之后按版本回看。
  * @returns 形如「基准构建时间@应用版本」；非 Tauri 环境（单测 / 浏览器预览）应用版本为 unknown
  */
-export async function currentModelVersion(): Promise<string> {
-  let app = 'unknown'
-  try {
-    app = await getVersion()
-  } catch {
-    // 非 Tauri 环境拿不到版本号
-  }
-  return `${BASELINE.meta.builtAt}@${app}`
+export function currentModelVersion(): Promise<string> {
+  return invoke('review_model_version')
 }
 
 /**

@@ -23,7 +23,7 @@ use rank_analysis_lib::match_analysis::{analyze, from_lcu, NameTable};
 use serde_json::Value;
 
 const USAGE: &str = "用法：baseline_diagnose [--eval-dir <dir>] [--report <path>]";
-const REGRESSION_DIR: &str = "../src/services/ai/shared/scoring/__tests__/fixtures";
+const REGRESSION_DIR: &str = "tests/fixtures/match-review";
 const DEFAULT_EVAL_DIR: &str = "../scripts/ai-eval/fixtures";
 const DEFAULT_REPORT: &str = "../../.superpowers/sdd/calibration-report.md";
 /// eval 夹具里额外诊断的两局排位（一负一胜，同 TS `EXTRA_GAMES`）；只用来找文件，不进报告

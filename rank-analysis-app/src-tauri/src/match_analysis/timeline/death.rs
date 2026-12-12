@@ -3,7 +3,6 @@
 //! 每次英雄阵亡一张：时间、区域、击杀者、伤害来源、最近队友距离（帧插值，约值）、
 //! 之后 60 秒内己方丢失的资源 / 建筑、送出的终结赏金。
 //! `nearest_ally_distance` / `losses_after_death` / `gains_after_death` 也是 P3 阵亡归责的依赖。
-//! P2-F2（P3 落地）：`input.fixes.p2_f2` 打开时「最近队友」只看未倒队友并写出先倒人数（见 [`ally_text_p2_f2`]）。
 
 use std::collections::HashMap;
 
@@ -123,11 +122,7 @@ pub fn build_death_cards(input: &CardInput) -> Vec<CardDraft> {
     let by_id: HashMap<i64, &RosterPlayer> = roster.iter().map(|r| (r.participant_id, r)).collect();
     let mut out = Vec::new();
     // P2-F2：估算阵亡区间每局只算一次
-    let intervals = if input.fixes.p2_f2 {
-        dead_intervals(tl)
-    } else {
-        Vec::new()
-    };
+    let intervals = dead_intervals(tl);
 
     for e in &tl.events {
         let SlimEvent::ChampionKill {
@@ -190,16 +185,9 @@ pub fn build_death_cards(input: &CardInput) -> Vec<CardDraft> {
             sources.join("、")
         };
 
-        let ally_text = if input.fixes.p2_f2 {
-            ally_text_p2_f2(&ally_proximity(
-                tl, roster, victim, *x, *y, *timestamp, &intervals,
-            ))
-        } else {
-            match nearest_ally_distance(tl, roster, victim, *x, *y, *timestamp) {
-                None => "队友位置未知".to_string(),
-                Some(n) => format!("最近队友约 {} 码", hundred_yards(n)),
-            }
-        };
+        let ally_text = ally_text_p2_f2(&ally_proximity(
+            tl, roster, victim, *x, *y, *timestamp, &intervals,
+        ));
 
         let losses = losses_after_death(tl, victim.team_id, *timestamp);
         let joined_losses = losses.join("、");
@@ -492,7 +480,6 @@ mod tests {
     }
 
     // ═════ P2-F2：最近存活队友 ═════
-    use crate::match_analysis::Fixes;
 
     fn champ_kill(timestamp: i64, victim_id: i64, killer_id: i64, x: i64, y: i64) -> SlimEvent {
         SlimEvent::ChampionKill {
@@ -509,8 +496,8 @@ mod tests {
     }
 
     /// 3 号（中单）在 (7000,7000) 阵亡；2 号 2 秒前死在旁边，4 号活着在 1000 码外
-    fn downed_teammate_cards(fixes: Fixes) -> Vec<CardDraft> {
-        let mut i = input(timeline(
+    fn downed_teammate_cards() -> Vec<CardDraft> {
+        let i = input(timeline(
             vec![frame(
                 1_200_000,
                 vec![at(2, 7000, 7000), at(3, 7000, 7000), at(4, 8000, 7000)],
@@ -520,13 +507,12 @@ mod tests {
                 champ_kill(1_200_000, 3, 8, 7000, 7000),
             ],
         ));
-        i.fixes = fixes;
         build_death_cards(&i)
     }
 
     #[test]
     fn should_skip_downed_teammates_and_count_them_under_p2_f2() {
-        let cards = downed_teammate_cards(Fixes::ALL);
+        let cards = downed_teammate_cards();
         let mid = cards.iter().find(|c| c.subjects[0] == 3).unwrap();
         assert!(
             mid.text
@@ -534,19 +520,13 @@ mod tests {
             "{}",
             mid.text
         );
-        // 修复关闭：与 TS 相同，2 号虽已倒仍算最近队友（0 码）
-        let pure = downed_teammate_cards(Fixes::NONE);
-        let mid = pure.iter().find(|c| c.subjects[0] == 3).unwrap();
-        assert!(mid.text.contains("｜最近队友约 0 码｜"), "{}", mid.text);
     }
 
     #[test]
     fn should_keep_old_text_when_nobody_is_down_under_p2_f2() {
-        let cards = downed_teammate_cards(Fixes::ALL);
+        let cards = downed_teammate_cards();
         let first = cards.iter().find(|c| c.subjects[0] == 2).unwrap();
-        let pure = downed_teammate_cards(Fixes::NONE);
-        let first_pure = pure.iter().find(|c| c.subjects[0] == 2).unwrap();
-        assert_eq!(first.text, first_pure.text);
+        assert!(first.text.contains("最近队友约 0 码"));
     }
 
     #[test]

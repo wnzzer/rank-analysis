@@ -15,6 +15,7 @@ function p(
 ): PlayerView {
   return {
     participantId,
+    modelPicks: { keyPid: 1, blamePid: 10 },
     teamId: win ? 100 : 200,
     side: win ? 'blue' : 'red',
     name: '',

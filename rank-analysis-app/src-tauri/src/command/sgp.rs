@@ -84,8 +84,7 @@ pub async fn get_sgp_match_history_by_name(
 ///
 /// # 错误
 /// 任何失败都返回字符串错误；前端据此降级为无时间线复盘。
-#[tauri::command]
-pub async fn get_match_timeline(
+pub(crate) async fn get_match_timeline(
     platform_id: String,
     game_id: i64,
 ) -> Result<crate::lcu::api::timeline::SlimTimeline, String> {
