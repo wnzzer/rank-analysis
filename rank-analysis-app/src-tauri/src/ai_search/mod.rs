@@ -198,7 +198,11 @@ pub async fn parse_match_query_with(
     let raw = extract_json(&content).ok_or_else(|| PARSE_NOT_JSON.to_string())?;
     let mut q = validate_parsed_query(&raw, &champion_ids, &queue_ids);
     apply_clamps(&mut q, &text, &today);
-    cache.put(key, q.clone());
+    // 英雄清单还没加载（资源未就绪）时提示词里没有英雄、英雄 id 全被滤掉，
+    // 这种降级结果不缓存，免得当天一直命中残缺结果
+    if !champion_ids.is_empty() {
+        cache.put(key, q.clone());
+    }
     Ok(q)
 }
 
@@ -230,6 +234,8 @@ mod tests {
         /// (system, user, json)
         calls: Mutex<Vec<(String, String, bool)>>,
         model_calls: Mutex<Vec<(String, String, bool)>>,
+        /// 模拟英雄清单未加载
+        no_champions: bool,
     }
 
     fn fake(outputs: Vec<Result<String, AiError>>) -> Fake {
@@ -243,6 +249,7 @@ mod tests {
             }),
             calls: Mutex::new(vec![]),
             model_calls: Mutex::new(vec![]),
+            no_champions: false,
         }
     }
 
@@ -251,6 +258,9 @@ mod tests {
             "2026-09-01".into()
         }
         fn champions(&self) -> Vec<ChampionEntry> {
+            if self.no_champions {
+                return vec![];
+            }
             vec![
                 ChampionEntry {
                     value: 51,
@@ -356,6 +366,35 @@ mod tests {
             parse("x", &b, &QueryCache::default()).await,
             Err("网络错误".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn ai_failure_is_not_cached() {
+        let cache = QueryCache::default();
+        let b = fake(vec![Err(AiError::Failed("网络错误".into()))]);
+        assert!(parse("x", &b, &cache).await.is_err());
+        assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn result_is_not_cached_when_champions_not_loaded() {
+        let cache = QueryCache::default();
+        let mut b = fake(vec![ok(json!({})), ok(json!({}))]);
+        b.no_champions = true;
+        assert!(parse("x", &b, &cache).await.is_ok());
+        assert!(cache.is_empty());
+        assert!(parse("x", &b, &cache).await.is_ok());
+        assert_eq!(b.calls.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn clear_normalizes_full_width_like_parse() {
+        let cache = QueryCache::default();
+        let b = fake(vec![ok(json!({}))]);
+        assert!(parse("ＡＤ赢", &b, &cache).await.is_ok());
+        assert!(!cache.is_empty());
+        clear_match_query_cache_with("　AD赢 ", &b, &cache);
+        assert!(cache.is_empty());
     }
 
     #[tokio::test]
