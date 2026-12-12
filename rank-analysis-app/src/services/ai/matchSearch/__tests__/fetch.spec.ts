@@ -4,7 +4,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
 
 import { invoke } from '@tauri-apps/api/core'
 import type { Game } from '@renderer/types/domain/match'
-import { emptyQuery } from '../schema'
+import { emptyQuery } from '../types'
 import { fetchGamesForQuery, PAGE_SIZE, MAX_GAMES_WITH_RANGE, MAX_GAMES_NO_RANGE } from '../fetch'
 
 const mockInvoke = invoke as ReturnType<typeof vi.fn>

@@ -1,7 +1,7 @@
 //! # 对局搜索对拍（3c-2）
 //!
-//! 输入由 [`synthetic_inputs`] 构造（`examples/ai_search_parity -- --emit-inputs` 写出），TS 生成器
-//! `scripts/parity/aiSearchGolden.eval.ts` 走生产入口 `parseMatchQuery` 出黄金；TS 删除后生成器随之删除，
+//! 输入由 [`synthetic_inputs`] 构造（`examples/ai_search_parity -- --emit-inputs` 写出），原 TS 生成器
+//! `scripts/parity/aiSearchGolden.eval.ts` 走生产入口 `parseMatchQuery` 出黄金；TS 解析已删除（3c-2 Task 8），生成器随之删除，
 //! 黄金冻结为回归基线。比对没有登记表、没有容差：提示词逐字节，查询条件严格 JSON，错误文本逐字。只有合成数据。
 
 use std::collections::BTreeSet;

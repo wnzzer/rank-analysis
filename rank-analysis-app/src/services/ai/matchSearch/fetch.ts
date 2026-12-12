@@ -57,7 +57,8 @@ export async function fetchGamesForQuery(
   }
   const selfName = `${me.gameName}#${me.tagLine}`
   const maxGames = q.timeRange.from ? MAX_GAMES_WITH_RANGE : MAX_GAMES_NO_RANGE
-  const fromTs = q.timeRange.from ? new Date(`${q.timeRange.from}T00:00:00.000Z`).getTime() : null
+  // 时间下限按本地 00:00 解释(与 filter.ts、Rust 侧「本地今天」一致)
+  const fromTs = q.timeRange.from ? new Date(`${q.timeRange.from}T00:00:00`).getTime() : null
 
   try {
     const games = await fetchViaSgp(selfName, maxGames, fromTs, onProgress)

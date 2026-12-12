@@ -1,12 +1,13 @@
 /**
  * AI 搜战绩的编排状态机(Record 页 AiSearchResults 使用)
  *
- * run(text) 驱动:parsing(qwen 解析)→ fetching(SGP 分页拉取)→ done。
- * 拉到的原始对局保留在内存,删 chip 只做本地重筛,不重打模型/网络。
+ * run(text) 驱动:parsing(Rust `parse_match_query`:提示词、模型、校验、钳制与缓存都在 Rust)
+ * → fetching(SGP 分页拉取)→ done。拉到的原始对局保留在内存,删 chip 只做本地重筛,不重打模型/网络。
+ * retry(text) 先清 Rust 侧该句的解析缓存再重跑。
  */
 
 import { computed, ref, type ComputedRef, type Ref } from 'vue'
-import { parseMatchQuery } from '@renderer/services/ai/matchSearch/parse'
+import { invoke } from '@tauri-apps/api/core'
 import { fetchGamesForQuery, type FetchProgress } from '@renderer/services/ai/matchSearch/fetch'
 import { filterGames, countEncounters } from '@renderer/services/ai/matchSearch/filter'
 import { queryToChips, removeChipFromQuery } from '@renderer/services/ai/matchSearch/chips'
@@ -28,6 +29,16 @@ export interface AiSearchMeta {
   searchedCount: number
 }
 
+/** Rust `parse_match_query`:同一天同一句(标准化后)命中进程内缓存;失败 reject 中文可展示信息 */
+function parseMatchQuery(text: string): Promise<ParsedMatchQuery> {
+  return invoke<ParsedMatchQuery>('parse_match_query', { text })
+}
+
+/** 失败值转可展示文本(Rust 命令 reject 的是字符串) */
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
 export function useAiMatchSearch(): {
   phase: Ref<AiSearchPhase>
   error: Ref<string>
@@ -38,6 +49,7 @@ export function useAiMatchSearch(): {
   encounterStats: Ref<EncounterStats | null>
   meta: Ref<AiSearchMeta | null>
   run(text: string): Promise<void>
+  retry(text: string): Promise<void>
   removeChip(key: string): void
 } {
   const phase = ref<AiSearchPhase>('idle')
@@ -86,7 +98,7 @@ export function useAiMatchSearch(): {
       const [parsed] = await Promise.all([parseMatchQuery(text), loadChampionNames()])
       query.value = parsed
     } catch (e) {
-      error.value = e instanceof Error ? e.message : String(e)
+      error.value = errorText(e)
       phase.value = 'error'
       return
     }
@@ -103,13 +115,23 @@ export function useAiMatchSearch(): {
         searchedCount: fetched.games.length
       }
     } catch (e) {
-      error.value = e instanceof Error ? e.message : String(e)
+      error.value = errorText(e)
       phase.value = 'error'
       return
     }
 
     applyFilter()
     phase.value = 'done'
+  }
+
+  /** 错误页「重试」:清掉 Rust 侧这句的解析缓存(拉取失败时缓存里是上次的条件)再跑 */
+  async function retry(text: string): Promise<void> {
+    try {
+      await invoke('clear_match_query_cache', { text })
+    } catch {
+      // 清缓存失败不阻断重试:最多命中同一份已校验的条件
+    }
+    await run(text)
   }
 
   function removeChip(key: string): void {
@@ -128,6 +150,7 @@ export function useAiMatchSearch(): {
     encounterStats,
     meta,
     run,
+    retry,
     removeChip
   }
 }

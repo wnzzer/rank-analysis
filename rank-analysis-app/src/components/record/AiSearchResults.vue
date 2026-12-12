@@ -95,14 +95,23 @@ import { useRecordAssets } from '@renderer/composables/useRecordAssets'
 import { recordAssetsKey } from '@renderer/composables/recordAssetsKey'
 import { useAiMatchSearch } from '@renderer/composables/useAiMatchSearch'
 import { initModeOptions } from '@renderer/composables/useGameModes'
-import { clearParseCache } from '@renderer/services/ai/matchSearch/parse'
 import { firstQueryValue } from '@renderer/utils/navigation'
 
 const route = useRoute()
 const queryText = computed(() => firstQueryValue(route.query.aiq))
 
-const { phase, error, progress, chips, results, encounterStats, meta, run, removeChip } =
-  useAiMatchSearch()
+const {
+  phase,
+  error,
+  progress,
+  chips,
+  results,
+  encounterStats,
+  meta,
+  run,
+  retry: retryRun,
+  removeChip
+} = useAiMatchSearch()
 
 // 与 MatchHistory 相同的父级资产预载模式
 const recordAssets = useRecordAssets()
@@ -136,10 +145,9 @@ const metaLineCn = computed(() => {
   return `已在${scope}中搜索,命中 ${results.value.length} 局${truncated}`
 })
 
-/** 错误重试:清掉这句的解析缓存(坏缓存会让重试原地失败)再跑一遍 */
+/** 错误重试:先清 Rust 侧这句的解析缓存再跑一遍 */
 function retry(): void {
-  clearParseCache(queryText.value)
-  if (queryText.value) run(queryText.value)
+  if (queryText.value) void retryRun(queryText.value)
 }
 
 // aiq 变化(新搜索)即重跑;initModeOptions 为 chips 的队列名兜底

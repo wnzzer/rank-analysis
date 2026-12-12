@@ -1,7 +1,7 @@
 /**
  * AI 自然语言搜战绩:结构化查询模型(issue #157)
  *
- * 模型只负责把自然语言解析成本文件的 `ParsedMatchQuery`,
+ * 模型(Rust `parse_match_query`)只负责把自然语言解析成本文件的 `ParsedMatchQuery`,
  * 所有筛选/统计由本地纯函数完成,不信任模型的数字结论。
  */
 
@@ -43,4 +43,20 @@ export interface QueryChip {
   key: string
   /** 人类可读文案,如 `我用: 皮城女警` */
   label: string
+}
+
+/** 全空查询:不筛任何维度(与 Rust `ai_search::schema::empty_query` 同形状;本地过滤 / chips 与测试用) */
+export function emptyQuery(): ParsedMatchQuery {
+  return {
+    timeRange: { from: null, to: null },
+    selfChampionIds: [],
+    allyChampionIds: [],
+    enemyChampionIds: [],
+    myTeamChampionIds: [],
+    result: 'any',
+    queueIds: [],
+    playerNames: [],
+    selfPositions: [],
+    intent: 'list'
+  }
 }
