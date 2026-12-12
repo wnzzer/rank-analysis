@@ -165,6 +165,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             command::ai_game::analyze_game_ai,
             command::ai_search::parse_match_query,
             command::ai_search::clear_match_query_cache,
+            command::ai_tags::suggest_tags,
+            command::ai_tags::mark_tag_suggestion_adopted,
             command::ai::get_ai_config,
             command::ai::check_claude_region,
             command::ai::prewarm_claude_relay,
