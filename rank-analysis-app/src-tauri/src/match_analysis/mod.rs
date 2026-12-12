@@ -11,16 +11,13 @@
 //! - `timeline`：时间线事实卡片、队伍上下文、阵亡归责与时间线指标（入口 `build_snapshot_timeline`）
 //! - `scoring`：评分（指标、阵亡归责、分项、基准、标签、打分主流程）；最终入口 [`analyze`]
 //! - `baseline_build`：国服大盘基准的构建侧（子项目 3a，只被 examples 用）
-//! - `parity`：与 TS 黄金输出对拍、预期差异登记表
 //!
-//! 本模块暂无调用方（子项目 2 才接 command），线上行为不变。
 
 pub mod baseline_build;
 pub mod input;
 pub mod js;
 pub mod lane_facts;
 pub mod mode;
-pub mod parity;
 pub mod position;
 pub mod scoring;
 pub mod snapshot;
@@ -29,7 +26,7 @@ pub mod timeline;
 pub use input::{from_lcu, from_sgp, MatchInput, NameTable};
 pub use scoring::score::PlayerScore;
 pub use snapshot::{build_snapshot, MatchSnapshot};
-pub use timeline::{build_snapshot_timeline, build_snapshot_timeline_with, SnapshotTimeline};
+pub use timeline::{build_snapshot_timeline, SnapshotTimeline};
 
 use serde::{Deserialize, Serialize};
 
@@ -47,30 +44,10 @@ pub struct MatchAnalysis {
     pub scores: Vec<PlayerScore>,
 }
 
-/// 经登记表落地、需要分阶段对拍的行为修复开关（P3 起，登记见 `parity::STAGED_FIXES`）。
-///
-/// 生产路径默认 [`Fixes::ALL`]（[`analyze`] 与各模块不带 `_with` 的入口）；例外：AI 复盘用
-/// `ai_review::AI_REVIEW_FIXES`（= [`Fixes::NONE`]），与仍由 TS 计算的复盘页标签一致，子项目 2 切评分时改为 `ALL`。
-/// 其余关掉某项的用法只给 `parity` 的分阶段对拍与 `examples/label_agreement` 的修复前后复测用。子项目 2 删除对拍时一并删除这些开关（把 `ALL` 的分支内联）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Fixes {
-    /// P3-L1 新标签体系（`scoring::labels::decide_label_p3`）
-    pub p3_l1: bool,
-    /// P2-F2 死亡卡「最近队友」只看未倒队友并写出先倒人数（`timeline::respawn`、死亡卡；阵亡归责不看此开关）
-    pub p2_f2: bool,
-}
-
-impl Fixes {
-    /// 全部修复打开（生产）
-    pub const ALL: Fixes = Fixes {
-        p3_l1: true,
-        p2_f2: true,
-    };
-    /// 全部关闭：评分层逐字段等于 TS（P3a 纯移植）
-    pub const NONE: Fixes = Fixes {
-        p3_l1: false,
-        p2_f2: false,
-    };
+pub enum LabelMode {
+    Current,
+    Legacy,
 }
 
 /// 子项目 1 的对外入口：中立输入 → 快照 + 时间线段 + 打分（入库基准与阈值），全部修复打开。
@@ -85,19 +62,21 @@ impl Fixes {
 /// assert_eq!(a.scores.len(), a.snapshot.players.len());
 /// ```
 pub fn analyze(input: &MatchInput) -> MatchAnalysis {
-    analyze_with(input, Fixes::ALL)
+    analyze_with_data(input, &DEFAULT_SCORING_DATA)
 }
 
-/// 同 [`analyze`]，修复开关由调用方给（对拍 / 复测专用）
-pub fn analyze_with(input: &MatchInput, fixes: Fixes) -> MatchAnalysis {
-    analyze_with_data(input, fixes, &DEFAULT_SCORING_DATA)
+pub fn analyze_with_data(input: &MatchInput, data: &ScoringData) -> MatchAnalysis {
+    analyze_for_comparison(input, LabelMode::Current, data)
 }
 
-/// 同 [`analyze_with`]，打分数据也由调用方给（基准复测：`label_agreement --scoring-data`）
-pub fn analyze_with_data(input: &MatchInput, fixes: Fixes, data: &ScoringData) -> MatchAnalysis {
+pub fn analyze_for_comparison(
+    input: &MatchInput,
+    labels: LabelMode,
+    data: &ScoringData,
+) -> MatchAnalysis {
     let snapshot = build_snapshot(input);
-    let timeline = build_snapshot_timeline_with(input, &snapshot, fixes);
-    let scores = score_snapshot_with(&snapshot, timeline.as_ref(), data, fixes);
+    let timeline = build_snapshot_timeline(input, &snapshot);
+    let scores = score_snapshot_with(&snapshot, timeline.as_ref(), data, labels);
     MatchAnalysis {
         snapshot,
         timeline,
@@ -166,10 +145,10 @@ mod tests {
     fn should_analyze_with_given_scoring_data() {
         let input = regression_input(true);
         assert_eq!(
-            analyze_with_data(&input, Fixes::ALL, &DEFAULT_SCORING_DATA),
+            analyze_with_data(&input, &DEFAULT_SCORING_DATA),
             analyze(&input)
         );
-        let empty = analyze_with_data(&input, Fixes::ALL, &ScoringData::default());
+        let empty = analyze_with_data(&input, &ScoringData::default());
         assert_eq!(empty.snapshot, analyze(&input).snapshot);
         assert_ne!(empty.scores, analyze(&input).scores, "换打分数据应改变分数");
     }

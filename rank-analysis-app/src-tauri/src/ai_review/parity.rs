@@ -14,13 +14,13 @@ use super::grounding::{clean_report, extract_numbers, CleanContext};
 use super::prompt::attribution::build_scored_attribution;
 use super::prompt::profile::RecentProfile;
 use super::prompt::{build_user_prompt, PromptMaterial, STAGE2_SYSTEM_PROMPT};
-use super::AI_REVIEW_FIXES;
+
 use crate::ai_review::grounding::misattribution::build_entity_facts;
 use crate::lcu::api::timeline::SlimTimeline;
 use crate::match_analysis::input::LcuGame;
 use crate::match_analysis::scoring::baseline::DEFAULT_SCORING_DATA;
 use crate::match_analysis::timeline::{visible_cards, ReviewMode, TimelineCard};
-use crate::match_analysis::{analyze_with, from_lcu, NameTable};
+use crate::match_analysis::{analyze, from_lcu, NameTable};
 
 /// 黄金格式版本（与生成器 `VERSION` 同步）
 pub const GOLDEN_VERSION: u64 = 1;
@@ -109,7 +109,7 @@ pub fn check_prompt_golden(g: &Value) -> Result<Vec<String>, String> {
         &NameTable::new(champions),
         game.queried_puuid(),
     );
-    let an = analyze_with(&inp, AI_REVIEW_FIXES);
+    let an = analyze(&inp);
     let att = build_scored_attribution(&an, &DEFAULT_SCORING_DATA);
     let mut profiles: HashMap<i64, RecentProfile> = HashMap::new();
     for p in &inp.players {

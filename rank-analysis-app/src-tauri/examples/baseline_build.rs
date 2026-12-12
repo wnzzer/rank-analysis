@@ -127,7 +127,7 @@ fn execute(args: &[String]) -> Result<(), Failure> {
     let corpus = load_corpus(&a.raw, a.input, &LoadOptions::default()).map_err(Failure::Io)?;
     println!("{}", corpus.stats.describe());
     let built_at = now_iso();
-    let out = build_all(&corpus.games, a.input.fixes(), &built_at);
+    let out = build_all(&corpus.games, a.input.labels(), &built_at);
     drop(corpus);
     println!("{}", out.summary_line());
     let errors = gate_errors(&out);

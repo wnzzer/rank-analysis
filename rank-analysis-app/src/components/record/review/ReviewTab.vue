@@ -120,7 +120,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { NSkeleton } from 'naive-ui'
 import type { Game } from '@renderer/types/domain/match'
 import { useMatchAIAnalysis } from '@renderer/composables/useMatchAIAnalysis'
-import { useReviewModel } from '@renderer/composables/useReviewModel'
+import { reviewIdentity, useReviewModel } from '@renderer/composables/useReviewModel'
 import { REMAKE_MAX_SECONDS } from '@renderer/services/ai/matchDetail'
 import type { PlayerView } from '@renderer/services/ai/review/buildReviewModel'
 import AiCommentary from './AiCommentary.vue'
@@ -175,7 +175,7 @@ const winnerText = computed(() => {
 
 // 换对局：清空联动状态，作废旧点评并自动生成整局点评
 watch(
-  () => props.game.gameId,
+  () => reviewIdentity(props.game),
   () => {
     selectedPid.value = null
     hoverDeath.value = null

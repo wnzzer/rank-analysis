@@ -342,12 +342,8 @@ mod tests {
     use super::*;
 
     // src/ai_review/eval/ 往上四级是 rank-analysis-app/
-    const REG_A: &str = include_str!(
-        "../../../../src/services/ai/shared/scoring/__tests__/fixtures/regression-a.json"
-    );
-    const REG_B: &str = include_str!(
-        "../../../../src/services/ai/shared/scoring/__tests__/fixtures/regression-b.json"
-    );
+    const REG_A: &str = include_str!("../../../tests/fixtures/match-review/regression-a.json");
+    const REG_B: &str = include_str!("../../../tests/fixtures/match-review/regression-b.json");
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("aie-corpus-{tag}-{}", std::process::id()));

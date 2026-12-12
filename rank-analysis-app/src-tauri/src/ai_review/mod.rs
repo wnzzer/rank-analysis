@@ -16,10 +16,6 @@ pub mod io;
 pub mod parity;
 pub mod prompt;
 
-use crate::match_analysis::Fixes;
-
-/// AI 复盘的评分修复开关：本期 `NONE`（与 TS 复盘页同口径，计划决定 1）；子项目 2 切评分时改为 `ALL`
-pub const AI_REVIEW_FIXES: Fixes = Fixes::NONE;
 use std::collections::HashMap;
 
 use futures::future::BoxFuture;
@@ -178,9 +174,19 @@ pub trait ReviewBackend: Send + Sync {
     fn cache_write(&self, key: &str, markdown: &str);
 }
 
-/// 缓存键（同 TS：`ai_match_detail_stage2_{gameId}_{kind}[_p{pid}][_tl]_{model}`）
-pub fn cache_key(
-    game_id: i64,
+fn cache_scope(game: &LcuGame) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut scope = DefaultHasher::new();
+    game.platform_id.hash(&mut scope);
+    game.queried_puuid()
+        .map(str::to_owned)
+        .unwrap_or_else(|| game.current_player_key())
+        .hash(&mut scope);
+    format!("{}_{:016x}", game.game_id, scope.finish())
+}
+
+fn cache_key(
+    scope: String,
     mode_kind: &str,
     participant_id: Option<i64>,
     has_timeline: bool,
@@ -188,7 +194,7 @@ pub fn cache_key(
 ) -> String {
     let p = participant_id.map(|p| format!("_p{p}")).unwrap_or_default();
     let tl = if has_timeline { "_tl" } else { "" };
-    format!("ai_match_detail_stage2_{game_id}_{mode_kind}{p}{tl}_{model}")
+    format!("ai_match_detail_stage3_{scope}_{mode_kind}{p}{tl}_{model}")
 }
 
 fn mode_kind_str(kind: ModeKind) -> &'static str {
@@ -284,7 +290,7 @@ async fn run_review_with_data(
     }
 
     let input = from_lcu(&game, slim.as_ref(), &names, game.queried_puuid());
-    let analysis = analyze_with_data(&input, AI_REVIEW_FIXES, data);
+    let analysis = analyze_with_data(&input, data);
     if analysis.snapshot.players.is_empty() {
         if cancel.is_cancelled() {
             return;
@@ -387,7 +393,7 @@ async fn run_review_with_data(
         return;
     }
     let key = cache_key(
-        analysis.snapshot.game_id,
+        cache_scope(&game),
         mode_kind_str(analysis.snapshot.mode_context.kind),
         if is_player { req.participant_id } else { None },
         analysis.timeline.is_some(),
@@ -453,9 +459,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    const FIXTURE: &str = include_str!(
-        "../../../src/services/ai/shared/scoring/__tests__/fixtures/regression-a.json"
-    );
+    const FIXTURE: &str = include_str!("../../tests/fixtures/match-review/regression-a.json");
 
     fn fixture() -> (serde_json::Value, SlimTimeline) {
         let v: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
@@ -629,7 +633,7 @@ mod tests {
     const OUT: &[&str] = &[
         "## 一句话定论\n蓝方赢了。",
         "凭空 98765 伤害。\n",
-        "## 谁尽力了\n- 无",
+        "## 谁打得好\n- 无",
     ];
 
     #[tokio::test]
@@ -663,7 +667,7 @@ mod tests {
     #[tokio::test]
     async fn overview_live_streams_cleaned_content_and_writes_raw_cache() {
         let (game, slim) = fixture();
-        let game_id = game["gameId"].as_i64().unwrap();
+        let game_id = cache_scope(&serde_json::from_value(game.clone()).unwrap());
         let b = Fake::new(Some(slim), TimelineStatus::Ok, OUT);
         let events = run(
             &request(game, ReviewModeArg::Overview, None),
@@ -719,7 +723,7 @@ mod tests {
     #[tokio::test]
     async fn player_mode_uses_own_cache_key_and_subject() {
         let (game, slim) = fixture();
-        let game_id = game["gameId"].as_i64().unwrap();
+        let game_id = cache_scope(&serde_json::from_value(game.clone()).unwrap());
         let b = Fake::new(Some(slim), TimelineStatus::Ok, OUT);
         run(
             &request(game.clone(), ReviewModeArg::Overview, None),
@@ -750,7 +754,7 @@ mod tests {
     #[tokio::test]
     async fn stream_failure_falls_back_once_without_cache() {
         let (game, slim) = fixture();
-        let game_id = game["gameId"].as_i64().unwrap();
+        let game_id = cache_scope(&serde_json::from_value(game.clone()).unwrap());
         let mut b = Fake::new(Some(slim), TimelineStatus::Ok, &["## 一句话定论\n半截"]);
         b.fail = Some(AiError::Failed("首响应超时或为空（20s 内无数据）".into()));
         let events = run(
@@ -795,7 +799,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_mid_stream_emits_no_terminal_and_no_cache() {
         let (game, slim) = fixture();
-        let game_id = game["gameId"].as_i64().unwrap();
+        let game_id = cache_scope(&serde_json::from_value(game.clone()).unwrap());
         let b = Fake::new(Some(slim), TimelineStatus::Ok, OUT);
         let (cancel, _reg) = crate::command::ai::register_stream("t-run-cancel");
         let req = request(game, ReviewModeArg::Overview, None);
@@ -817,7 +821,7 @@ mod tests {
     #[tokio::test]
     async fn closed_channel_stops_like_cancel() {
         let (game, slim) = fixture();
-        let game_id = game["gameId"].as_i64().unwrap();
+        let game_id = cache_scope(&serde_json::from_value(game.clone()).unwrap());
         let b = Fake::new(Some(slim), TimelineStatus::Ok, OUT);
         let mut n = 0;
         let mut emit = |_e: ReviewEvent| {
@@ -839,7 +843,7 @@ mod tests {
     #[tokio::test]
     async fn unavailable_timeline_reviews_end_of_game_data() {
         let (game, _) = fixture();
-        let game_id = game["gameId"].as_i64().unwrap();
+        let game_id = cache_scope(&serde_json::from_value(game.clone()).unwrap());
         let b = Fake::new(None, TimelineStatus::Unavailable, OUT);
         let events = run(
             &request(game, ReviewModeArg::Overview, None),
@@ -885,7 +889,7 @@ mod tests {
     #[tokio::test]
     async fn empty_cached_text_counts_as_miss() {
         let (game, slim) = fixture();
-        let game_id = game["gameId"].as_i64().unwrap();
+        let game_id = cache_scope(&serde_json::from_value(game.clone()).unwrap());
         let b = Fake::new(Some(slim), TimelineStatus::Ok, OUT);
         b.cache_write(&cache_key(game_id, "ranked", None, true, "m1"), "");
         run(
@@ -977,7 +981,7 @@ mod tests {
     /// 取消落在流返回之前：假流无视取消，返回 Ok / Failed，也不能发终止事件或写缓存
     async fn cancel_then_stream_returns(fail: Option<AiError>, tag: &str) {
         let (game, slim) = fixture();
-        let game_id = game["gameId"].as_i64().unwrap();
+        let game_id = cache_scope(&serde_json::from_value(game.clone()).unwrap());
         let mut b = Fake::new(Some(slim), TimelineStatus::Ok, OUT);
         b.ignore_cancel = true;
         b.fail = fail;
@@ -1011,7 +1015,7 @@ mod tests {
     #[tokio::test]
     async fn closed_channel_mid_stream_aborts_model_stream() {
         let (game, slim) = fixture();
-        let game_id = game["gameId"].as_i64().unwrap();
+        let game_id = cache_scope(&serde_json::from_value(game.clone()).unwrap());
         let b = Fake::new(Some(slim), TimelineStatus::Ok, OUT);
         let mut n = 0;
         let mut emitted = Vec::new();
@@ -1086,7 +1090,7 @@ mod tests {
                 &NameTable::new(HashMap::new()),
                 g.queried_puuid(),
             );
-            let an = analyze_with_data(&input, AI_REVIEW_FIXES, analysis_data);
+            let an = analyze_with_data(&input, analysis_data);
             build_scored_attribution(&an, attribution_data)
         };
         let default = &*DEFAULT_SCORING_DATA;
@@ -1147,18 +1151,33 @@ mod tests {
     }
 
     #[test]
-    fn cache_key_format_matches_ts() {
+    fn cache_is_scoped_to_region_and_viewer() {
+        let (mut game, _) = fixture();
+        let scope = |value: &serde_json::Value| {
+            cache_scope(&serde_json::from_value(value.clone()).unwrap())
+        };
+        let initial = scope(&game);
+        game["platformId"] = serde_json::json!("other-region");
+        let other = scope(&game);
+        assert_ne!(initial, other);
+        game["participantIdentities"][0]["player"]["puuid"] = serde_json::json!("other-player");
+        assert_ne!(scope(&game), other);
+        assert!(!scope(&game).contains("other-player"));
+    }
+
+    #[test]
+    fn cache_key_includes_mode_participant_timeline_and_model() {
         assert_eq!(
-            cache_key(42, "ranked", None, true, "m"),
-            "ai_match_detail_stage2_42_ranked_tl_m"
+            cache_key("42".into(), "ranked", None, true, "m"),
+            "ai_match_detail_stage3_42_ranked_tl_m"
         );
         assert_eq!(
-            cache_key(42, "aram", Some(3), false, "m"),
-            "ai_match_detail_stage2_42_aram_p3_m"
+            cache_key("42".into(), "aram", Some(3), false, "m"),
+            "ai_match_detail_stage3_42_aram_p3_m"
         );
         assert_eq!(
-            cache_key(42, "ranked", Some(3), true, ""),
-            "ai_match_detail_stage2_42_ranked_p3_tl_"
+            cache_key("42".into(), "ranked", Some(3), true, ""),
+            "ai_match_detail_stage3_42_ranked_p3_tl_"
         );
     }
 

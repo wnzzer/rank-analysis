@@ -12,7 +12,8 @@
  * @property gameId / platform / queueId - 对局标识
  * @emits done - 进入「已提交」状态（本次提交，或打开时恢复了已有标注）；战报据此揭晓战报图
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { NButton, NInput, NModal } from 'naive-ui'
 import { useAssetUrl } from '@renderer/composables/useAssetUrl'
 import { getConfigByIpc, putConfigByIpc } from '@renderer/services/ipc'
@@ -76,6 +77,13 @@ const feedback = computed(() =>
 )
 /** 调用代际：玩家点「修改」或重新提交后递增，在途调用的迟到结果据此作废 */
 let rebuttalSeq = 0
+let activeRequest: string | undefined
+function cancelRebuttal() {
+  rebuttalSeq++
+  if (activeRequest) void invoke('cancel_ai_stream', { requestId: activeRequest }).catch(() => {})
+  activeRequest = undefined
+}
+onBeforeUnmount(cancelRebuttal)
 /** 说明输入框（从「不服？说说理由」入口回到编辑态时聚焦） */
 const noteInput = ref<{ focus: () => void } | null>(null)
 
@@ -197,19 +205,23 @@ async function persist(share: boolean): Promise<void> {
  * 标注本身已经存好了：这里失败只影响回应，不影响标注。
  */
 async function runRebuttal(): Promise<void> {
-  const seq = ++rebuttalSeq
+  cancelRebuttal()
+  const seq = rebuttalSeq
+  const requestId = crypto.randomUUID()
+  activeRequest = requestId
   const basis = rebuttalBasis(guess.value, note.value)
   rebuttalState.value = 'loading'
   try {
-    const r = await requestRebuttal(disputes.value, props.players, note.value)
+    const r = await requestRebuttal(disputes.value, props.gameId, note.value, requestId)
     if (seq !== rebuttalSeq) return // 玩家已经点了「修改」或重新提交
     rebuttal.value = { ...r, verdict: null, basis }
     rebuttalState.value = 'ready'
-  } catch (e) {
+  } catch {
     if (seq !== rebuttalSeq) return
-    console.warn('label rebuttal failed:', e)
     rebuttalState.value = 'failed'
     return
+  } finally {
+    if (activeRequest === requestId) activeRequest = undefined
   }
   await saveQuietly()
 }
@@ -252,7 +264,7 @@ async function shareFeedback(): Promise<void> {
 
 /** 回到编辑态；在途的 AI 调用作废 */
 function edit(): void {
-  rebuttalSeq++
+  cancelRebuttal()
   if (rebuttalState.value === 'loading' || rebuttalState.value === 'failed') {
     rebuttalState.value = 'idle'
   }

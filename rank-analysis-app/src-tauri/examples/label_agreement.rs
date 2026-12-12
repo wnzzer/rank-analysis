@@ -31,7 +31,29 @@ use rank_analysis_lib::match_analysis::scoring::baseline::{ScoringData, DEFAULT_
 use rank_analysis_lib::match_analysis::scoring::score::{
     score_players_with, scoring_inputs_from_summary, ScoringContext,
 };
-use rank_analysis_lib::match_analysis::{analyze_with_data, Fixes};
+use rank_analysis_lib::match_analysis::{analyze_for_comparison, LabelMode};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fixes {
+    p3_l1: bool,
+    p2_f2: bool,
+}
+impl Fixes {
+    const ALL: Self = Self {
+        p3_l1: true,
+        p2_f2: true,
+    };
+    const NONE: Self = Self {
+        p3_l1: false,
+        p2_f2: false,
+    };
+    fn labels(self) -> LabelMode {
+        if self.p3_l1 {
+            LabelMode::Current
+        } else {
+            LabelMode::Legacy
+        }
+    }
+}
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -141,7 +163,7 @@ fn evaluate(
                 queue_id: summary.queue_id,
                 has_lanes: true,
             };
-            let scores = score_players_with(&s.inputs, ctx, data, fixes);
+            let scores = score_players_with(&s.inputs, ctx, data, fixes.labels());
             s.inputs
                 .iter()
                 .zip(&scores)
@@ -154,9 +176,9 @@ fn evaluate(
                 .collect()
         }
         Mode::App => {
-            let a = analyze_with_data(
+            let a = analyze_for_comparison(
                 &from_sgp(&summary, Some(&slim), &NameTable::default()),
-                fixes,
+                fixes.labels(),
                 data,
             );
             a.snapshot
@@ -433,7 +455,7 @@ fn baseline_precheck(
         // 按解析后的开关比较（而非字符串），手改顺序 / 别名（`p2-f2,p3-l1`、`all`）也拦得住自比自
         Some(f) => match parse_fixes(f) {
             None => return Some(format!("基线的 fixes 值无法识别（{f}）")),
-            Some(pf) if Some(pf) == parse_fixes(cur_fixes) => {
+            Some(pf) if Some(pf.labels()) == parse_fixes(cur_fixes).map(Fixes::labels) => {
                 return Some(format!(
                     "基线与本次的 fixes 相同（{f}），这是自比自，拒绝通过"
                 ))
@@ -491,9 +513,11 @@ fn baseline_precheck_with_data(
             Some("基线没有 fixes 字段，无法确认只换了基准；请用 --fixes 重新生成基线".to_string())
         }
         Some((f, None)) => Some(format!("基线的 fixes 值无法识别（{f}）")),
-        Some((f, Some(pf))) if Some(pf) != parse_fixes(cur_fixes) => Some(format!(
+        Some((f, Some(pf))) if Some(pf.labels()) != parse_fixes(cur_fixes).map(Fixes::labels) => {
+            Some(format!(
             "换基准复测要求 fixes 相同：基线 {f} / 本次 {cur_fixes}（不能同时换基准与修复开关）"
-        )),
+        ))
+        }
         Some(_) => None,
     }
 }
@@ -1047,14 +1071,13 @@ mod tests {
         assert!(pre(Some("p3-l1"), "none").is_none());
         assert!(pre(Some("none"), "none").is_some());
         assert!(pre(Some("p3-l1"), "p3-l1").is_some());
-        // P2-F2 闸门：基线 l1、本次 all
-        assert!(pre(Some("p3-l1"), "p3-l1,p2-f2").is_none());
+        assert!(pre(Some("p3-l1"), "p3-l1,p2-f2").is_some());
         assert!(pre(Some("p3-l1,p2-f2"), "p3-l1,p2-f2").is_some());
         // 顺序 / 别名不同但开关相同，也算自比自
         assert!(pre(Some("p2-f2,p3-l1"), "p3-l1,p2-f2").is_some());
         assert!(pre(Some("all"), "p3-l1,p2-f2").is_some());
         assert!(pre(Some("l1"), "p3-l1").is_some());
-        assert!(pre(Some("p2-f2"), "none").is_none());
+        assert!(pre(Some("p2-f2"), "none").is_some());
         assert!(pre(None, "p3-l1").is_some());
         // M5：基线 fixes 值必须是已知名字
         assert!(pre(Some("bogus"), "p3-l1").is_some());

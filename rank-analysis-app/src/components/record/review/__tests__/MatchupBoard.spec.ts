@@ -17,13 +17,15 @@ describe('LabelBadge', () => {
   it.each([
     ['尽力', 'good'],
     ['被连累', 'warn'],
+    ['甩锅', 'warn'],
+    ['碾压', 'carry'],
     ['被爆', 'warn'],
     ['犯罪', 'bad'],
     ['缚地灵', 'bad'],
     ['正常', 'neutral']
   ] as const)('%s → %s 色调', (label, tone) => {
     const w = mount(LabelBadge, { props: { label } })
-    expect(w.text()).toBe(label)
+    expect(w.text()).toBe(label === '被连累' ? '甩锅' : label)
     expect(w.classes()).toContain(`review-label--${tone}`)
   })
 })

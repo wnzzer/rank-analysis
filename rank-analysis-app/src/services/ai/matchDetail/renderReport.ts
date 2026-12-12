@@ -1,13 +1,12 @@
 /**
  * AI 复盘报告渲染：markdown → 带语义高亮的 HTML（纯函数，便于单测）。
  *
- * 清洗在调用方完成（见 cleanReportMarkdown / Rust clean_report）。两步：
+ * 清洗在调用方完成（Rust clean_report）。两步：
  * 1. markdown-it 渲染（html:false 阻断 raw HTML，CSP 之外的 XSS 纵深防御），
  *    并按固定章节标题给 `<h2>` 着 section class（图标走 CSS ::before）。
  * 2. DOMParser 走查“仅文本节点”：数字包成 `.ai-num`、列表项首个「：」前的名字包成
  *    `.ai-name`。只改文本节点、不碰标签/属性，不引入注入面。
  *
- * 章节标题与 prompts/stage2-critique.ts、critiqueTemplate.ts 的 5 段保持一致。
  */
 
 import MarkdownIt from 'markdown-it'
@@ -25,6 +24,8 @@ const SECTION_CLASS: Record<string, string> = {
   // 战绩详情 · 赛后复盘
   一句话定论: 'ai-section--verdict',
   谁尽力了: 'ai-section--effort',
+  谁打得好: 'ai-section--effort',
+  '谁被打爆 / 甩锅': 'ai-section--crushed',
   谁要背锅: 'ai-section--blame',
   '谁被打爆 / 被连累': 'ai-section--crushed',
   关键证据: 'ai-section--evidence',

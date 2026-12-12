@@ -8,21 +8,16 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { ref } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { gameB } from '../review/__tests__/fixtureModels'
+import { gameB, modelB } from '../review/__tests__/fixtureModels'
 
 const h = vi.hoisted(() => ({
   invoke: vi.fn(),
-  fetchTimeline: vi.fn(),
   useAi: vi.fn(),
   requestPlayer: vi.fn(),
   ensureOverview: vi.fn()
 }))
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: h.invoke }))
-vi.mock('@renderer/services/ai/shared/timeline/fetch', () => ({
-  supportsTimeline: (g: { mapId: number }) => g.mapId === 11 || g.mapId === 12,
-  fetchMatchTimeline: h.fetchTimeline
-}))
 vi.mock('@renderer/services/ai/champion-names', async importOriginal => ({
   ...(await importOriginal<typeof import('@renderer/services/ai/champion-names')>()),
   loadChampionNames: () => Promise.resolve()
@@ -72,17 +67,16 @@ async function mountModal() {
 }
 
 /** 是否发生过时间线相关调用（门面替身或底层 invoke） */
-const timelineCalls = () =>
-  h.fetchTimeline.mock.calls.length +
-  h.invoke.mock.calls.filter(([cmd]) => cmd === 'get_match_timeline').length
+const timelineCalls = () => h.invoke.mock.calls.filter(([cmd]) => cmd === 'get_match_review').length
 
 beforeEach(() => {
   setActivePinia(createPinia())
   for (const fn of Object.values(h)) fn.mockReset()
   h.invoke.mockImplementation((cmd: string) =>
-    Promise.resolve(cmd === 'get_asset_details' ? [] : null)
+    cmd === 'get_match_review'
+      ? Promise.resolve({ model: modelB({ timeline: false }), status: 'unavailable' })
+      : Promise.resolve(cmd === 'get_asset_details' ? [] : null)
   )
-  h.fetchTimeline.mockResolvedValue({ timeline: null, status: 'unavailable' })
   h.useAi.mockImplementation(makeAi)
 })
 
@@ -123,7 +117,7 @@ describe('MatchDetailModal 复盘标签接线', () => {
     expect(w.find('.match-detail-body--board').attributes('style')).toContain('display: none')
     expect(h.useAi).toHaveBeenCalledTimes(1)
     expect(h.ensureOverview).toHaveBeenCalledTimes(1)
-    expect(h.fetchTimeline).toHaveBeenCalledTimes(1)
+    expect(timelineCalls()).toBe(1)
     expect(h.requestPlayer).not.toHaveBeenCalled()
   })
 

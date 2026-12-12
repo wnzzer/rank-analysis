@@ -10,7 +10,10 @@ import type { ReviewModel } from '@renderer/services/ai/review/buildReviewModel'
 import { gameB, modelB } from './fixtureModels'
 
 const h = vi.hoisted(() => ({ review: null as unknown, ai: null as unknown }))
-vi.mock('@renderer/composables/useReviewModel', () => ({ useReviewModel: () => h.review }))
+vi.mock('@renderer/composables/useReviewModel', async importOriginal => ({
+  ...(await importOriginal<typeof import('@renderer/composables/useReviewModel')>()),
+  useReviewModel: () => h.review
+}))
 vi.mock('@renderer/composables/useMatchAIAnalysis', () => ({ useMatchAIAnalysis: () => h.ai }))
 
 import ReviewTab from '../ReviewTab.vue'

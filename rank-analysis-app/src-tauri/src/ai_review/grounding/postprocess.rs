@@ -15,17 +15,17 @@ use crate::match_analysis::js::{js_trim, u16_len};
 use crate::match_analysis::timeline::TimelineCard;
 
 /// 人物章节标题（出现顺序即保留优先级）
-const PERSON_SECTIONS: [&str; 4] = ["谁尽力了", "谁要背锅", "谁被打爆 / 被连累", "谁被打爆"];
+const PERSON_SECTIONS: [&str; 4] = ["谁打得好", "谁要背锅", "谁被打爆 / 甩锅", "谁被打爆"];
 
 /// 三个人物桶（「谁被打爆」缩写归一到全名）
-const BUCKETS: [&str; 3] = ["谁尽力了", "谁要背锅", "谁被打爆 / 被连累"];
+const BUCKETS: [&str; 3] = ["谁打得好", "谁要背锅", "谁被打爆 / 甩锅"];
 
 /// label → 应归属的人物章节（正常 = 不上榜）
 fn section_of_label(label: &str) -> Option<&'static str> {
     match label {
-        "Carry" | "尽力" => Some("谁尽力了"),
+        "Carry" | "碾压" | "尽力" => Some("谁打得好"),
         "犯罪" | "缚地灵" => Some("谁要背锅"),
-        "被爆" | "被连累" => Some("谁被打爆 / 被连累"),
+        "被爆" | "甩锅" | "被连累" => Some("谁被打爆 / 甩锅"),
         _ => None,
     }
 }
@@ -33,7 +33,7 @@ fn section_of_label(label: &str) -> Option<&'static str> {
 /// 各人物章节被清空后的 canonical 空态文案（与 stage2 模板一致）
 fn empty_filler(section: &str) -> &'static str {
     match section {
-        "谁尽力了" => "- 本局都是混子局，没人称得上扛把子",
+        "谁打得好" => "- 本局都是混子局，没人称得上扛把子",
         "谁要背锅" => "- 本局没人能甩锅，混战自有命数",
         _ => "- 无明显被针对者",
     }
@@ -91,7 +91,7 @@ pub fn resection_by_labels(markdown: &str, verdicts: &[SectionVerdict]) -> Strin
                 .find(|s| title.starts_with(**s))
                 .map(|s| {
                     if *s == "谁被打爆" {
-                        "谁被打爆 / 被连累"
+                        "谁被打爆 / 甩锅"
                     } else {
                         *s
                     }
@@ -657,19 +657,19 @@ mod tests {
         let md = [
             "## 一句话定论",
             "定论。",
-            "## 谁尽力了",
+            "## 谁打得好",
             "- 甲甲#111：真核 — 10杀",
             "- 乙乙#222：开团机器 — 74%参团",
             "## 谁要背锅",
             "- 丙丙#333：被打成筛子 — 13死",
-            "## 谁被打爆 / 被连累",
+            "## 谁被打爆 / 甩锅",
             "- 无明显被针对者",
             "## 关键证据",
             "- 数字",
         ]
         .join("\n");
         let out = resection_by_labels(&md, &roster());
-        let effort = section(&out, "## 谁尽力了");
+        let effort = section(&out, "## 谁打得好");
         let blame = section(&out, "## 谁要背锅");
         let crushed = section(&out, "## 谁被打爆");
         assert!(effort.contains("甲甲#111") && !effort.contains("乙乙#222"));
@@ -691,9 +691,9 @@ mod tests {
 
     #[test]
     fn resection_fills_emptied_section_with_canonical_filler() {
-        let md = ["## 谁尽力了", "- 乙乙#222：开团机器", "## 关键证据", "- x"].join("\n");
+        let md = ["## 谁打得好", "- 乙乙#222：开团机器", "## 关键证据", "- x"].join("\n");
         let out = resection_by_labels(&md, &roster());
-        let effort = section(&out, "## 谁尽力了");
+        let effort = section(&out, "## 谁打得好");
         assert!(!effort.trim().is_empty());
         assert!(!effort.contains("乙乙#222"));
     }
@@ -715,7 +715,7 @@ mod tests {
     #[test]
     fn resection_keeps_untagged_unknown_entries_and_passes_through_without_verdicts() {
         let md = [
-            "## 谁尽力了",
+            "## 谁打得好",
             "- 某位路人：不在名册",
             "## 关键证据",
             "- 数字1",
@@ -738,7 +738,7 @@ mod tests {
             "## 谁要背锅",
             "- 木阿头#46714：工具人 — 13次死亡",
             "",
-            "## 谁被打爆 / 被连累",
+            "## 谁被打爆 / 甩锅",
             "- 木阿头#46714（被爆）：13次倒地 — 15.7%经济",
             "- 花前月下#21553（被连累）：8杀 — 13.7%伤害",
         ]
@@ -752,7 +752,7 @@ mod tests {
     #[test]
     fn dedupe_ignores_evidence_section() {
         let md = [
-            "## 谁尽力了",
+            "## 谁打得好",
             "- 阿狸玩家#12345：carry — 30%伤害",
             "",
             "## 关键证据",
@@ -765,7 +765,7 @@ mod tests {
     #[test]
     fn dedupe_passes_through_without_duplicates_and_on_partial_input() {
         let md = [
-            "## 谁尽力了",
+            "## 谁打得好",
             "- 甲#1111：好 — 1",
             "## 谁要背锅",
             "- 乙#2222：差 — 2",

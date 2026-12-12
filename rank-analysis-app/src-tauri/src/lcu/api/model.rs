@@ -114,6 +114,12 @@ pub struct Stats {
     /// 对野怪+建筑总伤害；评分输入，缺失为 None（序列化为 null，不能伪装成 0）
     #[serde(rename = "damageDealtToObjectives", default)]
     pub damage_dealt_to_objectives: Option<i64>,
+    #[serde(
+        rename = "visionWardsBoughtInGame",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub vision_wards_bought_in_game: Option<i64>,
     /// 控制他人总时长（秒）；注意 LCU/SGP 的键名是 `timeCCingOthers`
     #[serde(rename = "timeCCingOthers", default)]
     pub time_c_cing_others: Option<i64>,
@@ -196,7 +202,7 @@ mod tests {
             "totalDamageDealtToChampions": 0, "totalDamageDealt": 0,
             "totalDamageTaken": 0, "totalHeal": 0, "totalMinionsKilled": 0"#;
         let with: Stats = serde_json::from_str(&format!(
-            r#"{{{base}, "damageDealtToObjectives": 4321, "timeCCingOthers": 19}}"#
+            r#"{{{base}, "damageDealtToObjectives": 4321, "timeCCingOthers": 19, "visionWardsBoughtInGame": 3}}"#
         ))
         .unwrap();
         assert_eq!(with.damage_dealt_to_objectives, Some(4321));
@@ -204,9 +210,11 @@ mod tests {
         let v = serde_json::to_value(&with).unwrap();
         assert_eq!(v["damageDealtToObjectives"], 4321);
         assert_eq!(v["timeCCingOthers"], 19);
+        assert_eq!(v["visionWardsBoughtInGame"], 3);
         let without: Stats = serde_json::from_str(&format!("{{{base}}}")).unwrap();
         assert_eq!(without.damage_dealt_to_objectives, None);
         assert_eq!(without.time_c_cing_others, None);
+        assert_eq!(without.vision_wards_bought_in_game, None);
     }
 
     /// 多杀字段必须透传——曾因 Stats 未声明这些字段被 serde 丢弃，

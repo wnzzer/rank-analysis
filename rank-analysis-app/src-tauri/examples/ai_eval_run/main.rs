@@ -5,7 +5,7 @@
 //!   cargo run --release --example ai_eval_run -- [--variants S,S0] [--runs 2] [--limit N] [--tag T] [--model M]
 //!       [--fixtures <dir>] [--results <dir>] [--fresh] [--worker-url <url>]
 //!
-//! - 提示词口径同生产（`AI_REVIEW_FIXES`、入库基准）；模型按生产规则从 `../../data/ai-config.json` 解析，`--model` 覆盖
+//! - 提示词口径同生产（`analyze`、入库基准）；模型按生产规则从 `../../data/ai-config.json` 解析，`--model` 覆盖
 //! - 设了 `DASHSCOPE_API_KEY` 直连 DashScope（3b-1 `stream_chat`，超时放宽到 120s），否则 worker 中转（同 TS `worker.ts`）
 //! - 并发 3；续跑：已有成功行的「局 × 模式 × 变体 × 轮次」跳过，失败行 / 坏行开跑前移除并重跑；`--fresh` 清空重跑
 //! - 只打印序号与计数，不打印 gameId、玩家名、密钥

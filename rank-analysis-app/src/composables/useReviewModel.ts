@@ -1,19 +1,14 @@
-/**
- * 复盘标签页的数据装配：英雄名 + 时间线（fetchMatchTimeline 按局记忆）→ 复盘视图模型。
- *
- * 渐进渲染：英雄名就绪后先给无时间线的模型（对位总览/个人卡立刻可看，图表区显示骨架），
- * 时间线到达后整体替换。换对局时旧请求靠代次作废。重开局（< 5 分钟）不装配。
- */
 import { ref, shallowRef, toValue, watch, type MaybeRefOrGetter } from 'vue'
 import type { Game } from '@renderer/types/domain/match'
-import { loadChampionNames } from '@renderer/services/ai/champion-names'
+import { invoke } from '@tauri-apps/api/core'
 import { REMAKE_MAX_SECONDS } from '@renderer/services/ai/matchDetail'
-import {
-  reviewModelFromGame,
-  type ReviewModel
-} from '@renderer/services/ai/review/buildReviewModel'
+import type { ReviewModel } from '@renderer/services/ai/review/buildReviewModel'
 import type { TimelineStatus } from '@renderer/services/ai/shared/timeline'
-import { fetchMatchTimeline, supportsTimeline } from '@renderer/services/ai/shared/timeline/fetch'
+
+export function reviewIdentity(game: Game | null): string {
+  const player = game?.participantIdentities?.[0]?.player
+  return JSON.stringify([game?.platformId, game?.gameId, player?.puuid || player?.summonerId])
+}
 
 export function useReviewModel(game: MaybeRefOrGetter<Game | null>) {
   const model = shallowRef<ReviewModel | null>(null)
@@ -36,25 +31,17 @@ export function useReviewModel(game: MaybeRefOrGetter<Game | null>) {
     isRemake.value = !!g && g.gameDuration < REMAKE_MAX_SECONDS
     if (!g || isRemake.value) return
 
-    const wantTimeline = supportsTimeline(g)
-    timelinePending.value = wantTimeline
-    // 与英雄名并行拉取：SGP 慢时不叠加等待
-    const timelineReq = wantTimeline ? fetchMatchTimeline(g) : null
+    timelinePending.value = true
     try {
-      await loadChampionNames()
+      const response = await invoke<{ model: ReviewModel; status: TimelineStatus }>(
+        'get_match_review',
+        { game: g }
+      )
       if (t !== token) return
-      model.value = reviewModelFromGame(g, null)
-      if (!timelineReq) {
-        timelineStatus.value = 'unavailable'
-        return
-      }
-      const { timeline, status } = await timelineReq
+      timelineStatus.value = response.status
+      model.value = response.model
+    } catch {
       if (t !== token) return
-      timelineStatus.value = status
-      if (timeline) model.value = reviewModelFromGame(g, timeline)
-    } catch (err) {
-      if (t !== token) return
-      console.error('review model build failed', err)
       failed.value = true
     } finally {
       if (t === token) timelinePending.value = false
@@ -62,7 +49,7 @@ export function useReviewModel(game: MaybeRefOrGetter<Game | null>) {
   }
 
   watch(
-    () => toValue(game)?.gameId,
+    () => reviewIdentity(toValue(game)),
     () => void load(),
     { immediate: true }
   )

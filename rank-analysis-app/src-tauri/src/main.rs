@@ -159,9 +159,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         })
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
-            command::ai::stream_ai_analysis,
             command::ai::cancel_ai_stream,
             command::ai_review::analyze_match_ai,
+            rank_analysis_lib::match_review::get_match_review,
+            rank_analysis_lib::match_review::infer_positions,
+            rank_analysis_lib::match_review::rebuttal::request_label_rebuttal,
             command::ai_game::analyze_game_ai,
             command::ai_search::parse_match_query,
             command::ai_search::clear_match_query_cache,
@@ -169,7 +171,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             command::ai_tags::mark_tag_suggestion_adopted,
             command::ai::get_ai_config,
             command::ai_model::explain_ai_models,
-            command::ai_model::resolve_ai_model,
+            rank_analysis_lib::match_review::review_model_version,
             command::ai::check_claude_region,
             command::ai::prewarm_claude_relay,
             command::ai_endpoint::list_ai_models,
@@ -241,7 +243,6 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             command::sgp::get_sgp_regions,
             command::sgp::get_current_sgp_region,
             command::sgp::get_sgp_match_history_by_name,
-            command::sgp::get_match_timeline,
             command::cloud_sync::cloud_pull_notes,
             command::cloud_sync::cloud_push_notes,
             command::cloud_sync::read_text_file,

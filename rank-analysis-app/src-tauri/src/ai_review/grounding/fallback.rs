@@ -11,18 +11,22 @@ use crate::match_analysis::scoring::labels::VerdictLabel;
 /// 兜底报告（TS `renderFallbackCritique`）
 pub fn render_fallback_critique(a: &Attribution) -> String {
     use VerdictLabel::*;
-    // Carry 排在「谁尽力了」第一位（稳定排序）
+    // Carry 排在「谁打得好」第一位（稳定排序）
     let mut efforts: Vec<&Verdict> = a
         .verdicts
         .iter()
-        .filter(|v| matches!(v.label, Carry | Tried))
+        .filter(|v| matches!(v.label, Carry | Dominant | Tried))
         .collect();
     efforts.sort_by_key(|v| v.label != Carry);
-    let criminals: Vec<&Verdict> = a.verdicts.iter().filter(|v| v.label == Crime).collect();
+    let criminals: Vec<&Verdict> = a
+        .verdicts
+        .iter()
+        .filter(|v| matches!(v.label, Crime | Tethered))
+        .collect();
     let negatives: Vec<&Verdict> = a
         .verdicts
         .iter()
-        .filter(|v| matches!(v.label, Stomped | Dragged | Tethered))
+        .filter(|v| matches!(v.label, Stomped | Blameless | Dragged))
         .collect();
     let block = |list: &[&Verdict], empty: &str| {
         if list.is_empty() {
@@ -35,7 +39,7 @@ pub fn render_fallback_critique(a: &Attribution) -> String {
         }
     };
     format!(
-        "> Stage 2 AI 不可用，已切换简版报告。\n\n## 一句话定论\n{}\n\n## 谁尽力了\n{}\n\n## 谁要背锅\n{}\n\n## 谁被打爆 / 被连累\n{}\n\n## 关键证据\n{}\n",
+        "> Stage 2 AI 不可用，已切换简版报告。\n\n## 一句话定论\n{}\n\n## 谁打得好\n{}\n\n## 谁要背锅\n{}\n\n## 谁被打爆 / 甩锅\n{}\n\n## 关键证据\n{}\n",
         a.win_reason,
         block(&efforts, "- 本局都是混子局，没人称得上扛把子"),
         block(&criminals, "- 本局没人能甩锅，混战自有命数"),
@@ -216,7 +220,7 @@ mod tests {
         let md = render_fallback_critique(&sample());
         for h in [
             "## 一句话定论",
-            "## 谁尽力了",
+            "## 谁打得好",
             "## 谁要背锅",
             "## 谁被打爆",
             "## 关键证据",
@@ -230,7 +234,7 @@ mod tests {
     #[test]
     fn verdicts_go_to_their_sections() {
         let md = render_fallback_critique(&sample());
-        assert!(section(&md, "## 谁尽力了").contains("主玩A"));
+        assert!(section(&md, "## 谁打得好").contains("主玩A"));
         assert!(section(&md, "## 谁要背锅").contains("主玩B"));
         assert!(section(&md, "## 谁被打爆").contains("主玩C"));
         assert!(md.contains("补位"));
@@ -241,14 +245,14 @@ mod tests {
         let mut a = sample();
         a.verdicts.retain(|v| v.label != VerdictLabel::Tried);
         let md = render_fallback_critique(&a);
-        assert!(section(&md, "## 谁尽力了").contains("没人称得上"));
+        assert!(section(&md, "## 谁打得好").contains("没人称得上"));
     }
 
     #[test]
     fn exact_layout_matches_ts_template() {
         assert_eq!(
             render_fallback_critique(&sample()),
-            "> Stage 2 AI 不可用，已切换简版报告。\n\n## 一句话定论\n蓝方运营优势滚雪球，红方下路 10 分钟崩盘\n\n## 谁尽力了\n- 主玩A（尽力）：伤害 32% 参团 75% 扛起整局 — kda=5.2(队内 #1)，damageShare=32\n\n## 谁要背锅\n- 主玩B（犯罪）：KDA 0.8 参团 22% 拖了整局 — kda=0.8(队内 #5)，killParticipation=22\n\n## 谁被打爆 / 被连累\n- 主玩C（被爆）：死 11 次，但在补位 — deaths=11 （在补位）\n\n## 关键证据\n- 主玩A kda=5.2 (队内 #1)\n- 主玩B kda=0.8 (队内 #5)\n"
+            "> Stage 2 AI 不可用，已切换简版报告。\n\n## 一句话定论\n蓝方运营优势滚雪球，红方下路 10 分钟崩盘\n\n## 谁打得好\n- 主玩A（尽力）：伤害 32% 参团 75% 扛起整局 — kda=5.2(队内 #1)，damageShare=32\n\n## 谁要背锅\n- 主玩B（犯罪）：KDA 0.8 参团 22% 拖了整局 — kda=0.8(队内 #5)，killParticipation=22\n\n## 谁被打爆 / 甩锅\n- 主玩C（被爆）：死 11 次，但在补位 — deaths=11 （在补位）\n\n## 关键证据\n- 主玩A kda=5.2 (队内 #1)\n- 主玩B kda=0.8 (队内 #5)\n"
         );
     }
 }

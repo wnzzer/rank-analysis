@@ -26,15 +26,14 @@ use rank_analysis_lib::ai_review::prompt::{
     build_user_prompt, PromptMaterial, STAGE2_SYSTEM_PROMPT,
 };
 use rank_analysis_lib::ai_review::{
-    AI_REVIEW_FIXES, MATCH_CRITIQUE_FALLBACK, MATCH_CRITIQUE_SCENE, MATCH_CRITIQUE_SCENE_ONLY,
-    REMAKE_MAX_SECONDS,
+    MATCH_CRITIQUE_FALLBACK, MATCH_CRITIQUE_SCENE, MATCH_CRITIQUE_SCENE_ONLY, REMAKE_MAX_SECONDS,
 };
 use rank_analysis_lib::lcu::api::timeline::SlimTimeline;
 use rank_analysis_lib::match_analysis::input::LcuGame;
 use rank_analysis_lib::match_analysis::js::u16_len;
 use rank_analysis_lib::match_analysis::scoring::baseline::DEFAULT_SCORING_DATA;
 use rank_analysis_lib::match_analysis::timeline::{visible_cards, ReviewMode};
-use rank_analysis_lib::match_analysis::{analyze_with_data, from_lcu, NameTable};
+use rank_analysis_lib::match_analysis::{analyze, from_lcu, NameTable};
 
 /// 并发数（同 TS `CONCURRENCY`）
 pub const CONCURRENCY: usize = 3;
@@ -106,7 +105,7 @@ pub struct Prepared {
     pub s1_ms: u64,
 }
 
-/// 提示词与可见卡片（同生产 `run_review`：`AI_REVIEW_FIXES` + 入库基准，同一份 `MatchAnalysis` 出归因与提示词；
+/// 提示词与可见卡片（同生产 `run_review`：`analyze` + 入库基准，同一份 `MatchAnalysis` 出归因与提示词；
 /// 本人按 puuid；整局 / 单人都传本人 participantId，同 TS 运行器）
 pub fn prepare(
     game: &LcuGame,
@@ -115,7 +114,7 @@ pub fn prepare(
     mode: ReviewMode,
 ) -> Prepared {
     let input = from_lcu(game, slim, names, game.queried_puuid());
-    let analysis = analyze_with_data(&input, AI_REVIEW_FIXES, &DEFAULT_SCORING_DATA);
+    let analysis = analyze(&input);
     let me = analysis
         .snapshot
         .players
@@ -529,12 +528,8 @@ mod tests {
     use rank_analysis_lib::command::ai::{AiError, CancelSignal, ChatTarget, Provider};
 
     // examples/ai_eval_run/ 往上三级是 rank-analysis-app/
-    const REG_A: &str = include_str!(
-        "../../../src/services/ai/shared/scoring/__tests__/fixtures/regression-a.json"
-    );
-    const REG_B: &str = include_str!(
-        "../../../src/services/ai/shared/scoring/__tests__/fixtures/regression-b.json"
-    );
+    const REG_A: &str = include_str!("../../tests/fixtures/match-review/regression-a.json");
+    const REG_B: &str = include_str!("../../tests/fixtures/match-review/regression-b.json");
 
     fn champion_names() -> HashMap<i64, String> {
         (1..=999).map(|i| (i, format!("测试英雄{i}"))).collect()
@@ -702,7 +697,7 @@ mod tests {
         let table = NameTable::new(names.clone());
         // 本人 participantId：与 prepare 同一算法
         let input = from_lcu(&game, slim, &table, game.queried_puuid());
-        let me = analyze_with_data(&input, AI_REVIEW_FIXES, &DEFAULT_SCORING_DATA)
+        let me = analyze(&input)
             .snapshot
             .players
             .iter()

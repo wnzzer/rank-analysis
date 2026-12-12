@@ -4,6 +4,7 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { invoke } from '@tauri-apps/api/core'
 import { modelPicks, type MatchLabel } from '@renderer/services/matchLabel'
 import LabelCard from '../LabelCard.vue'
 import { modelB } from './fixtureModels'
@@ -16,7 +17,11 @@ const api = vi.hoisted(() => ({
   rebut: vi.fn()
 }))
 
-vi.mock('@tauri-apps/api/app', () => ({ getVersion: async () => '9.9.9' }))
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(async (command: string) =>
+    command === 'review_model_version' ? 'fixture@9.9.9' : true
+  )
+}))
 vi.mock('@renderer/services/ipc', () => ({
   getConfigByIpc: async (k: string) => ipc.config.get(k),
   putConfigByIpc: async (k: string, v: unknown) => void ipc.config.set(k, v)
@@ -337,6 +342,9 @@ describe('LabelCard · AI 回应', () => {
 
     await w.get('[data-test="label-edit"]').trigger('click')
     finish({ stance: 'hold', category: 'other', reply: '迟到的回复', model: 'm' })
+    expect(invoke).toHaveBeenCalledWith('cancel_ai_stream', {
+      requestId: api.rebut.mock.calls[0][3]
+    })
     await flushPromises()
 
     expect(w.text()).not.toContain('迟到的回复')
