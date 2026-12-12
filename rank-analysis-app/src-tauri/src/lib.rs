@@ -3,6 +3,7 @@ pub mod ai_game;
 pub mod ai_model;
 pub mod ai_review;
 pub mod ai_search;
+pub mod ai_tags;
 pub mod automation;
 pub mod bp_decision;
 pub mod cn_patch_notes;
