@@ -26,6 +26,38 @@ const ipc = {
   region: { country: 'US', allowed: true, error: null }
 }
 
+/** Rust `ai_model::AI_SCENES` 的副本（key、名称、兜底、sceneOnly） */
+const SCENES = [
+  ['matchCritique', '复盘 · 点评', 'deepseek-v4.1-flash-1017', false],
+  ['inGame', '对局中分析', 'deepseek-v4.1-flash-1017', false],
+  ['champSelect', '选人分析', 'deepseek-v4.1-flash-1017', false],
+  ['matchSearch', '战绩搜索', 'deepseek-v4.1-flash-1017', false],
+  ['tagSuggest', '标签建议', 'qwen-plus', false],
+  ['labelRebuttal', '标注反驳', 'qwen4-max', true]
+] as const
+
+/**
+ * `explain_ai_models` 替身：读测试的配置存储（即「已保存」的值），按「去掉自己的覆盖」口径给出跟随值。
+ * 只模拟本测试用到的取值，真实取值顺序由 Rust `ai_model` 测试守护。
+ */
+function fakeExplain(provider: string) {
+  const remote: Record<string, string> = { default: 'remote-default', labelRebuttal: 'remote-reb' }
+  const all = (store.config.get('aiModels') ?? {}) as Record<string, Record<string, string>>
+  const mine = all[provider] ?? {}
+  return SCENES.map(([key, label, fallback, sceneOnly]) => {
+    if (mine.default) return { key, label, model: mine.default, source: 'default' }
+    if (provider === 'custom') return { key, label, model: '', source: 'default' }
+    const model = remote[key] ?? (sceneOnly ? undefined : remote.default) ?? fallback
+    return { key, label, model, source: 'recommended' }
+  })
+}
+
+/** 已发出的 explain_ai_models 调用的 provider 参数（按顺序） */
+const explainCalls = () =>
+  mockInvoke.mock.calls
+    .filter(([cmd]) => cmd === 'explain_ai_models')
+    .map(([, args]) => (args as { provider: string }).provider)
+
 async function mountAi(): Promise<VueWrapper> {
   const w = mount(defineComponent({ render: () => h(NMessageProvider, () => h(Ai)) }), {
     global: { plugins: [naive] },
@@ -57,7 +89,7 @@ beforeEach(() => {
   ipc.test = { ok: true, ms: 1200, error: null }
   ipc.region = { country: 'US', allowed: true, error: null }
   mockInvoke.mockReset()
-  mockInvoke.mockImplementation(async (cmd: string) => {
+  mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
     switch (cmd) {
       case 'get_ai_config':
         return {
@@ -69,6 +101,8 @@ beforeEach(() => {
       case 'list_ai_models':
         if (ipc.models instanceof Error) throw ipc.models
         return ipc.models
+      case 'explain_ai_models':
+        return fakeExplain((args as { provider: string }).provider)
       case 'test_ai_endpoint':
         return ipc.test
       default:
@@ -242,6 +276,80 @@ describe('切换服务', () => {
     expect(w.find('[data-test="ai-base-url"]').exists()).toBe(false)
     expect(w.find('[data-test="scene-inGame"]').exists()).toBe(false)
     expect(w.text()).toContain('Anthropic API Key')
+  })
+})
+
+describe('跟随值来自 Rust explain_ai_models（读已保存的配置）', () => {
+  it('每次保存覆盖后都重新要一次，占位文案跟着变', async () => {
+    const w = await mountAi()
+    const before = explainCalls().length
+    await fill(w, '[data-test="ai-default-model"] input', 'my-model')
+    expect(explainCalls().length).toBeGreaterThan(before)
+    expect(w.get('[data-test="scene-tagSuggest"] input').attributes('placeholder')).toBe(
+      '跟随默认：my-model'
+    )
+
+    const afterDefault = explainCalls().length
+    await fill(w, '[data-test="scene-inGame"] input', 'my-ingame')
+    expect(explainCalls().length).toBeGreaterThan(afterDefault)
+
+    const afterScene = explainCalls().length
+    await w.get('[data-test="scene-inGame"] [data-test="scene-reset"]').trigger('click')
+    await flushPromises()
+    expect(explainCalls().length).toBeGreaterThan(afterScene)
+  })
+
+  it('切换服务后按新服务重新要', async () => {
+    store.config.set('aiModels', { custom: { default: 'gpt-x' } })
+    const w = await mountAi()
+    expect(explainCalls().at(-1)).toBe('dashscope')
+    expect(w.get('[data-test="scene-inGame"] input').attributes('placeholder')).toBe(
+      '内置推荐：remote-default'
+    )
+
+    await w.get('.card--custom').trigger('click')
+    await flushPromises()
+    expect(explainCalls().at(-1)).toBe('custom')
+    expect(w.get('[data-test="scene-inGame"] input').attributes('placeholder')).toBe(
+      '跟随默认：gpt-x'
+    )
+
+    await w.get('.card--ds').trigger('click')
+    await flushPromises()
+    expect(explainCalls().at(-1)).toBe('dashscope')
+    expect(w.get('[data-test="scene-inGame"] input').attributes('placeholder')).toBe(
+      '内置推荐：remote-default'
+    )
+  })
+
+  it('调用重叠时以最后发出的为准：先发的慢响应晚到也不覆盖', async () => {
+    store.config.set('aiModels', { custom: { default: 'gpt-x' } })
+    const w = await mountAi()
+    const base = mockInvoke.getMockImplementation()!
+    let releaseSlow: () => void = () => {}
+    mockInvoke.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'explain_ai_models' && (args as { provider: string }).provider === 'custom') {
+        // 切到自定义的那次请求故意卡住，在切回内置的请求返回之后才放行
+        const rows = fakeExplain('custom')
+        await new Promise<void>(r => (releaseSlow = r))
+        return rows
+      }
+      return base(cmd, args as never)
+    })
+
+    await w.get('.card--custom').trigger('click')
+    await flushPromises()
+    await w.get('.card--ds').trigger('click')
+    await flushPromises()
+    expect(w.get('[data-test="scene-inGame"] input').attributes('placeholder')).toBe(
+      '内置推荐：remote-default'
+    )
+
+    releaseSlow()
+    await flushPromises()
+    expect(w.get('[data-test="scene-inGame"] input').attributes('placeholder')).toBe(
+      '内置推荐：remote-default'
+    )
   })
 })
 

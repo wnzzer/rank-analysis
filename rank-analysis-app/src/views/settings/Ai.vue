@@ -30,7 +30,6 @@ const message = useMessage()
 /** 当前选中的服务；服务卡片读到配置前为 null（此时先不渲染接入点，免得按错的服务去拉模型列表） */
 const provider = ref<AiProvider | null>(null)
 const settings = ref<ModelSettings>({
-  remote: undefined,
   models: { dashscope: {}, custom: {} },
   recommendedDefault: BUILTIN_DEFAULT_MODEL
 })
