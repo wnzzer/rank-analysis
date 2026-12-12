@@ -142,7 +142,7 @@ pub async fn get_cache() -> &'static Cache<String, Value> {
                     for (k, v) in config {
                         // 在 async 块中可以自由 .await
                         cache.insert(k.clone(), v.clone()).await;
-                        log::debug!("Config loaded: {} = {:?}", k, v);
+                        log::debug!("Config loaded: {} = {}", k, loggable_value(&k, &v));
                     }
                 }
                 // 文件不存在是首次运行的正常情况（全新安装 / 换了新机器），不该报 error：
@@ -422,6 +422,30 @@ pub const BACKUP_BLACKLIST: &[&str] = &[
 /// 文件备份由用户自己保管,保留。
 pub const CLOUD_ONLY_BLACKLIST: &[&str] = &["dashscopeApiKey", "anthropicApiKey", "aiCustomApiKey"];
 
+/// 该键的值不得写进日志：API 密钥（[`CLOUD_ONLY_BLACKLIST`]）、玩家备注，以及名字像凭据的键
+///
+/// 日志在用户开启「帮助改进」后会全级别转发到 Sentry；`observability::redact_pii` 只认
+/// `token` / `password` 这类字段名与 ≥ 60 位的长串，认不出 `dashscopeApiKey` 的值（约 35 位）
+/// 和备注原文，所以必须在打日志的源头就不把值写出去。
+pub fn is_secret_config_key(key: &str) -> bool {
+    if CLOUD_ONLY_BLACKLIST.contains(&key) || key == "playerNotes" {
+        return true;
+    }
+    let k = key.to_ascii_lowercase();
+    ["apikey", "api_key", "token", "secret", "password"]
+        .iter()
+        .any(|w| k.contains(w))
+}
+
+/// 日志里展示配置值：敏感键（见 [`is_secret_config_key`]）只写 `<redacted>`，其余照 Debug 打印
+pub fn loggable_value(key: &str, value: &Value) -> String {
+    if is_secret_config_key(key) {
+        "<redacted>".to_string()
+    } else {
+        format!("{value:?}")
+    }
+}
+
 /// 该键是否允许进入文件备份
 pub fn allowed_in_backup(key: &str) -> bool {
     !BACKUP_BLACKLIST.contains(&key)
@@ -499,12 +523,16 @@ pub async fn apply_config_snapshot_map(snapshot: HashMap<String, Value>) -> Resu
 pub async fn get_config(key: &str) -> Result<Value, String> {
     match get_cache().await.get(key).await {
         Some(v) => {
-            log::debug!("Config get: {} = {:?}", key, v);
+            log::debug!("Config get: {} = {}", key, loggable_value(key, &v));
             Ok(v)
         }
         None => {
             let zero_val = zero_value_for_key(key);
-            log::debug!("Config get (default): {} = {:?}", key, zero_val);
+            log::debug!(
+                "Config get (default): {} = {}",
+                key,
+                loggable_value(key, &zero_val)
+            );
             Ok(zero_val)
         }
     }
@@ -822,5 +850,30 @@ mod tests {
             Some(&Value::String("dark".to_string()))
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn should_redact_secret_config_values_in_logs() {
+        let key = Value::String("sk-0123456789abcdef0123456789abcdef".to_string());
+        for k in [
+            "dashscopeApiKey",
+            "anthropicApiKey",
+            "aiCustomApiKey",
+            "playerNotes",
+            "someAuthToken",
+            "relaySecret",
+        ] {
+            assert!(is_secret_config_key(k), "{k}");
+            let out = loggable_value(k, &key);
+            assert_eq!(out, "<redacted>", "{k}");
+        }
+    }
+
+    #[test]
+    fn should_keep_ordinary_config_values_in_logs() {
+        assert!(!is_secret_config_key("acceptMatchSwitch"));
+        assert!(!is_secret_config_key("theme"));
+        let out = loggable_value("theme", &Value::String("dark".to_string()));
+        assert!(out.contains("dark"), "{out}");
     }
 }
