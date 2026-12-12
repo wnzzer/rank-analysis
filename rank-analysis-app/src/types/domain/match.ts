@@ -84,6 +84,7 @@ export interface GameDetail {
 
 export interface Game {
   mvp: string
+  quickScores?: Record<number, { rating: number; label: string; award: 'MVP' | 'SVP' | '' }>
   gameDetail: GameDetail
   gameId: number
   gameCreationDate: string

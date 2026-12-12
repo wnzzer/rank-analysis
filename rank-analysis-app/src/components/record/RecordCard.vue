@@ -17,7 +17,7 @@
     <!-- 固定列网格：所有卡片共用同一套列轨道，行与行严格对齐
          （旧 space-between 弹性布局会让列落点随内容漂移） -->
     <div class="record-card-grid">
-      <n-flex vertical class="record-card-result">
+      <n-flex vertical :size="1" class="record-card-result">
         <span
           class="font-number record-card-result-label"
           :class="isWin ? 'record-card-text-win' : 'record-card-text-loss'"
@@ -30,6 +30,12 @@
           <n-icon class="record-card-meta-icon"><Time /></n-icon>
           {{ Math.ceil(games.gameDuration / 60) }}分
         </span>
+        <span
+          v-if="quick"
+          class="record-card-meta font-number"
+          :title="`${quick.label} · 终局表现百分位 ÷ 10，完整复盘纳入时间线后可能变化`"
+          >简评 {{ quick.rating.toFixed(1) }}</span
+        >
       </n-flex>
       <div class="record-card-champion">
         <LazyImg
@@ -256,6 +262,7 @@ const emit = defineEmits<{
 const { isDark } = useTheme()
 
 const isWin = computed(() => props.games.participants[0].stats.win)
+const quick = computed(() => props.games.quickScores?.[props.games.participants[0].participantId])
 
 // n-card content-style uses tokens via inline CSS string so naive-ui internals respect spacing scale
 const contentStyleStr = 'padding: var(--space-8) var(--space-12);'

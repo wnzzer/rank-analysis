@@ -230,6 +230,7 @@ pub async fn get_filter_match_history_by_name(
     result_history.beg_index = beg_index;
 
     result_history.enrich_game_detail().await?;
+    result_history.calculate()?;
     Ok(result_history)
 }
 
@@ -302,6 +303,7 @@ pub async fn get_game_by_id(game_id: i64) -> Result<Game, String> {
         participant_identities: game_detail.participant_identities.clone(),
         participants: Vec::new(),
         mvp: String::new(),
+        quick_scores: Default::default(),
     };
 
     // 从 game_detail 中提取 participants
@@ -325,5 +327,6 @@ pub async fn get_game_by_id(game_id: i64) -> Result<Game, String> {
     game.queue_name =
         crate::lcu::api::match_history::resolve_queue_name_cn(game.queue_id, &game.game_mode);
 
+    game.calculate_scores();
     Ok(game)
 }

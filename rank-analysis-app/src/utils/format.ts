@@ -2,6 +2,11 @@
  * 纯展示格式化函数：数字、百分比等
  */
 
+export function formatDamageConversion(damage: number, gold: number): string {
+  if (!Number.isFinite(damage) || damage < 0 || !Number.isFinite(gold) || gold <= 0) return '—'
+  return `${Math.round((damage / gold) * 100)}%`
+}
+
 export function dotFillCount(rate: number | undefined): number {
   return Math.min(5, Math.max(0, Math.round((((rate ?? 0) as number) / 100) * 5)))
 }
