@@ -19,10 +19,7 @@
         </div>
       </div>
       <div class="record-card-skeleton-stats">
-        <div v-for="i in 3" :key="i" class="sk-stat-row">
-          <span class="sk sk-stat-icon" />
-          <span class="sk sk-stat-bar" />
-        </div>
+        <span v-for="i in 2" :key="i" class="sk sk-stat-bar" />
       </div>
       <div class="sk-stack">
         <span class="sk sk-team" />
@@ -102,30 +99,17 @@ const contentStyleStr = 'padding: var(--space-8) var(--space-12);'
   height: 24px;
 }
 
+/* 与 RecordStats 一致：总高 64px，上排评分与伤转、下排队内名次 */
 .record-card-skeleton-stats {
   display: flex;
   flex-direction: column;
-  padding: var(--space-4) var(--space-8);
-  border: 1px solid var(--glass-border);
-  border-radius: var(--radius-md);
-}
-
-.sk-stat-row {
-  display: flex;
-  align-items: center;
-  gap: var(--space-6);
-  height: 18px;
-}
-
-.sk-stat-icon {
-  width: 18px;
-  height: 18px;
-  border-radius: var(--radius-control);
+  justify-content: center;
+  gap: var(--space-16, 16px);
+  height: 64px;
 }
 
 .sk-stat-bar {
-  flex: 1;
-  height: 8px;
+  height: 12px;
 }
 
 .sk-team {

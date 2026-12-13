@@ -256,7 +256,7 @@ describe('useMatchDetailPlayers - 伤害徽章与简评', () => {
   it('按参与者 ID 匹配简评和奖项，缺失时不伪造零分', () => {
     const game = makeGame()
     game.quickScores = {
-      2: { rating: 8.7, label: '碾压', award: 'MVP' },
+      2: { rating: 8.7, label: '碾压', award: 'MVP', participation: 76.4, vision: 31 },
       3: { rating: 7.8, label: '尽力', award: 'SVP' },
       1: { rating: 4.3, label: '', award: '' }
     }
@@ -269,6 +269,10 @@ describe('useMatchDetailPlayers - 伤害徽章与简评', () => {
     expect(byId(2).score).toBe(8.7)
     expect(byId(3).scoreLabel).toBe('尽力')
     expect(byId(4).score).toBeNull()
+    expect([byId(2).participation, byId(2).vision]).toEqual([76.4, 31])
+    // 后端没给参团或视野时保持 null，由界面显示「—」
+    expect([byId(3).participation, byId(3).vision]).toEqual([null, null])
+    expect([byId(4).participation, byId(4).vision]).toEqual([null, null])
   })
 })
 

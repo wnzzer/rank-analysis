@@ -1,82 +1,75 @@
 <template>
-  <div class="record-stats">
-    <div class="metrics">
-      <n-tooltip v-for="row in rows" :key="row.name" placement="top">
-        <template #trigger>
-          <div
-            class="metric font-number"
-            :aria-label="row.name"
-            :style="{ '--tone': row.color, '--share': shareWidth(row.share) }"
-          >
-            <n-icon :size="12" :color="row.color"><component :is="row.icon" /></n-icon>
-            <span class="value">{{ formatCompactNumber(row.value) }}</span>
-            <span class="share">{{ hasDetail && row.share != null ? `${row.share}%` : '—' }}</span>
+  <div v-if="remake" class="record-stats remake">重开 · 不评分</div>
+  <n-tooltip v-else placement="left" :max-width="264">
+    <template #trigger>
+      <div class="record-stats">
+        <div class="headline">
+          <div v-if="quick" class="rating" :class="tier">
+            <b class="wreath font-number">{{ quick.rating.toFixed(1) }}</b>
+            <span>{{ quick.label }}</span>
           </div>
-        </template>
-        {{ row.name }} · {{ row.value?.toLocaleString() ?? '—'
-        }}<template v-if="hasDetail && row.share != null">，占全队 {{ row.share }}%</template>
-      </n-tooltip>
-    </div>
-    <div v-if="remake" class="review remake">
-      <b>重开</b>
-      <span>不评分</span>
-    </div>
-    <n-tooltip v-else placement="left" :max-width="256">
-      <template #trigger>
-        <div
-          class="review"
-          :class="[
-            quick ? 'scored' : 'unscored',
-            quick && quick.rating >= 8 && 'great',
-            quick && quick.rating >= 7 && quick.rating < 8 && 'good'
-          ]"
-        >
-          <template v-if="quick">
-            <div class="rating">
-              <b class="font-number">{{ quick.rating.toFixed(1) }}</b>
-              <span>{{ quick.label }}</span>
-            </div>
-            <div class="conversion">
-              <span class="caption">伤转</span>
-              <b class="font-number" :class="comparison?.band">{{ conversion }}</b>
-            </div>
-          </template>
-          <template v-else>
+          <span v-else />
+          <div class="conversion">
             <span class="caption">伤转</span>
-            <b class="hero font-number">{{ conversion }}</b>
-          </template>
+            <b class="font-number" :class="comparison?.band">{{ conversion }}</b>
+          </div>
         </div>
-      </template>
-      <div class="review-tip">
-        <strong v-if="quick">终局简评 · {{ quick.label }} {{ quick.rating.toFixed(1) }} 分</strong>
-        <span v-if="quick?.summary">{{ quick.summary }}</span>
-        <span v-if="!quick">{{
-          hasDetail ? '本局暂无评分数据' : '缺少完整对局数据，暂不评分'
-        }}</span>
-        <span>伤转 {{ conversion }} · 对英雄伤害 ÷ 获得金币</span>
-        <span v-if="comparison"
-          >同英雄{{ comparison.laned ? '同位置' : '' }}基准 {{ comparison.baseline.toFixed(1) }}% ·
-          {{ relative }}</span
-        >
-        <span v-if="quick" class="explain">终局表现百分位 ÷ 10，复盘加入时间线后可能变化。</span>
+        <div class="places">
+          <span v-for="place in places" :key="place.name" class="place">
+            <span class="caption">{{ place.name }}</span>
+            <b class="font-number" :class="place.tone">{{ place.text }}</b>
+          </span>
+        </div>
       </div>
-    </n-tooltip>
-  </div>
+    </template>
+    <div class="review-tip">
+      <strong v-if="quick">终局简评 · {{ quick.label }} {{ quick.rating.toFixed(1) }} 分</strong>
+      <span v-if="quick?.summary">{{ quick.summary }}</span>
+      <span v-if="!quick">{{ hasDetail ? '本局暂无评分数据' : '缺少完整对局数据，暂不评分' }}</span>
+      <span>伤转 {{ conversion }} · 对英雄伤害 ÷ 获得金币</span>
+      <span v-if="comparison"
+        >同英雄{{ comparison.laned ? '同位置' : '' }}基准 {{ comparison.baseline.toFixed(1) }}% ·
+        {{ relative }}</span
+      >
+      <span v-if="quick?.standing" class="explain"
+        >名次为队内排名。第三格取参团、承伤、治疗、视野中名次最靠前的一项，完整数据见对局详情。</span
+      >
+      <span v-if="quick" class="explain">终局表现百分位 ÷ 10，复盘加入时间线后可能变化。</span>
+    </div>
+  </n-tooltip>
 </template>
 
 <script setup lang="ts">
+/**
+ * 战绩卡统计区
+ *
+ * 上排：终局简评（月桂评分 + 标签）与伤害转化率。
+ * 下排：输出、经济的队内名次，外加一项由 Rust 挑出的本局最突出指标。
+ * 名次与挑选规则都来自后端 `quickScores[].standing`，这里只负责展示。
+ */
 import { computed } from 'vue'
-import { NIcon, NTooltip } from 'naive-ui'
-import { FlameOutline, HeartOutline, ShieldOutline } from '@vicons/ionicons5'
+import { NTooltip } from 'naive-ui'
 import { REMAKE_MAX_SECONDS } from '@renderer/services/ai/matchDetail'
-import type { Game } from '@renderer/types/domain/match'
+import type { Game, TeamStanding } from '@renderer/types/domain/match'
 import { formatCompactNumber, formatDamageConversion } from '@renderer/utils/format'
+
+/** 第三格可展示的指标及其中文名，键与后端 `standing.highlight` 一致 */
+const HIGHLIGHT_NAMES = {
+  participation: '参团',
+  taken: '承伤',
+  heal: '治疗',
+  vision: '视野'
+} as const satisfies Partial<Record<keyof TeamStanding, string>>
 
 const props = defineProps<{ game: Game }>()
 const player = computed(() => props.game.participants[0])
 const hasDetail = computed(() => !!props.game.gameDetail?.participants?.length)
 const remake = computed(() => props.game.gameDuration < REMAKE_MAX_SECONDS)
 const quick = computed(() => props.game.quickScores?.[player.value.participantId])
+const tier = computed(() => {
+  const rating = quick.value?.rating ?? 0
+  return rating >= 8 ? 'great' : rating >= 7 ? 'good' : ''
+})
 const conversion = computed(() =>
   formatDamageConversion(
     player.value.stats.totalDamageDealtToChampions,
@@ -89,163 +82,125 @@ const relative = computed(() => {
   if (Math.abs(delta) < 0.05) return '持平'
   return `${delta > 0 ? '高' : '低'} ${Math.abs(delta).toFixed(1)}%`
 })
-function shareWidth(share?: number | null): string {
-  if (!hasDetail.value || share == null) return '0%'
-  return `${Math.min(100, Math.max(0, share))}%`
-}
-const rows = computed(() => {
+/** 下排三格；没有队内名次（斗魂、缺评分）时退回输出与经济的总量 */
+const places = computed(() => {
+  const standing = quick.value?.standing
   const stats = player.value.stats
+  if (!standing) {
+    return [
+      { name: '输出', text: formatCompactNumber(stats.totalDamageDealtToChampions), tone: '' },
+      { name: '经济', text: formatCompactNumber(stats.goldEarned), tone: '' }
+    ]
+  }
+  const place = (name: string, rank: number) => ({
+    name,
+    text: `第 ${rank}`,
+    tone: rank === 1 ? 'first' : rank === standing.size ? 'last' : ''
+  })
+  // 指标名未知或该项没有名次时回到参团，标签与名次必须同时回退
+  const picked = standing.highlight in HIGHLIGHT_NAMES ? standing.highlight : 'participation'
+  const key = standing[picked] == null ? 'participation' : picked
   return [
-    {
-      name: '对英雄伤害',
-      icon: FlameOutline,
-      color: 'var(--accent-gold)',
-      value: stats.totalDamageDealtToChampions,
-      share: stats.damageDealtToChampionsRate
-    },
-    {
-      name: '承受伤害',
-      icon: ShieldOutline,
-      color: 'var(--accent-blue)',
-      value: stats.totalDamageTaken,
-      share: stats.damageTakenRate
-    },
-    {
-      name: '治疗量',
-      icon: HeartOutline,
-      color: 'var(--semantic-win-bright)',
-      value: stats.totalHeal,
-      share: stats.healRate
-    }
+    place('输出', standing.damage),
+    place('经济', standing.gold),
+    place(HIGHLIGHT_NAMES[key], standing[key] ?? standing.participation)
   ]
 })
 </script>
 
 <style scoped>
+/* 总高 64px，与骨架屏统计盒一致，数据到达时卡片不跳 */
 .record-stats {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 70px;
-  column-gap: 6px;
-  align-items: stretch;
-  padding: 4px;
-  background: var(--surface-sunken);
-  border: 1px solid var(--sunken-border);
-  border-radius: var(--radius-md);
-  white-space: nowrap;
-  font-size: var(--font-size-xs);
-  color: var(--text-secondary);
-}
-.metrics {
-  display: grid;
-  grid-template-rows: repeat(3, 18px);
-  align-items: center;
-  padding-left: 2px;
-}
-.metric {
-  position: relative;
-  display: grid;
-  grid-template-columns: 14px 1fr 32px;
-  align-items: center;
-  height: 100%;
-  line-height: 1.1;
-  box-sizing: border-box;
-  padding-bottom: 2px;
-  text-align: right;
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
-  font-weight: 500;
-  letter-spacing: 0;
-}
-.metric::before,
-.metric::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2px;
-  border-radius: 1px;
-}
-.metric::before {
-  background: var(--border-subtle);
-  opacity: 0.6;
-}
-.metric::after {
-  right: auto;
-  width: var(--share);
-  background: var(--tone);
-  opacity: 0.85;
-}
-.share {
-  color: var(--text-secondary);
-  font-size: var(--font-size-xs);
-}
-
-.review {
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 2px;
-  padding: 3px 5px;
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--text-primary) 5%, transparent);
-  line-height: 1.2;
+  gap: 7px;
+  height: 64px;
+  box-sizing: border-box;
+  padding: 0 2px;
+  white-space: nowrap;
+  font-size: var(--font-size-xs);
+  line-height: 1.15;
+  color: var(--text-primary);
   cursor: default;
 }
-.review.great {
-  background: color-mix(in srgb, var(--accent-gold) 14%, transparent);
+.headline,
+.places {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
 }
-.review.good {
-  background: color-mix(in srgb, var(--semantic-win-bright) 12%, transparent);
+.places {
+  align-items: baseline;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-subtle);
+}
+.caption {
+  color: var(--text-secondary);
 }
 .rating {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  color: var(--text-primary);
-}
-.rating b {
-  font-size: var(--font-size-xl);
-  font-weight: 700;
-  letter-spacing: 0;
-  line-height: 1;
-}
-.rating span {
-  font-size: var(--font-size-xs);
+  align-items: center;
+  gap: 6px;
   font-weight: 600;
 }
-.review.great .rating {
+.rating.great {
   color: var(--accent-gold);
 }
-.review.good .rating {
+.rating.good {
   color: var(--semantic-win-bright);
+}
+/* 月桂：左右两片叶子跟随评分颜色 */
+.wreath {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-size-xl);
+  font-weight: 700;
+  line-height: 24px;
+  letter-spacing: 0;
+}
+.wreath::before,
+.wreath::after {
+  content: '';
+  width: 10px;
+  height: 18px;
+  background: currentColor;
+  opacity: 0.7;
+  clip-path: polygon(
+    28% 0,
+    42% 23%,
+    25% 36%,
+    58% 24%,
+    46% 46%,
+    32% 53%,
+    73% 49%,
+    57% 65%,
+    46% 68%,
+    100% 94%,
+    94% 100%,
+    40% 81%,
+    9% 61%,
+    34% 65%,
+    4% 47%,
+    0 29%,
+    19% 42%,
+    9% 20%
+  );
+}
+.wreath::after {
+  transform: scaleX(-1);
 }
 .conversion {
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
+  gap: 4px;
 }
 .conversion b {
-  color: var(--text-primary);
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-xl);
   font-weight: 600;
   letter-spacing: 0;
-}
-.caption {
-  color: var(--text-secondary);
-  font-size: var(--font-size-xs);
-}
-.unscored {
-  align-items: center;
-  gap: 3px;
-  text-align: center;
-}
-.hero {
-  color: var(--text-primary);
-  font-size: var(--font-size-xl);
-  font-weight: 700;
-  letter-spacing: 0;
-  line-height: 1.1;
+  line-height: 24px;
 }
 .conversion .high {
   color: var(--semantic-win-bright);
@@ -253,19 +208,26 @@ const rows = computed(() => {
 .conversion .low {
   color: var(--semantic-loss-bright);
 }
+.place {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+}
+.place b {
+  font-size: var(--font-size-base);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.place .first {
+  color: var(--accent-gold);
+}
+.place .last {
+  color: var(--semantic-loss-bright);
+}
 .remake {
   align-items: center;
-  gap: 1px;
-  text-align: center;
-  background: transparent;
-  border: 1px dashed var(--border-subtle);
-}
-.remake b {
-  color: var(--text-primary);
-  font-size: var(--font-size-base);
-}
-.remake span {
-  font-size: var(--font-size-2xs);
+  color: var(--text-secondary);
+  font-size: var(--font-size-sm);
 }
 .review-tip {
   display: grid;

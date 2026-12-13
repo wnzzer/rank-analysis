@@ -93,6 +93,29 @@ export interface QuickScore {
     band: 'high' | 'normal' | 'low'
     laned: boolean
   }
+  /** 参团率（0~100）；斗魂竞技场缺省 */
+  participation?: number
+  /** 视野得分；对局数据未提供时缺省 */
+  vision?: number
+  /** 队内名次；斗魂竞技场或队伍不足两人时缺省 */
+  standing?: TeamStanding
+}
+
+/**
+ * 玩家各项数据的队内名次（1 = 队内最高，数值相同并列）
+ * @property size - 队伍人数，名次等于它即队内垫底
+ * @property vision - 任一队友缺视野得分时缺省
+ * @property highlight - 战绩卡第三格展示的指标，由后端按名次挑选
+ */
+export interface TeamStanding {
+  size: number
+  damage: number
+  gold: number
+  participation: number
+  taken: number
+  heal: number
+  vision?: number
+  highlight: 'participation' | 'taken' | 'heal' | 'vision'
 }
 
 export interface Game {

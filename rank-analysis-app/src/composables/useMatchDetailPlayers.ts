@@ -45,6 +45,10 @@ export interface DetailPlayer {
   badges: PlayerBadge[]
   score: number | null
   scoreLabel: string
+  /** 参团率（0~100）；无评分或斗魂竞技场为 null */
+  participation: number | null
+  /** 视野得分；对局数据未提供时为 null */
+  vision: number | null
   /** 胜方最高分 MVP / 败方最高分 SVP，其余为空 */
   mvpTag: 'MVP' | 'SVP' | ''
   teamRelative: {
@@ -217,6 +221,8 @@ export function useMatchDetailPlayers(
         return {
           score: quick?.rating ?? null,
           scoreLabel: quick?.label ?? '',
+          participation: quick?.participation ?? null,
+          vision: quick?.vision ?? null,
           mvpTag: quick?.award ?? '',
           participantId: p.participantId,
           teamId: p.teamId,

@@ -181,7 +181,8 @@
                 <span class="match-detail-header-right">金钱</span>
                 <span class="match-detail-header-right">补兵</span>
                 <span class="match-detail-header-right">推塔 / 伤转</span>
-                <span class="match-detail-bars-header">输出 / 承伤 / 治疗</span>
+                <span class="match-detail-header-right">参团 / 视野</span>
+                <span class="match-detail-bars-header">输出 / 承伤 / 治疗 · 队内占比</span>
               </div>
 
               <div class="match-detail-team-rows">
@@ -476,6 +477,17 @@
                     </div>
                   </div>
 
+                  <div class="match-detail-value-cell" data-test="participation-cell">
+                    <div class="font-number">
+                      {{
+                        player.participation === null ? '—' : `${Math.round(player.participation)}%`
+                      }}
+                    </div>
+                    <div class="match-detail-cell-sub font-number">
+                      {{ player.vision === null ? '—' : `视野 ${player.vision}` }}
+                    </div>
+                  </div>
+
                   <!-- 输出/承伤/治疗：按全场最大值刻度的横向对比条（一眼看出谁 carry） -->
                   <div class="match-detail-bars-cell">
                     <n-tooltip
@@ -496,6 +508,9 @@
                               :style="{ width: bar.width }"
                             />
                           </span>
+                          <span class="match-detail-bar-share font-number">{{
+                            bar.shareText
+                          }}</span>
                         </div>
                       </template>
                       {{ bar.tooltip }}
@@ -625,7 +640,7 @@ const gameMax = computed(() => {
   return { damage, taken, heal }
 })
 
-/** 单名玩家的三根对比条（输出/承伤/治疗）：宽度按全场最大值刻度，占比进 tooltip */
+/** 单名玩家的三根对比条（输出/承伤/治疗）：宽度按全场最大值刻度，队内占比常显在条右侧 */
 function playerBars(player: DetailPlayer) {
   const s = player.stats
   const m = gameMax.value
@@ -640,6 +655,7 @@ function playerBars(player: DetailPlayer) {
     key,
     label,
     valueText: formatCompactNumber(value),
+    shareText: `${teamPct}%`,
     width: `${Math.max(3, Math.round((value / max) * 100))}%`,
     fillClass,
     tooltip: `${label} ${value.toLocaleString()} · 占己方 ${teamPct}%`
@@ -1200,7 +1216,7 @@ defineExpose({
   display: grid;
   /* build 列锁定 216px：弹性只留给玩家列，避免中部出现大片死空间；
      数字列全部右对齐双行，主数值基线全表一条直线 */
-  grid-template-columns: minmax(188px, 1fr) 40px 216px 78px 65px 58px 68px 167px;
+  grid-template-columns: minmax(180px, 1fr) 40px 216px 78px 65px 58px 68px 56px 167px;
   gap: var(--space-6);
   align-items: center;
 }
@@ -1640,9 +1656,18 @@ defineExpose({
 .match-detail-bar-row {
   /* 标签不逐行重复（列头已说明），色彩+顺序+tooltip 即可辨识——条更长更干净 */
   display: grid;
-  grid-template-columns: 44px 1fr;
+  grid-template-columns: 44px 1fr 26px;
   align-items: center;
   gap: var(--space-4);
+}
+
+/* 队内占比：常显，不依赖悬浮提示 */
+.match-detail-bar-share {
+  font-size: var(--font-size-2xs);
+  color: var(--text-tertiary);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 .match-detail-bar-value {

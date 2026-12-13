@@ -60,7 +60,7 @@ function makeAi() {
 // 回归 fixture 已匿名去掉开局时间：补一个，头部日期格式化需要
 const GAME = gameB({
   gameCreationDate: '2026-10-01T12:00:00.000Z',
-  quickScores: { 2: { rating: 8.72, label: '碾压', award: 'MVP' } }
+  quickScores: { 2: { rating: 8.72, label: '碾压', award: 'MVP', participation: 76.4, vision: 31 } }
 })
 
 async function mountModal() {
@@ -94,6 +94,18 @@ describe('MatchDetailModal 记分板红蓝方标注', () => {
     await flushPromises()
     expect(wrapper.find('[data-test="review-tab"]').exists()).toBe(true)
     expect(h.requestPlayer).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('参团、视野与队内占比常显，缺数据时显示「—」', async () => {
+    const wrapper = await mountModal()
+    const cells = wrapper.findAll('[data-test="participation-cell"]').map(cell => cell.text())
+    expect(cells).toHaveLength(GAME.gameDetail.participants.length)
+    expect(cells.filter(text => text === '76%视野 31')).toHaveLength(1)
+    expect(cells.filter(text => text === '——')).toHaveLength(cells.length - 1)
+    const shares = wrapper.findAll('.match-detail-bar-share').map(share => share.text())
+    expect(shares).toHaveLength(cells.length * 3)
+    expect(shares.every(text => /^\d+%$/.test(text))).toBe(true)
     wrapper.unmount()
   })
 

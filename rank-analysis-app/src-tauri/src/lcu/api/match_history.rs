@@ -331,6 +331,84 @@ pub struct QuickScore {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison: Option<DamageComparison>,
+    /// 参团率（0~100）；斗魂竞技场的队伍击杀口径不同，为 `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub participation: Option<f64>,
+    /// 视野得分；对局数据未提供时为 `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<i64>,
+    /// 队内名次；斗魂竞技场或队伍不足两人时为 `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<TeamStanding>,
+}
+
+/// 玩家各项数据的队内名次
+///
+/// 名次从 1 起，数值越大名次越靠前；数值相同则并列同一名次。
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TeamStanding {
+    /// 队伍人数，前端据此判断「队内垫底」
+    pub size: u8,
+    pub damage: u8,
+    pub gold: u8,
+    pub participation: u8,
+    pub taken: u8,
+    pub heal: u8,
+    /// 任一队友缺视野得分时不排名
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<u8>,
+    /// 战绩卡第三格展示的指标：`participation` / `taken` / `heal` / `vision`
+    pub highlight: String,
+}
+
+/// 计算玩家的队内名次，并挑出战绩卡第三格展示的指标
+///
+/// # 参数
+/// - `player`: 被评价的玩家
+/// - `team`: 同队全部玩家（含 `player` 本人）
+///
+/// # 行为
+/// - 队伍不足两人时返回 `None`，单人无名次可言
+/// - 第三格在参团、承伤、治疗、视野里取名次最靠前的一项；并列时按此顺序取前者
+/// - 数值为 0 的承伤、治疗、视野不参与挑选，避免「全队都是 0 所以并列第 1」
+fn team_standing(player: &SnapshotPlayer, team: &[&SnapshotPlayer]) -> Option<TeamStanding> {
+    if team.len() < 2 {
+        return None;
+    }
+    let rank = |value: fn(&SnapshotPlayer) -> f64| {
+        1 + team
+            .iter()
+            .filter(|mate| value(mate) > value(player))
+            .count() as u8
+    };
+    let participation = rank(|p| p.kill_participation);
+    let taken = rank(|p| p.taken as f64);
+    let heal = rank(|p| p.heal as f64);
+    let vision = team
+        .iter()
+        .all(|mate| mate.ward_score.is_some())
+        .then(|| rank(|p| p.ward_score.unwrap_or(0) as f64));
+    let highlight = [
+        ("participation", Some(participation), true),
+        ("taken", Some(taken), player.taken > 0),
+        ("heal", Some(heal), player.heal > 0),
+        ("vision", vision, player.ward_score.unwrap_or(0) > 0),
+    ]
+    .into_iter()
+    .filter(|(_, _, eligible)| *eligible)
+    .filter_map(|(name, rank, _)| rank.map(|rank| (name, rank)))
+    .min_by_key(|(_, rank)| *rank)
+    .map_or("participation", |(name, _)| name);
+    Some(TeamStanding {
+        size: team.len() as u8,
+        damage: rank(|p| p.damage as f64),
+        gold: rank(|p| p.gold as f64),
+        participation,
+        taken,
+        heal,
+        vision,
+        highlight: highlight.to_owned(),
+    })
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -416,7 +494,19 @@ impl Game {
         ));
         let snapshot = &analysis.snapshot;
         let mut best = [None, None];
+        let arena = snapshot.game_mode == "CHERRY";
         for (player, score) in snapshot.players.iter().zip(&analysis.scores) {
+            // 斗魂的 teamId 是 9 人大组，不是真实小队，名次没有意义
+            let standing = (!arena)
+                .then(|| {
+                    let team: Vec<_> = snapshot
+                        .players
+                        .iter()
+                        .filter(|mate| mate.team_id == player.team_id)
+                        .collect();
+                    team_standing(player, &team)
+                })
+                .flatten();
             let cell = lookup_thresholds(
                 &DEFAULT_SCORING_DATA.thresholds,
                 snapshot.queue_id,
@@ -437,12 +527,16 @@ impl Game {
                     rating,
                     label: score.label.as_str().to_owned(),
                     award: String::new(),
-                    summary: quick_summary(player, snapshot.game_mode == "CHERRY"),
+                    summary: quick_summary(player, arena),
                     comparison: damage_comparison(
                         player,
                         snapshot.queue_id,
                         snapshot.mode_context.has_lanes,
                     ),
+                    // 击杀与助攻之和理论上不超过队伍击杀，异常数据时封顶
+                    participation: (!arena).then(|| player.kill_participation.min(100.0)),
+                    vision: player.ward_score,
+                    standing,
                 },
             );
         }
@@ -612,6 +706,67 @@ mod mvp_score_tests {
         game.calculate_scores();
         assert!(!game.quick_scores[&1].summary.contains("全队"));
         assert!(game.quick_scores[&1].comparison.is_none());
+    }
+
+    #[test]
+    fn standing_ranks_within_team_and_skips_solo_or_arena() {
+        let mut game = game_with_me(carry()).games.games.remove(0);
+        game.calculate_scores();
+        let carry = game.quick_scores[&2].standing.clone().unwrap();
+        assert_eq!((carry.size, carry.damage, carry.gold), (2, 1, 1));
+        let farmer = game.quick_scores[&1].standing.clone().unwrap();
+        assert_eq!((farmer.damage, farmer.gold, farmer.taken), (2, 2, 2));
+        assert!(
+            game.quick_scores[&6].standing.is_none(),
+            "队里只有一人时不排名"
+        );
+        assert_eq!(
+            game.quick_scores[&2].participation,
+            Some(100.0),
+            "异常数据封顶 100"
+        );
+        game.game_mode = "CHERRY".to_owned();
+        game.queue_id = 1700;
+        game.calculate_scores();
+        assert!(game
+            .quick_scores
+            .values()
+            .all(|score| score.standing.is_none() && score.participation.is_none()));
+    }
+
+    #[test]
+    fn highlight_prefers_best_rank_then_participation_and_ignores_zero_values() {
+        let game = LcuGame::from_app_game(&game_with_me(carry()).games.games[0]).unwrap();
+        let players = analyze(&from_lcu(&game, None, &NameTable::default(), None))
+            .snapshot
+            .players;
+        let mut me = players[0].clone();
+        let mut mate = players[1].clone();
+        let pick =
+            |me: &SnapshotPlayer, mate: &SnapshotPlayer| team_standing(me, &[me, mate]).unwrap();
+        // 参团、承伤并列第 1：取参团
+        (me.kill_participation, mate.kill_participation) = (80.0, 40.0);
+        (me.taken, mate.taken) = (30_000, 10_000);
+        (me.heal, mate.heal) = (0, 0);
+        (me.ward_score, mate.ward_score) = (None, None);
+        let standing = pick(&me, &mate);
+        assert_eq!(standing.highlight, "participation");
+        assert_eq!(standing.vision, None, "缺视野得分时不排名");
+        assert_eq!(standing.heal, 1, "数值相同并列第 1");
+        // 参团落后、承伤第 1：取承伤；治疗全队为 0 虽并列第 1 但不参与挑选
+        me.kill_participation = 20.0;
+        assert_eq!(pick(&me, &mate).highlight, "taken");
+        // 只有视野领先
+        (me.taken, mate.taken) = (5_000, 10_000);
+        (me.ward_score, mate.ward_score) = (Some(60), Some(20));
+        let standing = pick(&me, &mate);
+        assert_eq!(
+            (standing.highlight.as_str(), standing.vision),
+            ("vision", Some(1))
+        );
+        // 各项都落后：回到参团
+        me.ward_score = Some(5);
+        assert_eq!(pick(&me, &mate).highlight, "participation");
     }
 
     #[test]
