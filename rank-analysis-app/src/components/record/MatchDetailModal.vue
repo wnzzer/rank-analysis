@@ -175,12 +175,14 @@
             <div class="match-detail-team-card">
               <div class="match-detail-column-header">
                 <span>玩家</span>
+                <span class="match-detail-header-right">简评</span>
                 <span>技能 / {{ usesAugments ? '海克斯' : '符文' }} / 装备</span>
                 <span class="match-detail-header-right">KDA</span>
                 <span class="match-detail-header-right">金钱</span>
                 <span class="match-detail-header-right">补兵</span>
-                <span class="match-detail-header-right">推塔</span>
-                <span class="match-detail-bars-header">输出 / 承伤 / 治疗</span>
+                <span class="match-detail-header-right">推塔 / 伤转</span>
+                <span class="match-detail-header-right">参团 / 视野</span>
+                <span class="match-detail-bars-header">输出 / 承伤 / 治疗 · 队内占比</span>
               </div>
 
               <div class="match-detail-team-rows">
@@ -230,8 +232,7 @@
                                 >{{ player.mvpTag }}</span
                               >
                             </template>
-                            综合评分 {{ player.score.toFixed(1) }} ·
-                            KDA/输出/参团/承伤/经济/补刀/推塔 七维加权
+                            {{ player.win ? '胜方' : '败方' }}简评最高
                           </n-tooltip>
                           <span class="match-detail-player-display">{{ player.displayName }}</span>
                           <n-button
@@ -294,6 +295,23 @@
                     </div>
                   </div>
 
+                  <button
+                    v-if="player.score !== null"
+                    type="button"
+                    class="match-detail-rating font-number"
+                    :class="
+                      player.score >= 8
+                        ? 'match-detail-rating--great'
+                        : player.score >= 5
+                          ? 'match-detail-rating--good'
+                          : ''
+                    "
+                    :title="`${player.scoreLabel} · 终局表现百分位 ÷ 10，纳入时间线后可能变化。点击查看该玩家复盘`"
+                    @click.stop="openReview(player.participantId)"
+                  >
+                    {{ player.score.toFixed(1) }}
+                  </button>
+                  <span v-else class="match-detail-header-right">—</span>
                   <div class="match-detail-build-cell">
                     <div class="match-detail-build-topline">
                       <div class="match-detail-spells">
@@ -446,9 +464,27 @@
                     <div class="font-number">
                       {{ formatCompactNumber(player.stats.damageDealtToTurrets) }}
                     </div>
-                    <!-- 占位副行：撑出与相邻双行列一致的高度，主数值基线全表拉直 -->
-                    <div class="match-detail-cell-sub match-detail-cell-sub--ghost font-number">
-                      0
+                    <div
+                      class="match-detail-cell-sub font-number"
+                      title="伤害转化率 = 对英雄伤害 ÷ 获得金币"
+                    >
+                      {{
+                        formatDamageConversion(
+                          player.stats.totalDamageDealtToChampions,
+                          player.stats.goldEarned
+                        )
+                      }}
+                    </div>
+                  </div>
+
+                  <div class="match-detail-value-cell" data-test="participation-cell">
+                    <div class="font-number">
+                      {{
+                        player.participation === null ? '—' : `${Math.round(player.participation)}%`
+                      }}
+                    </div>
+                    <div class="match-detail-cell-sub font-number">
+                      {{ player.vision === null ? '—' : `视野 ${player.vision}` }}
                     </div>
                   </div>
 
@@ -472,6 +508,9 @@
                               :style="{ width: bar.width }"
                             />
                           </span>
+                          <span class="match-detail-bar-share font-number">{{
+                            bar.shareText
+                          }}</span>
                         </div>
                       </template>
                       {{ bar.tooltip }}
@@ -516,7 +555,7 @@ import ReviewTab from './review/ReviewTab.vue'
 import LazyImg from '@renderer/components/common/LazyImg.vue'
 import PlayerNoteBadge from '@renderer/components/common/PlayerNoteBadge.vue'
 import { deathsColor, kdaColor } from '@renderer/utils/colors'
-import { formatCompactNumber } from '@renderer/utils/format'
+import { formatCompactNumber, formatDamageConversion } from '@renderer/utils/format'
 import { augmentRarityClass } from '@renderer/utils/augment'
 import { useRecordAssets } from '@renderer/composables/useRecordAssets'
 import {
@@ -601,7 +640,7 @@ const gameMax = computed(() => {
   return { damage, taken, heal }
 })
 
-/** 单名玩家的三根对比条（输出/承伤/治疗）：宽度按全场最大值刻度，占比进 tooltip */
+/** 单名玩家的三根对比条（输出/承伤/治疗）：宽度按全场最大值刻度，队内占比常显在条右侧 */
 function playerBars(player: DetailPlayer) {
   const s = player.stats
   const m = gameMax.value
@@ -616,6 +655,7 @@ function playerBars(player: DetailPlayer) {
     key,
     label,
     valueText: formatCompactNumber(value),
+    shareText: `${teamPct}%`,
     width: `${Math.max(3, Math.round((value / max) * 100))}%`,
     fillClass,
     tooltip: `${label} ${value.toLocaleString()} · 占己方 ${teamPct}%`
@@ -1176,7 +1216,7 @@ defineExpose({
   display: grid;
   /* build 列锁定 216px：弹性只留给玩家列，避免中部出现大片死空间；
      数字列全部右对齐双行，主数值基线全表一条直线 */
-  grid-template-columns: minmax(188px, 1fr) 216px 84px 78px 72px 68px 180px;
+  grid-template-columns: minmax(180px, 1fr) 40px 216px 78px 65px 58px 68px 56px 167px;
   gap: var(--space-6);
   align-items: center;
 }
@@ -1346,7 +1386,6 @@ defineExpose({
   gap: var(--space-4);
 }
 
-/* MVP/SVP 章：金/银双档，WeGame 式综合评分的胜败双方最高分 */
 .match-detail-mvp-chip {
   --chip-color: var(--accent-gold);
   padding: 1px var(--space-6);
@@ -1585,9 +1624,24 @@ defineExpose({
   line-height: 1.2;
 }
 
-/* 占位副行：仅撑高度不显示——让单行列与双行列的主数值基线对齐 */
-.match-detail-cell-sub--ghost {
-  visibility: hidden;
+.match-detail-rating {
+  justify-self: end;
+  font-size: var(--font-size-md);
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  padding: 4px 0 4px 4px;
+  cursor: pointer;
+}
+.match-detail-rating:hover {
+  text-decoration: underline;
+}
+.match-detail-rating--good {
+  color: var(--accent-sky);
+}
+.match-detail-rating--great {
+  color: var(--accent-gold);
 }
 
 /* 输出/承伤/治疗对比条：值 + 按全场最大值刻度的横向条。
@@ -1602,9 +1656,18 @@ defineExpose({
 .match-detail-bar-row {
   /* 标签不逐行重复（列头已说明），色彩+顺序+tooltip 即可辨识——条更长更干净 */
   display: grid;
-  grid-template-columns: 44px 1fr;
+  grid-template-columns: 44px 1fr 26px;
   align-items: center;
   gap: var(--space-4);
+}
+
+/* 队内占比：常显，不依赖悬浮提示 */
+.match-detail-bar-share {
+  font-size: var(--font-size-2xs);
+  color: var(--text-tertiary);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
 }
 
 .match-detail-bar-value {
