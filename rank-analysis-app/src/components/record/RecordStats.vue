@@ -141,8 +141,8 @@ const places = computed(() => {
 .rating {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-weight: 600;
+  gap: 7px;
+  font-weight: 400;
 }
 .rating.great {
   color: var(--accent-gold);
@@ -156,7 +156,7 @@ const places = computed(() => {
   align-items: center;
   gap: 4px;
   font-size: var(--font-size-xl);
-  font-weight: 700;
+  font-weight: 600;
   line-height: 24px;
   letter-spacing: 0;
 }
@@ -215,7 +215,7 @@ const places = computed(() => {
 }
 .place b {
   font-size: var(--font-size-base);
-  font-weight: 500;
+  font-weight: 400;
   letter-spacing: 0;
 }
 .place .first {
