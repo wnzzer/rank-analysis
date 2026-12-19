@@ -100,6 +100,10 @@ function onFallback(next: RuneFallback): void {
       <n-switch :value="enabled" @update:value="onToggle" />
     </template>
 
+    <div class="presets-empty">
+      手动和自动应用共用一张常规符文页「Rank Analysis (RA)」。首次使用需留出一个空位，之后只更新这张页。
+    </div>
+
     <!-- 开关关闭时整体降透明度：方案仍可管理，但一眼能看出当前不生效 -->
     <div :class="{ 'runes-inactive': !enabled }">
       <div class="section-title">我的符文方案（先匹配这里）</div>

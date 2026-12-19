@@ -199,7 +199,6 @@
           :auto-apply="autoApplyRunes"
           :paused="runeControl.paused"
           :pausing="pausingRunes || runeControl.revision < 0"
-          :guarded="guardedRunes"
           @toggle-pause="toggleRunePause"
           :locked="myPlayer?.pickState === 'locked'"
           :is-auto-target="
@@ -547,14 +546,12 @@ const autoApplyRunes = ref(false)
 type RuneControl = { paused: boolean; revision: number }
 const runeControl = ref<RuneControl>({ paused: false, revision: -1 })
 const pausingRunes = ref(false)
-const guardedRunes = ref(false)
 function updateRuneControl(state: RuneControl) {
   if (state && state.revision >= runeControl.value.revision) runeControl.value = state
 }
 watch(
   () => sessionData.phase,
   (phase, _, cleanup) => {
-    guardedRunes.value = false
     runeControl.value = { paused: false, revision: -1 }
     if (phase !== 'ChampSelect') return
     let active = true
@@ -569,8 +566,6 @@ watch(
       .then(async () => {
         const state = await invoke<RuneControl>('get_rune_control')
         if (active) updateRuneControl(state)
-        const last = await invoke('get_last_applied_rune')
-        if (active && last) guardedRunes.value = true
       })
       .catch(() => {})
   },
@@ -607,7 +602,6 @@ onMounted(async () => {
 async function handleApplyRunes(): Promise<void> {
   const fromPreset = championBuild.selected.value?.source === 'preset'
   const result = await championBuild.apply()
-  if (result?.ok) guardedRunes.value = true
   if (!result || result.ok) return
   const stale = fromPreset && result.reason === 'lcu_rejected'
   message.error(applyFailureText(result.reason) + (stale ? '，方案可能已过期，可重新记住' : ''))

@@ -79,7 +79,6 @@ interface Props {
   applyState?: ApplyState
   autoApply?: boolean
   paused?: boolean
-  guarded?: boolean
   locked?: boolean
   isAutoTarget?: boolean
   remembered?: boolean
@@ -193,8 +192,8 @@ describe('BuildRecommendBar 按钮', () => {
     await wrapper.get('.build-pause').trigger('click')
     expect(wrapper.emitted('toggle-pause')).toHaveLength(1)
   })
-  it('未开启自动应用时也能暂停手动方案的守护', () => {
-    expect(mountBar({ guarded: true }).get('.build-pause').text()).toBe('本局暂停符文守护')
+  it('手动模式应用成功后也不显示暂停按钮', () => {
+    expect(mountBar({ applyState: 'applied' }).find('.build-pause').exists()).toBe(false)
     expect(mountBar().find('.build-pause').exists()).toBe(false)
   })
   it('手动模式：应用符文，点击发出 apply', async () => {
