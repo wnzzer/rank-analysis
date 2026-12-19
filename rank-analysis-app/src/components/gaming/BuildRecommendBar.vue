@@ -26,7 +26,6 @@ const props = withDefaults(
     autoApply?: boolean
     paused?: boolean
     pausing?: boolean
-    guarded?: boolean
     /** 我是否已锁定英雄——自动应用只在锁定后写入 */
     locked?: boolean
     /** 选中的正是自动任务会写的那张（且未被手动接管） */
@@ -137,10 +136,7 @@ const applyDisabled = computed(() => props.applyState === 'applying' || autoWait
     <span class="sk build-sk-card" />
     <span class="sk build-sk-card" />
   </div>
-  <div
-    v-if="(!loading && options.length) || autoApply || guarded || paused"
-    class="build-bar sk-reveal"
-  >
+  <div v-if="(!loading && options.length) || autoApply || paused" class="build-bar sk-reveal">
     <div v-if="!loading && options.length" class="build-cards">
       <n-tooltip v-for="o in options" :key="o.key" trigger="hover" placement="bottom-start">
         <template #trigger>
@@ -225,23 +221,15 @@ const applyDisabled = computed(() => props.applyState === 'applying' || autoWait
           </button>
         </template>
         <button
-          v-if="autoApply || guarded || paused || applyState === 'applied'"
+          v-if="autoApply || paused"
           type="button"
           class="build-remember build-pause"
           :aria-pressed="paused"
           :disabled="pausing"
-          title="仅本次选人有效；暂停自动写入和补写，不撤销当前符文"
+          title="仅本次选人有效；暂停自动写入，不撤销当前符文"
           @click="$emit('toggle-pause')"
         >
-          {{
-            paused
-              ? autoApply
-                ? '恢复自动应用'
-                : '恢复符文守护'
-              : autoApply
-                ? '本局暂停自动应用'
-                : '本局暂停符文守护'
-          }}
+          {{ paused ? '恢复自动应用' : '本局暂停自动应用' }}
         </button>
       </div>
     </div>

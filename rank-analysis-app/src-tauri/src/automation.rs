@@ -5,7 +5,7 @@
 //! - 自动开始寻找对局
 //! - 自动选择英雄
 //! - 自动禁用英雄
-//! - 自动应用推荐符文（临时符文页）
+//! - 自动应用推荐符文（专用常规符文页）
 //!
 //! # 架构
 //!
@@ -1022,15 +1022,7 @@ async fn start_ban_champion() -> Result<(), String> {
 /// 日志转发时刷满 error；内容一变（换人 / 构筑刷新）重新计数。
 const MAX_RUNE_APPLY_ATTEMPTS: u32 = 3;
 
-/// 同一选人期内同一份内容最多补写几次。
-///
-/// 客户端的符文推荐器抢一次我们抢回一次，正常一个选人期只会发生一两次（真机实测）。
-/// 设上限是防最坏情况下两边每 2s 互相改写：那样符文页会在客户端里可见地来回跳。
-const MAX_RUNE_REASSERTS: u32 = 5;
-
-/// 「最近一份内容」的次数计数：失败重试与被抢后的补写共用。
-///
-/// 只跟踪最近一份内容：内容一变（换人 / 构筑刷新）就重新计数。
+/// 同一份构筑的连续写入失败次数。
 #[derive(Debug, Default, Clone, PartialEq)]
 struct KeyedAttempts {
     key: Option<crate::command::rune_page::AppliedKey>,
@@ -1049,44 +1041,17 @@ impl KeyedAttempts {
     }
 
     /// 该内容是否已到上限
-    fn reached(&self, key: &crate::command::rune_page::AppliedKey, limit: u32) -> bool {
-        self.key.as_ref() == Some(key) && self.count >= limit
+    fn reached(&self, key: &crate::command::rune_page::AppliedKey) -> bool {
+        self.key.as_ref() == Some(key) && self.count >= MAX_RUNE_APPLY_ATTEMPTS
     }
 }
 
-/// 本 tick 是否要写符文页。
-///
-/// 不能用「本局只执行一次」（锁定后仍能换人），也不能照搬 BP 的「每 tick 无脑重试」
-/// ——BP 的 PATCH 幂等，符文写入每次都让客户端可见地切一次页。所以按写入内容比较：
-/// 还没写过这套就写，失败到上限就不写。
-///
-/// **只比「我们自己记的写入内容」不够**：客户端自带的符文推荐器会在我们写完之后把
-/// 当前的临时页原地改写成它的推荐（真机时序：我们 11:12:28 建页 → 客户端 11:14:25
-/// 改写并切页 → 进游戏用的是它的基石）。所以写过之后还要看客户端**实际当前页**：
-/// 被改掉了就抢回来，用户自己切到持久页则视为接管、不抢。
 fn should_apply_runes(
     key: &crate::command::rune_page::AppliedKey,
     last_applied: Option<&crate::command::rune_page::AppliedKey>,
-    current: crate::command::rune_page::CurrentPage,
     failures: &KeyedAttempts,
-    reasserts: &KeyedAttempts,
 ) -> bool {
-    use crate::command::rune_page::CurrentPage;
-
-    if failures.reached(key, MAX_RUNE_APPLY_ATTEMPTS) {
-        return false;
-    }
-    if last_applied != Some(key) {
-        return true;
-    }
-    // 已经写过这套：只有「被抢走」才补写
-    current == CurrentPage::Reclaimable && !reasserts.reached(key, MAX_RUNE_REASSERTS)
-}
-
-/// 离开选人期：清空写入记录、失败与补写计数，下一局从头来。
-fn reset_rune_apply_state(failures: &mut KeyedAttempts, reasserts: &mut KeyedAttempts) {
-    *failures = KeyedAttempts::default();
-    *reasserts = KeyedAttempts::default();
+    last_applied != Some(key) && !failures.reached(key)
 }
 
 /// 推给前端的自动应用结果（`rune-apply-result` 事件）
@@ -1108,7 +1073,7 @@ struct RuneApplyEvent {
 /// 没有时按 `settings.auto.runeFallback` 决定是否用 OP.GG 推荐兜底；用户本次选人期
 /// 手动应用过的英雄 + 分路不再写（手动接管）。
 ///
-/// 写入走 `apply_rune_page_core`（原地改写自己的临时页，绝不 DELETE），结果经
+/// 写入走 `apply_automatic`，结果经
 /// `rune-apply-result` 事件推给推荐栏。
 async fn start_apply_runes_automation(app: tauri::AppHandle) {
     use tauri::{Emitter, Manager};
@@ -1117,7 +1082,6 @@ async fn start_apply_runes_automation(app: tauri::AppHandle) {
     let mut ticker = interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut failures = KeyedAttempts::default();
-    let mut reasserts = KeyedAttempts::default();
 
     loop {
         ticker.tick().await;
@@ -1125,7 +1089,7 @@ async fn start_apply_runes_automation(app: tauri::AppHandle) {
         match get_phase().await {
             Ok(phase) if phase == CHAMPSELECT => {}
             Ok(_) => {
-                reset_rune_apply_state(&mut failures, &mut reasserts);
+                failures = KeyedAttempts::default();
                 continue;
             }
             Err(_) => continue,
@@ -1202,30 +1166,8 @@ async fn start_apply_runes_automation(app: tauri::AppHandle) {
 
         let key = rune_page::AppliedKey::of(me.champion_id, &target.position, &rune);
         let last = rune_page::last_applied();
-        let current = if let Some((_, previous)) = rune_page::last_applied_rune() {
-            match rune_page::fetch_current_page().await {
-                Ok(page) => rune_page::observe_page(&app, ticket, page.as_ref(), &previous),
-                Err(e) => {
-                    log::debug!("apply runes: read current page failed: {}", e);
-                    rune_page::CurrentPage::Unknown
-                }
-            }
-        } else {
-            rune_page::CurrentPage::Unknown
-        };
-        if !should_apply_runes(&key, last.as_ref(), current, &failures, &reasserts) {
+        if !should_apply_runes(&key, last.as_ref(), &failures) {
             continue;
-        }
-        // 写过又要再写 = 被客户端推荐器抢走后的补写，单独计数防两边来回改写
-        let reasserting = last.as_ref() == Some(&key);
-        if reasserting {
-            reasserts.record(&key);
-            log::info!(
-                "符文页被改写，抢回（第 {}/{} 次，英雄 {}）",
-                reasserts.count,
-                MAX_RUNE_REASSERTS,
-                me.champion_id
-            );
         }
 
         let Some(result) =
@@ -1233,7 +1175,9 @@ async fn start_apply_runes_automation(app: tauri::AppHandle) {
         else {
             continue;
         };
-        if !result.ok {
+        if result.ok {
+            failures = KeyedAttempts::default();
+        } else {
             failures.record(&key);
             log::error!(
                 "Auto apply runes failed ({}/{}): {:?}",
@@ -1241,117 +1185,6 @@ async fn start_apply_runes_automation(app: tauri::AppHandle) {
                 MAX_RUNE_APPLY_ATTEMPTS,
                 result.reason
             );
-        }
-        let event = RuneApplyEvent {
-            champion_id: key.champion_id,
-            perk_ids: key.perk_ids,
-            ok: result.ok,
-            reason: result.reason,
-        };
-        if let Err(e) = app.emit("rune-apply-result", &event) {
-            log::warn!("emit rune-apply-result failed: {}", e);
-        }
-    }
-}
-
-/// 守护任务这一 tick 该不该管：补写归谁负责。
-///
-/// 自动应用开着、且最后写的那套不是用户手动选的——那是自动任务写的，被抢后由它自己
-/// 补写（它还要顺带处理换人、方案变更），守护任务不插手，免得两边同一秒各写一次。
-/// 其余情况（开关没开，或用户手动应用过）自动任务都不会管，由守护任务兜住。
-fn rune_guard_is_responsible(auto_apply_on: bool, manual_override: bool) -> bool {
-    !auto_apply_on || manual_override
-}
-
-/// 符文页守护任务：把「本次选人期我们最后写的那套符文」守到进游戏。
-///
-/// **无条件启动**，不看 `settings.auto.applyRunesSwitch`。要防的是客户端自带的符文推荐器：
-/// 它会在选人期收尾、开局前几秒把当前的临时页原地改写成它的推荐。自动应用的任务自己会
-/// 抢回来，但用户**手动**应用的那套此前没人管——真机 2026-11-21：用户手动应用了致命节奏，
-/// 开局前 9 秒被推荐器改成强攻，进游戏带的是强攻。
-///
-/// 只抢「被推荐器改走」的页；用户自己换页、或在客户端里亲手改了我们那页，都算用户的
-/// 决定，不动（判定见 `rune_page::inspect_current_page`）。用户换了英雄也不动——那套
-/// 符文是给原来的英雄配的。
-async fn start_rune_guard_automation(app: tauri::AppHandle) {
-    use crate::command::rune_page;
-    use tauri::Emitter;
-
-    log::info!("Starting rune page guard (always-on)");
-    let mut ticker = interval(Duration::from_secs(2));
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut reasserts = KeyedAttempts::default();
-
-    loop {
-        ticker.tick().await;
-
-        match get_phase().await {
-            Ok(phase) if phase == CHAMPSELECT => {}
-            Ok(_) => {
-                reasserts = KeyedAttempts::default();
-                continue;
-            }
-            Err(_) => continue,
-        }
-        let Some(ticket) = rune_page::get_rune_control().ticket() else {
-            continue;
-        };
-        let Some((key, rune)) = rune_page::last_applied_rune() else {
-            continue;
-        };
-        let auto_on = switch_enabled("settings.auto.applyRunesSwitch").await;
-        let manual = rune_page::is_manual_override(key.champion_id, &key.position);
-        if !rune_guard_is_responsible(auto_on, manual) {
-            continue;
-        }
-
-        // 用户换了英雄：那套符文不再适用，不守
-        let Ok(session) = get_champion_select_session().await else {
-            continue;
-        };
-        let Ok(me) = crate::lcu::api::summoner::Summoner::get_my_summoner().await else {
-            continue;
-        };
-        let my_champion = session
-            .my_team
-            .iter()
-            .find(|p| p.puuid == me.puuid)
-            .map(crate::lcu::api::champion_select::display_champion_id)
-            .unwrap_or(0);
-        if my_champion != 0 && my_champion != key.champion_id {
-            continue;
-        }
-
-        let current = match rune_page::fetch_current_page().await {
-            Ok(page) => rune_page::observe_page(&app, ticket, page.as_ref(), &rune),
-            Err(e) => {
-                log::debug!("rune guard: read current page failed: {}", e);
-                continue;
-            }
-        };
-        let done = if reasserts.key.as_ref() == Some(&key) {
-            reasserts.count
-        } else {
-            0
-        };
-        if !rune_page::guard_should_reassert(current, done, MAX_RUNE_REASSERTS) {
-            continue;
-        }
-        reasserts.record(&key);
-        log::info!(
-            "符文页被客户端推荐器改写，抢回（第 {}/{} 次，英雄 {}）",
-            reasserts.count,
-            MAX_RUNE_REASSERTS,
-            key.champion_id
-        );
-
-        let Some(result) =
-            rune_page::apply_automatic(ticket, key.champion_id, &key.position, &rune).await
-        else {
-            continue;
-        };
-        if !result.ok {
-            log::warn!("rune guard: reassert failed: {:?}", result.reason);
         }
         let event = RuneApplyEvent {
             champion_id: key.champion_id,
@@ -1387,8 +1220,6 @@ async fn init_run_automation(app: tauri::AppHandle) {
 
     // 决策快照求值：无条件常驻，未开自动化的用户也能看到建议带
     manager.start_task("bp_decision", start_bp_decision_automation(app.clone()));
-    // 符文页守护：同样无条件常驻——手动应用的符文也要防客户端推荐器在开局前改走
-    manager.start_task("rune_guard", start_rune_guard_automation(app.clone()));
 
     // 检查配置并启动对应的自动化任务
     match get_config("settings.auto.startMatchSwitch").await {
@@ -1683,18 +1514,7 @@ mod tests {
 #[cfg(test)]
 mod apply_runes_tests {
     use super::*;
-    use crate::command::rune_page::{last_applied, record_applied, AppliedKey, CurrentPage};
-
-    #[test]
-    fn rune_guard_should_cover_what_the_auto_task_does_not() {
-        // 自动应用没开：没人管，守护任务兜住
-        assert!(rune_guard_is_responsible(false, false));
-        assert!(rune_guard_is_responsible(false, true));
-        // 开着但用户手动应用过：自动任务会跳过这个英雄，守护任务兜住
-        assert!(rune_guard_is_responsible(true, true));
-        // 开着且是自动任务写的：它自己会补写，守护任务不插手
-        assert!(!rune_guard_is_responsible(true, false));
-    }
+    use crate::command::rune_page::AppliedKey;
 
     fn key(champion_id: i32, last_perk: i32) -> AppliedKey {
         AppliedKey {
@@ -1706,190 +1526,27 @@ mod apply_runes_tests {
         }
     }
 
-    /// 失败与补写两个计数器的初值
-    fn fresh() -> (KeyedAttempts, KeyedAttempts) {
-        (KeyedAttempts::default(), KeyedAttempts::default())
-    }
-
     #[test]
-    fn should_skip_when_our_page_is_still_the_current_page() {
-        let k = key(157, 5001);
-        let (failures, reasserts) = fresh();
-        assert!(!should_apply_runes(
-            &k,
-            Some(&k),
-            CurrentPage::Matches,
-            &failures,
-            &reasserts
-        ));
-    }
-
-    #[test]
-    fn should_reclaim_when_client_rewrote_our_temporary_page() {
-        // 真机根因：客户端自带的符文推荐器在我们写完后把当前的临时页改成它的推荐。
-        // 只比 LAST_APPLIED 会以为「已应用」，于是整局用的都是它的基石。
-        let k = key(157, 5001);
-        let (failures, reasserts) = fresh();
-        assert!(should_apply_runes(
-            &k,
-            Some(&k),
-            CurrentPage::Reclaimable,
-            &failures,
-            &reasserts
-        ));
-    }
-
-    #[test]
-    fn should_not_fight_user_who_picked_their_own_page() {
-        let k = key(157, 5001);
-        let (failures, reasserts) = fresh();
-        assert!(!should_apply_runes(
-            &k,
-            Some(&k),
-            CurrentPage::UserOwned,
-            &failures,
-            &reasserts
-        ));
-    }
-
-    #[test]
-    fn should_keep_old_behaviour_when_current_page_cannot_be_read() {
-        // 观测失败不该改变决策：写过就不再写（老行为），免得读不到当前页时每 2s 刷一次页
-        let k = key(157, 5001);
-        let (failures, reasserts) = fresh();
-        assert!(!should_apply_runes(
-            &k,
-            Some(&k),
-            CurrentPage::Unknown,
-            &failures,
-            &reasserts
-        ));
-    }
-
-    #[test]
-    fn should_rewrite_when_champion_or_content_changes() {
-        let (failures, reasserts) = fresh();
-        // 还没写过这套：当前页是谁的都要写（此时当前页通常正是用户自己的持久页）
-        for current in [
-            CurrentPage::Unknown,
-            CurrentPage::UserOwned,
-            CurrentPage::Matches,
-        ] {
-            assert!(should_apply_runes(
-                &key(157, 5001),
-                None,
-                current,
-                &failures,
-                &reasserts
-            ));
+    fn only_apply_new_content_after_success() {
+        let applied = key(157, 5001);
+        let failures = KeyedAttempts::default();
+        assert!(should_apply_runes(&applied, None, &failures));
+        assert!(!should_apply_runes(&applied, Some(&applied), &failures));
+        for changed in [key(86, 5001), key(157, 5002)] {
+            assert!(should_apply_runes(&changed, Some(&applied), &failures));
         }
-        assert!(
-            should_apply_runes(
-                &key(86, 5001),
-                Some(&key(157, 5001)),
-                CurrentPage::UserOwned,
-                &failures,
-                &reasserts
-            ),
-            "换人"
-        );
-        assert!(
-            should_apply_runes(
-                &key(157, 5011),
-                Some(&key(157, 5001)),
-                CurrentPage::Matches,
-                &failures,
-                &reasserts
-            ),
-            "数据刷新出了不同构筑"
-        );
     }
 
     #[test]
-    fn should_stop_retrying_same_content_after_max_failures() {
-        let k = key(157, 5001);
-        let (mut failures, reasserts) = fresh();
+    fn limit_failed_attempts_for_the_same_content() {
+        let target = key(157, 5001);
+        let mut failures = KeyedAttempts::default();
         for _ in 0..MAX_RUNE_APPLY_ATTEMPTS {
-            assert!(should_apply_runes(
-                &k,
-                None,
-                CurrentPage::Unknown,
-                &failures,
-                &reasserts
-            ));
-            failures.record(&k);
+            assert!(should_apply_runes(&target, None, &failures));
+            failures.record(&target);
         }
-        assert!(
-            !should_apply_runes(&k, None, CurrentPage::Unknown, &failures, &reasserts),
-            "同一内容失败到上限后不再刷"
-        );
-        assert!(
-            should_apply_runes(
-                &key(86, 5001),
-                None,
-                CurrentPage::Unknown,
-                &failures,
-                &reasserts
-            ),
-            "内容变了重新计数"
-        );
-    }
-
-    #[test]
-    fn should_stop_reclaiming_same_content_after_max_reasserts() {
-        // 最坏情况：客户端每次都把我们的页改回去。抢到上限就停手，
-        // 否则两边每 2s 互相改写，符文页会在客户端里可见地来回跳。
-        let k = key(157, 5001);
-        let (failures, mut reasserts) = fresh();
-        for _ in 0..MAX_RUNE_REASSERTS {
-            assert!(should_apply_runes(
-                &k,
-                Some(&k),
-                CurrentPage::Reclaimable,
-                &failures,
-                &reasserts
-            ));
-            reasserts.record(&k);
-        }
-        assert!(
-            !should_apply_runes(
-                &k,
-                Some(&k),
-                CurrentPage::Reclaimable,
-                &failures,
-                &reasserts
-            ),
-            "抢到上限后停手"
-        );
-        assert!(
-            should_apply_runes(
-                &key(86, 5001),
-                None,
-                CurrentPage::Reclaimable,
-                &failures,
-                &reasserts
-            ),
-            "换了内容重新计数"
-        );
-    }
-
-    #[test]
-    fn leaving_champ_select_should_clear_applied_record_and_counters() {
-        let k = key(157, 5001);
-        record_applied(k.clone());
-        let (mut failures, mut reasserts) = fresh();
-        failures.record(&k);
-        reasserts.record(&k);
-
-        reset_rune_apply_state(&mut failures, &mut reasserts);
-        crate::command::rune_page::clear_applied();
-        assert!(last_applied().is_none());
-        assert!(
-            crate::command::rune_page::owned_page_id().is_none(),
-            "自有页 id 的生命周期也是一次选人期"
-        );
-        assert_eq!(failures, KeyedAttempts::default());
-        assert_eq!(reasserts, KeyedAttempts::default());
+        assert!(!should_apply_runes(&target, None, &failures));
+        assert!(should_apply_runes(&key(86, 5001), None, &failures));
     }
 }
 

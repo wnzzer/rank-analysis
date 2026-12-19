@@ -94,7 +94,7 @@ describe('fetchChampionBuild', () => {
 })
 
 describe('applyRunePage', () => {
-  it('把英雄 / 分路 / 符文原样交给后端写临时页', async () => {
+  it('把英雄 / 分路 / 符文原样交给后端写常规页', async () => {
     mockInvoke.mockResolvedValue({ ok: true, page_id: 42, reason: null })
     const r = rune(1000)
 
