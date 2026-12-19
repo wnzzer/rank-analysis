@@ -101,7 +101,7 @@ function onFallback(next: RuneFallback): void {
     </template>
 
     <div class="presets-empty">
-      手动和自动应用共用一张常规符文页「Rank Analysis (RA)」。首次使用需留出一个空位，之后只更新这张页。
+      首次使用需留一个空位。手动和自动应用共用常规符文页「Rank Analysis (RA)」。
     </div>
 
     <!-- 开关关闭时整体降透明度：方案仍可管理，但一眼能看出当前不生效 -->

@@ -136,10 +136,7 @@ const applyDisabled = computed(() => props.applyState === 'applying' || autoWait
     <span class="sk build-sk-card" />
     <span class="sk build-sk-card" />
   </div>
-  <div
-    v-if="(!loading && options.length) || autoApply || paused"
-    class="build-bar sk-reveal"
-  >
+  <div v-if="(!loading && options.length) || autoApply || paused" class="build-bar sk-reveal">
     <div v-if="!loading && options.length" class="build-cards">
       <n-tooltip v-for="o in options" :key="o.key" trigger="hover" placement="bottom-start">
         <template #trigger>
