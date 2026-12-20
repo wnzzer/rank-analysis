@@ -48,7 +48,9 @@ function stubInvoke(state: { panel: BpPanelSnapshot | null }): void {
   invokeMock.mockImplementation((command: string) => {
     if (command === 'get_bp_panel') return Promise.resolve(state.panel)
     if (command === 'get_champion_options')
-      return Promise.resolve([{ value: 103, label: '阿狸', alias: 'Ahri' }])
+      return Promise.resolve([
+        { value: 103, label: '九尾妖狐', realName: '阿狸', nickname: '狐狸' }
+      ])
     return Promise.resolve()
   })
 }
@@ -85,13 +87,15 @@ describe('useBpPanel', () => {
     app.unmount()
   })
 
-  it('should load search options once', async () => {
+  it('保留英雄搜索所需的称号、本名和外号', async () => {
     stubInvoke({ panel: snapshot() })
     const [panel, app] = withSetup(() => useBpPanel('ChampSelect', { icon }))
 
     await vi.advanceTimersByTimeAsync(100)
 
-    expect(panel.championOptions.value).toEqual([{ value: 103, label: '阿狸' }])
+    expect(panel.championOptions.value).toEqual([
+      { value: 103, label: '九尾妖狐', realName: '阿狸', nickname: '狐狸' }
+    ])
     app.unmount()
   })
 

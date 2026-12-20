@@ -80,6 +80,8 @@ export type BpPanelStage = 'waiting' | 'acting' | 'done'
 export interface BpChampionOption {
   value: number
   label: string
+  realName?: string
+  nickname?: string
 }
 
 // ── 后端快照（与 src-tauri/src/bp_decision/panel.rs 同构，字段保持 snake_case） ──

@@ -1,7 +1,7 @@
 /** BP 操作台组件回归：状态文案、卡片标记与用户操作上抛。 */
 import { afterEach, describe, expect, it } from 'vitest'
 import { mount, type VueWrapper } from '@vue/test-utils'
-import naive from 'naive-ui'
+import naive, { NSelect } from 'naive-ui'
 import BpCommandPanel from '../BpCommandPanel.vue'
 import type { BpCandidate, BpDamageMix } from '@renderer/types/bpPanel'
 
@@ -56,6 +56,16 @@ afterEach(() => {
 })
 
 describe('BpCommandPanel', () => {
+  it.each(['ban', 'pick'])('%s 搜索支持称号、本名和外号', action => {
+    const option = { value: 103, label: '九尾妖狐', realName: '阿狸', nickname: '狐狸 (Ahri)' }
+    const wrapper = mountPanel({ action, championOptions: [option] })
+    const filter = wrapper.getComponent(NSelect).props('filter')
+    for (const keyword of ['九尾', '阿狸', '狐狸', 'ahri']) {
+      expect(filter?.(keyword, option)).toBe(true)
+    }
+    expect(filter?.('安妮', option)).toBe(false)
+  })
+
   it('should announce the auto target with countdown when auto is active', () => {
     const wrapper = mountPanel()
 

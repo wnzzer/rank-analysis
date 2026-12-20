@@ -63,8 +63,9 @@
             </div>
 
             <div class="info-wrapper">
-              <n-flex align="center" :wrap="false" class="name-row">
+              <n-flex align="center" :wrap="false" :size="4" class="name-row">
                 <n-button
+                  class="name-btn"
                   text
                   @click="
                     searchSummoner(
@@ -443,14 +444,21 @@ watch(
 }
 
 .name-row {
-  gap: var(--space-4);
   min-width: 0;
-  /* nowrap 后兜底:空间不足时裁切而非涂过标签区(compact 密度) */
-  overflow: hidden;
+}
+
+.name-row .name-btn {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.name-row :deep(> :not(.name-btn)) {
+  flex-shrink: 0;
 }
 
 /* :deep 因为 .name-ellipsis 在 n-ellipsis 子组件根，scoped 属性不自动透传 */
 :deep(.name-ellipsis) {
+  min-width: 0;
   /* 110px: 名称列最大宽度（窄屏限制），宽屏放开 */
   max-width: clamp(110px, calc(110px + (100vw - 900px) * 60 / 2100), 170px);
   /* 13→20px 随 viewport 平滑放大 (900→3000) */

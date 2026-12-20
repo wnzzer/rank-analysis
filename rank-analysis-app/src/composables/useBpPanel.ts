@@ -176,7 +176,7 @@ export function useBpPanel(
     if (championOptions.value.length === 0) {
       invoke<BpChampionOption[]>('get_champion_options')
         .then(list => {
-          championOptions.value = list.map(o => ({ value: o.value, label: o.label }))
+          championOptions.value = list
         })
         .catch(() => {
           // 搜索框没有选项时仍可点推荐卡片
