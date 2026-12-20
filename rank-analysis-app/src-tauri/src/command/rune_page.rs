@@ -59,8 +59,6 @@ pub async fn set_rune_paused(
     Ok(get_rune_control())
 }
 
-const PAGE_NAME: &str = "Rank Analysis (RA)";
-
 /// 写入结果（前端据 `reason` 给出文案）
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct ApplyRuneResult {
@@ -75,9 +73,10 @@ pub struct ApplyRuneResult {
 pub struct PerkPage {
     pub id: i64,
     #[serde(default)]
-    pub name: String,
-    #[serde(default)]
     pub is_temporary: bool,
+    #[serde(default)]
+    pub is_editable: bool,
+    pub order: Option<i64>,
 }
 
 /// `POST /lol-perks/v1/pages` / `PUT /lol-perks/v1/pages/{id}` 的请求体
@@ -85,19 +84,14 @@ pub struct PerkPage {
 #[serde(rename_all = "camelCase")]
 pub struct PageBody {
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<i64>,
     pub is_temporary: bool,
     pub primary_style_id: i32,
     pub sub_style_id: i32,
     pub selected_perk_ids: Vec<i32>,
     /// 实测 POST / PUT 都会自动选中，这里只是如实表达意图
     pub current: bool,
-}
-
-/// 写入计划：原地改写自己的页，或新建
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WritePlan {
-    Update(i64),
-    Create,
 }
 
 /// 幂等键 = 英雄、分路和本次要写入的符文。
@@ -197,9 +191,31 @@ fn last_applied_view(
     })
 }
 
-pub fn page_body(rune: &RuneBuild) -> PageBody {
+fn page_name(champion_id: i32) -> String {
+    let cache = crate::lcu::api::asset::CHAMPION_CACHE
+        .read()
+        .unwrap_or_else(|err| err.into_inner());
+    let champion = cache.get(&i64::from(champion_id));
+    let name = champion
+        .map(|entry| entry.name.as_str())
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            crate::constant::game::CHAMPION_MAP
+                .get(&u16::try_from(champion_id).ok()?)
+                .map(|entry| entry.label)
+        })
+        .or_else(|| champion.map(|entry| entry.description.as_str()))
+        .filter(|name| !name.is_empty());
+    match name {
+        Some(name) => format!("{name}（RA）"),
+        None => format!("英雄{champion_id}（RA）"),
+    }
+}
+
+fn page_body(champion_id: i32, rune: &RuneBuild, target: Option<&PerkPage>) -> PageBody {
     PageBody {
-        name: PAGE_NAME.to_string(),
+        name: page_name(champion_id),
+        order: target.and_then(|page| page.order),
         is_temporary: false,
         primary_style_id: rune.primary_style_id,
         sub_style_id: rune.sub_style_id,
@@ -208,11 +224,11 @@ pub fn page_body(rune: &RuneBuild) -> PageBody {
     }
 }
 
-pub fn plan_write(pages: &[PerkPage]) -> WritePlan {
+fn last_editable_page(pages: &[PerkPage]) -> Option<&PerkPage> {
     pages
         .iter()
-        .find(|page| !page.is_temporary && page.name == PAGE_NAME)
-        .map_or(WritePlan::Create, |page| WritePlan::Update(page.id))
+        .filter(|page| page.is_editable && !page.is_temporary)
+        .max_by_key(|page| page.order)
 }
 
 /// 失败分类（前端据此给文案）。页数上限的判定依据是真机原始响应
@@ -237,7 +253,7 @@ fn failed(reason: &str) -> ApplyRuneResult {
 
 /// 手动命令与自动任务共用一张常规页。
 ///
-/// 流程：GET 全部页 → 有自己的页则 PUT 原地改写，否则 POST 新建（不重试）→ 成功记录幂等键。
+/// 优先更新最后一张可编辑常规页，没有时才新建。
 /// **任何分支都不发起 DELETE**；失败只返回分类，不做补救性写操作。
 async fn apply_rune_page_core(
     champion_id: i32,
@@ -245,8 +261,6 @@ async fn apply_rune_page_core(
     rune: &RuneBuild,
     revision: u64,
 ) -> ApplyRuneResult {
-    let body = page_body(rune);
-
     let pages = match lcu_get::<Vec<PerkPage>>("lol-perks/v1/pages").await {
         Ok(p) => p,
         Err(e) => {
@@ -258,13 +272,15 @@ async fn apply_rune_page_core(
     if get_rune_control().revision != revision {
         return failed("cancelled");
     }
-    let result = match plan_write(&pages) {
-        WritePlan::Update(id) => {
-            lcu_put::<serde_json::Value, _>(&format!("lol-perks/v1/pages/{}", id), &body)
+    let target = last_editable_page(&pages);
+    let body = page_body(champion_id, rune, target);
+    let result = match target {
+        Some(page) => {
+            lcu_put::<serde_json::Value, _>(&format!("lol-perks/v1/pages/{}", page.id), &body)
                 .await
-                .map(|_| id)
+                .map(|_| page.id)
         }
-        WritePlan::Create => lcu_post_no_retry::<PerkPage, _>("lol-perks/v1/pages", &body)
+        None => lcu_post_no_retry::<PerkPage, _>("lol-perks/v1/pages", &body)
             .await
             .map(|p| p.id),
     };
@@ -309,7 +325,7 @@ pub async fn apply_automatic(
     (get_rune_control().ticket() == Some(ticket)).then_some(result)
 }
 
-/// 把推荐符文写入客户端的专用常规页。
+/// 把推荐符文写入客户端的最后一张可编辑常规页。
 ///
 /// # 参数
 /// - `champion_id`: 英雄 ID
@@ -388,17 +404,9 @@ mod tests {
         }
     }
 
-    fn page(id: i64, name: &str, is_temporary: bool) -> PerkPage {
-        PerkPage {
-            id,
-            name: name.into(),
-            is_temporary,
-        }
-    }
-
     #[test]
     fn page_body_should_concat_perks_in_lcu_order() {
-        let body = page_body(&rune());
+        let body = page_body(157, &rune(), None);
         assert_eq!(
             body.selected_perk_ids,
             vec![8008, 9101, 9104, 8299, 8444, 8451, 5005, 5008, 5001]
@@ -408,26 +416,44 @@ mod tests {
 
     #[test]
     fn page_body_should_serialize_with_lcu_field_names() {
-        let json = serde_json::to_value(page_body(&rune())).unwrap();
+        let json = serde_json::to_value(page_body(157, &rune(), None)).unwrap();
+        assert!(json.get("order").is_none());
         assert_eq!(json["isTemporary"], false);
         assert_eq!(json["current"], true);
         assert_eq!(json["primaryStyleId"], 8000);
         assert_eq!(json["subStyleId"], 8400);
         assert_eq!(json["selectedPerkIds"].as_array().unwrap().len(), 9);
-        assert_eq!(json["name"], PAGE_NAME);
+        assert_eq!(json["name"], "疾风剑豪（RA）");
     }
 
     #[test]
-    fn plan_reuses_only_the_dedicated_regular_page() {
-        let pages = vec![
-            page(1, "我的页 (RA)", false),
-            page(2, "亚索 · 中单 (RA)", true),
-            page(3, PAGE_NAME, true),
-            page(4, PAGE_NAME, false),
-        ];
-        assert_eq!(plan_write(&pages), WritePlan::Update(4));
-        assert_eq!(plan_write(&pages[..3]), WritePlan::Create);
-        assert_eq!(plan_write(&[]), WritePlan::Create);
+    fn last_regular_page_is_renamed_without_changing_order() {
+        let pages: Vec<PerkPage> = serde_json::from_value(serde_json::json!([
+            {"id": 7, "name": "末页", "isEditable": true, "order": 2},
+            {"id": 9, "name": "疾风剑豪（RA）", "isEditable": true, "order": 1},
+            {"id": 4, "isEditable": true, "isTemporary": true, "order": 3},
+            {"id": 5, "isEditable": false, "order": 4},
+            {"id": 6, "order": 5}
+        ]))
+        .unwrap();
+        let target = last_editable_page(&pages).unwrap();
+        assert_eq!(target.id, 7);
+        let body = page_body(103, &rune(), Some(target));
+        assert_eq!(body.name, "九尾妖狐（RA）");
+        assert_eq!(body.order, Some(2));
+        assert!(last_editable_page(&pages[2..]).is_none());
+        assert!(last_editable_page(&[]).is_none());
+    }
+
+    #[test]
+    fn missing_order_uses_last_editable_page_in_list() {
+        let pages: Vec<PerkPage> = serde_json::from_value(serde_json::json!([
+            {"id": 9, "isEditable": true},
+            {"id": 3, "isEditable": true}
+        ]))
+        .unwrap();
+        assert_eq!(last_editable_page(&pages[..1]).unwrap().id, 9);
+        assert_eq!(last_editable_page(&pages).unwrap().id, 3);
     }
 
     #[test]
