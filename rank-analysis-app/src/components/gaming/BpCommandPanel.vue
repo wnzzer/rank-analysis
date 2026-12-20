@@ -13,6 +13,7 @@
  * ban 只能看——ban 没有「提前亮意向」这回事。确认始终要等轮到自己。
  */
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { filterChampionFunc } from '@renderer/utils/champion'
 import type {
   BpCandidate,
   BpChampionOption,
@@ -313,6 +314,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown))
             class="bp-search"
             :value="null"
             :options="championOptions"
+            :filter="filterChampionFunc"
             filterable
             size="small"
             placeholder="搜索其他英雄"
