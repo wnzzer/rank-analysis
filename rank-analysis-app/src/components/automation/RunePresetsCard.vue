@@ -101,7 +101,8 @@ function onFallback(next: RuneFallback): void {
     </template>
 
     <div class="presets-empty">
-      首次使用需留一个空位。手动和自动应用共用常规符文页「Rank Analysis (RA)」。
+      手动和自动应用都会覆盖最后一张可编辑常规页，并按英雄称号命名，例如「疾风剑豪（RA）」。
+      没有可用页时才会新建。
     </div>
 
     <!-- 开关关闭时整体降透明度：方案仍可管理，但一眼能看出当前不生效 -->

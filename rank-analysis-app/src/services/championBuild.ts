@@ -49,7 +49,7 @@ export async function fetchChampionBuild(
 }
 
 /**
- * 把一套符文写入客户端的专用常规页「Rank Analysis (RA)」
+ * 把一套符文写入客户端最后一张可编辑常规页
  * @param championId - 英雄 ID（决定页名）
  * @param position - 构筑分路（LCU 小写，大乱斗 none）
  * @param rune - 要写入的那套符文
