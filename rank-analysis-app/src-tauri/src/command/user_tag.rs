@@ -93,6 +93,9 @@ pub struct OneGamePlayer {
     pub win: bool,
     /// 队列模式中文名
     pub queue_id_cn: String,
+    /// 是否重开局。只供本模块算胜负，不下发给前端
+    #[serde(skip)]
+    pub is_remake: bool,
 }
 
 /// 单个玩家的汇总信息（用于好友/纠纷列表）。
@@ -462,6 +465,7 @@ fn get_one_game_players(match_history: &MatchHistory) -> HashMap<String, Vec<One
                     assists: participant.stats.assists,
                     win: participant.stats.win,
                     queue_id_cn,
+                    is_remake: i64::from(game.game_duration) < crate::ai_review::REMAKE_MAX_SECONDS,
                 };
 
                 one_game_player_map
@@ -504,7 +508,10 @@ async fn count_friend_and_dispute(
         let teammate = games.iter().all(|g| g.is_my_team);
         let mut wins = 0;
         let mut losses = 0;
-        for game in games.iter().filter(|g| g.is_my_team == teammate) {
+        for game in games
+            .iter()
+            .filter(|g| g.is_my_team == teammate && !g.is_remake)
+        {
             if game.win {
                 wins += 1;
             } else {
@@ -774,6 +781,29 @@ mod tests {
             count_gold_and_group_and_damage_dealt_to_champions(&h, 0),
             (0, 0, 0, 0, 0)
         );
+    }
+
+    #[tokio::test]
+    async fn encounter_records_skip_remakes() {
+        let win = OneGamePlayer {
+            is_my_team: true,
+            win: true,
+            ..Default::default()
+        };
+        let remake = OneGamePlayer {
+            is_my_team: true,
+            is_remake: true,
+            ..Default::default()
+        };
+        let map = HashMap::from([("a".to_owned(), vec![win.clone(), win, remake])]);
+        let mut recent = RecentData::default();
+        count_friend_and_dispute(&map, &mut recent, "self", async |_: &str| {
+            Ok(Summoner::default())
+        })
+        .await;
+        let friend = &recent.friend_and_dispute.friends_summoner[0];
+        assert_eq!((friend.wins, friend.losses, friend.win_rate), (2, 0, 100));
+        assert_eq!(recent.friend_and_dispute.friends_rate, 100);
     }
 
     #[tokio::test]
