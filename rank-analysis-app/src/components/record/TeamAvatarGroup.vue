@@ -3,19 +3,21 @@
     <template #avatar>
       <!-- 紧凑间距：保证 5 个头像在战绩卡固定列宽内单行排布（队伍感依赖单行） -->
       <n-flex :size="4" :wrap="false">
-        <n-popover v-for="(identity, idx) in slotIdentities" :key="idx" trigger="hover">
-          <template #trigger>
-            <n-button text @click.stop="navigate(identity)">
-              <n-avatar
-                :bordered="true"
-                :src="avatarSrcAt(idx)"
-                :fallback-src="itemNull"
-                :style="{ borderColor: borderColorFor(identity) }"
-              />
-            </n-button>
-          </template>
-          <span>{{ nameOf(identity) }}</span>
-        </n-popover>
+        <n-button
+          v-for="(identity, idx) in slotIdentities"
+          :key="idx"
+          v-tip="nameTip(identity)"
+          text
+          :aria-label="nameOf(identity)"
+          @click.stop="navigate(identity)"
+        >
+          <n-avatar
+            :bordered="true"
+            :src="avatarSrcAt(idx)"
+            :fallback-src="itemNull"
+            :style="{ borderColor: borderColorFor(identity) }"
+          />
+        </n-button>
       </n-flex>
     </template>
   </n-tag>
@@ -29,11 +31,12 @@
  * 当前查询的玩家用 `--semantic-win` 高亮边框，其他人用淡描边，
  * 颜色随 CSS 主题变量自动切换。
  */
-import { computed } from 'vue'
-import { NTag, NFlex, NPopover, NButton, NAvatar } from 'naive-ui'
+import { computed, h } from 'vue'
+import { NTag, NFlex, NButton, NAvatar } from 'naive-ui'
 import type { MatchPlayerIdentity, Participant } from '@renderer/types/domain/match'
 import itemNull from '@renderer/assets/imgs/item/null.png'
 import { assetPrefix } from '@renderer/services/http'
+import { vTip, type TipSpec } from '@renderer/ui/tip'
 
 const props = defineProps<{
   /** 全部 10 名玩家的身份信息（蓝队 5 + 红队 5） */
@@ -62,6 +65,11 @@ const slotIdentities = computed(() =>
 function nameOf(identity: MatchPlayerIdentity | undefined) {
   if (!identity) return ''
   return `${identity.player.gameName}#${identity.player.tagLine}`
+}
+
+/** 名字气泡跟随主题（亮色为白底），区别于图标的深底提示 */
+function nameTip(identity: MatchPlayerIdentity): TipSpec {
+  return { variant: 'popover', content: () => h('span', nameOf(identity)) }
 }
 
 function avatarSrcAt(idx: number) {

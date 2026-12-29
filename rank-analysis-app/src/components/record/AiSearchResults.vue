@@ -57,21 +57,23 @@
         description="没有找到匹配的对局"
         class="phase-empty"
       />
-      <TransitionGroup v-else name="list" tag="div" class="ai-result-list">
-        <div
-          v-for="(game, index) in results"
-          :key="game.gameId"
-          :style="{ '--stagger-i': index }"
-          class="list-item"
-        >
-          <RecordCard
-            :record-type="true"
-            :games="game"
-            :opening="detailOpener.isOpening(game.gameId)"
-            @open-detail="detailOpener.open(game)"
-          />
-        </div>
-      </TransitionGroup>
+      <TipArea v-else>
+        <TransitionGroup name="list" tag="div" class="ai-result-list">
+          <div
+            v-for="(game, index) in results"
+            :key="game.gameId"
+            :style="{ '--stagger-i': index }"
+            class="list-item"
+          >
+            <RecordCard
+              :record-type="true"
+              :games="game"
+              :opening="detailOpener.isOpening(game.gameId)"
+              @open-detail="detailOpener.open(game)"
+            />
+          </div>
+        </TransitionGroup>
+      </TipArea>
     </template>
   </div>
 </template>
@@ -88,6 +90,7 @@
 import { computed, provide, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { SparklesOutline } from '@vicons/ionicons5'
+import { TipArea } from '@renderer/ui/tip'
 import RecordCard from './RecordCard.vue'
 import { useDetailOpener } from './detailWindow'
 import { collectAssetIds } from './collectAssetIds'

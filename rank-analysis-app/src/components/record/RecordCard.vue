@@ -49,17 +49,12 @@
 
       <n-flex vertical class="record-card-queue-block">
         <span class="font-number record-card-queue">{{ games.queueName }}</span>
-        <n-tooltip trigger="hover" placement="top">
-          <template #trigger>
-            <span class="record-card-meta">
-              <n-icon class="record-card-meta-icon">
-                <CalendarNumber />
-              </n-icon>
-              {{ formattedDate }}
-            </span>
-          </template>
-          {{ fullDateTime }}
-        </n-tooltip>
+        <span v-tip="dateTip" class="record-card-meta">
+          <n-icon class="record-card-meta-icon">
+            <CalendarNumber />
+          </n-icon>
+          {{ formattedDate }}
+        </span>
       </n-flex>
 
       <n-flex justify="space-between" vertical class="record-card-kda-block">
@@ -80,91 +75,53 @@
           </span>
           <!-- 海克斯强化：斗魂(CHERRY，可能 5/6 个) + 海克斯大乱斗(2400)；3×2 网格 -->
           <div v-if="usesAugments" class="record-card-augments">
-            <template
+            <span
               v-for="(augmentId, _idx) in displayedAugmentIds"
               :key="`record-augment-${_idx}`"
+              v-tip="augmentTip(augmentId)"
+              :class="[
+                'record-card-augment-shell',
+                augmentRarityClass(
+                  assets.detailOf('perk', augmentId)?.rarity,
+                  'record-card-augment'
+                )
+              ]"
             >
-              <n-tooltip trigger="hover" placement="top">
-                <template #trigger>
-                  <span
-                    :class="[
-                      'record-card-augment-shell',
-                      augmentRarityClass(
-                        assets.detailOf('perk', augmentId)?.rarity,
-                        'record-card-augment'
-                      )
-                    ]"
-                  >
-                    <LazyImg
-                      :src="assets.srcOf('perk', augmentId)"
-                      class="record-card-augment-icon"
-                      alt="augment"
-                    />
-                  </span>
-                </template>
-                <AssetTooltipContent
-                  :icon-src="assets.srcOf('perk', augmentId)"
-                  :name="assets.detailOf('perk', augmentId)?.name ?? `海克斯 #${augmentId}`"
-                  :description="assets.detailOf('perk', augmentId)?.description ?? ''"
-                  :rarity="assets.detailOf('perk', augmentId)?.rarity"
-                />
-              </n-tooltip>
-            </template>
+              <LazyImg
+                :src="assets.srcOf('perk', augmentId)"
+                class="record-card-augment-icon"
+                :alt="augmentName(augmentId)"
+              />
+            </span>
             <span v-if="hiddenAugmentCount > 0" class="record-card-augments-more">
               +{{ hiddenAugmentCount }}
             </span>
           </div>
           <!-- 普通模式：显示带tooltip的召唤师技能 -->
           <n-flex v-else class="record-card-spell-icons" :size="1">
-            <n-tooltip
+            <LazyImg
               v-for="(spellId, index) in [
                 games.participants[0].spell1Id,
                 games.participants[0].spell2Id
               ]"
               :key="`record-spell-${index}`"
-              trigger="hover"
-              placement="top"
-              :disabled="!assets.detailOf('spell', spellId)"
-            >
-              <template #trigger>
-                <LazyImg
-                  :src="assets.srcOf('spell', spellId)"
-                  class="record-card-icon-slot"
-                  alt="spell"
-                />
-              </template>
-              <AssetTooltipContent
-                v-if="assets.detailOf('spell', spellId)"
-                :icon-src="assets.srcOf('spell', spellId)"
-                :name="assets.detailOf('spell', spellId)?.name ?? ''"
-                :description="assets.detailOf('spell', spellId)?.description ?? ''"
-              />
-            </n-tooltip>
+              v-tip="assetTip('spell', spellId)"
+              :src="assets.srcOf('spell', spellId)"
+              class="record-card-icon-slot"
+              :alt="assets.detailOf('spell', spellId)?.name ?? 'spell'"
+            />
           </n-flex>
         </n-flex>
         <!-- 装备区域（所有模式都显示）；空格渲染内凹暗槽而非黑块 -->
         <n-flex class="record-card-item-slots" :size="1">
           <template v-for="(itemId, index) in itemIds" :key="`record-item-${index}`">
-            <n-tooltip
+            <LazyImg
               v-if="itemId > 0"
-              trigger="hover"
-              placement="top"
-              :disabled="!assets.detailOf('item', itemId)"
-            >
-              <template #trigger>
-                <LazyImg
-                  :src="assets.srcOf('item', itemId)"
-                  class="record-card-icon-slot"
-                  alt="item"
-                />
-              </template>
-              <AssetTooltipContent
-                v-if="assets.detailOf('item', itemId)"
-                :icon-src="assets.srcOf('item', itemId)"
-                :name="assets.detailOf('item', itemId)?.name ?? ''"
-                :description="assets.detailOf('item', itemId)?.description ?? ''"
-              />
-            </n-tooltip>
+              v-tip="assetTip('item', itemId)"
+              :src="assets.srcOf('item', itemId)"
+              class="record-card-icon-slot"
+              :alt="assets.detailOf('item', itemId)?.name ?? 'item'"
+            />
             <span v-else class="record-card-icon-slot record-card-item-empty" />
           </template>
         </n-flex>
@@ -198,12 +155,13 @@
 
 <script lang="ts" setup>
 import { Time, CalendarNumber } from '@vicons/ionicons5'
-import { computed, onMounted } from 'vue'
+import { computed, h, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { assetPrefix } from '@renderer/services/http'
 import { useTheme } from '@renderer/composables/useTheme'
 import { augmentRarityClass } from '@renderer/utils/augment'
 import type { Game } from '@renderer/types/domain/match'
+import { vTip, type TipSpec } from '@renderer/ui/tip'
 import AssetTooltipContent from './AssetTooltipContent.vue'
 import RecordStats from './RecordStats.vue'
 import TeamAvatarGroup from './TeamAvatarGroup.vue'
@@ -311,6 +269,44 @@ const formattedDate = computed(() => {
 
 /** 完整开局时间（hover 展示）：MM/DD 无法区分同日多局，也缺年份 */
 const fullDateTime = computed(() => new Date(props.games.gameCreationDate).toLocaleString())
+
+const dateTip: TipSpec = { content: () => fullDateTime.value }
+
+function augmentName(id: number) {
+  return assets.detailOf('perk', id)?.name ?? `海克斯 #${id}`
+}
+
+/** 海克斯详情没取到时也出提示（占位名称） */
+function augmentTip(id: number): TipSpec {
+  return {
+    content: () => {
+      const detail = assets.detailOf('perk', id)
+      return h(AssetTooltipContent, {
+        iconSrc: assets.srcOf('perk', id),
+        name: augmentName(id),
+        description: detail?.description ?? '',
+        rarity: detail?.rarity
+      })
+    }
+  }
+}
+
+/** 装备与召唤师技能：详情没取到时不出提示 */
+function assetTip(kind: 'item' | 'spell', id: number): TipSpec {
+  return {
+    content: () => {
+      const detail = assets.detailOf(kind, id)
+      return (
+        detail &&
+        h(AssetTooltipContent, {
+          iconSrc: assets.srcOf(kind, id),
+          name: detail.name ?? '',
+          description: detail.description ?? ''
+        })
+      )
+    }
+  }
+}
 
 const currentPlayerKey = computed(() => {
   const p = props.games.participantIdentities[0].player

@@ -53,27 +53,29 @@
           </template>
         </n-empty>
       </template>
-      <TransitionGroup
-        v-else
-        name="list"
-        tag="div"
-        class="match-history-list"
-        :class="{ 'match-history-list--refreshing': isRefreshing }"
-      >
-        <div
-          v-for="(game, index) in games"
-          :key="game.gameId"
-          :style="{ '--stagger-i': index }"
-          class="list-item"
+      <!-- 列表里所有图标共用一个提示框 -->
+      <TipArea v-else :disabled="isRefreshing">
+        <TransitionGroup
+          name="list"
+          tag="div"
+          class="match-history-list"
+          :class="{ 'match-history-list--refreshing': isRefreshing }"
         >
-          <RecordCard
-            :record-type="true"
-            :games="game"
-            :opening="detailOpener.isOpening(game.gameId)"
-            @open-detail="detailOpener.open(game)"
-          />
-        </div>
-      </TransitionGroup>
+          <div
+            v-for="(game, index) in games"
+            :key="game.gameId"
+            :style="{ '--stagger-i': index }"
+            class="list-item"
+          >
+            <RecordCard
+              :record-type="true"
+              :games="game"
+              :opening="detailOpener.isOpening(game.gameId)"
+              @open-detail="detailOpener.open(game)"
+            />
+          </div>
+        </TransitionGroup>
+      </TipArea>
 
       <div class="pagination">
         <n-pagination>
@@ -114,6 +116,7 @@
 </template>
 
 <script setup lang="ts">
+import { TipArea } from '@renderer/ui/tip'
 import RecordCard from './RecordCard.vue'
 import RecordCardSkeleton from './RecordCardSkeleton.vue'
 import { ArrowBack, ArrowForward, RepeatOutline } from '@vicons/ionicons5'

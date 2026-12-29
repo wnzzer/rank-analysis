@@ -28,7 +28,8 @@
 /* 暗色 token。第二个选择器：naive 亮色主题的 tooltip 仍是深底气泡，
    气泡内沿用暗色 token（theme-light 挂 <html> 后，否则会深字压深底） */
 :root,
-.theme-light .n-tooltip {
+.theme-light .n-tooltip,
+.theme-light .ui-tip--tooltip .ui-tip__body {
   font-family: 'Inter', sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -74,6 +75,15 @@
   /* === 阴影层次 === */
   --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
   --shadow-md: 0 2px 8px rgba(0, 0, 0, 0.45);
+  /* === 共用提示框（src/ui/tip），数值对齐原 naive-ui Tooltip / Popover === */
+  --tip-bg: rgb(72, 72, 78);
+  --tip-text: rgba(255, 255, 255, 0.82);
+  --tip-popover-bg: rgb(72, 72, 78);
+  --tip-popover-text: rgba(255, 255, 255, 0.82);
+  --tip-shadow:
+    0 3px 6px -4px rgba(0, 0, 0, 0.24), 0 6px 12px 0 rgba(0, 0, 0, 0.16),
+    0 9px 18px 8px rgba(0, 0, 0, 0.1);
+
   --shadow-lg: 0 8px 24px rgba(0, 0, 0, 0.55);
 
   /* === 动效时长 === */
@@ -245,6 +255,15 @@
   --glow-loss: 0 0 0 rgba(0, 0, 0, 0);
   --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.05);
   --shadow-md: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 3px rgba(15, 23, 42, 0.05);
+  /* 亮色下 tooltip 仍是深底气泡，popover 是白底 */
+  --tip-bg: rgb(38, 38, 38);
+  --tip-text: #fff;
+  --tip-popover-bg: #fff;
+  --tip-popover-text: rgb(51, 54, 57);
+  --tip-shadow:
+    0 3px 6px -4px rgba(0, 0, 0, 0.12), 0 6px 16px 0 rgba(0, 0, 0, 0.08),
+    0 9px 28px 8px rgba(0, 0, 0, 0.05);
+
   --shadow-lg: 0 8px 24px rgba(15, 23, 42, 0.1);
   --win-bar-gradient: linear-gradient(180deg, #3fae86, #1f8a66);
   --loss-bar-gradient: linear-gradient(180deg, #d9625b, #a93630);
