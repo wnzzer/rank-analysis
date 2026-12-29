@@ -20,7 +20,7 @@ function tokens(body: string): Record<string, string> {
   }
   return out
 }
-const dark = tokens(block(/:root,\s*\.theme-light \.n-tooltip\s*\{([\s\S]*?)\n\}/))
+const dark = tokens(block(/:root,\s*\.theme-light \.n-tooltip(?=\s*[,{])[^{]*\{([\s\S]*?)\n\}/))
 const light = tokens(block(/\n\.theme-light\s*\{([\s\S]*?)\n\}/))
 
 const PAIRED = [
