@@ -5,7 +5,6 @@
       class="ui-tip"
       :class="`ui-tip--${shown?.variant ?? 'tooltip'}`"
       :popover="nativePopover ? 'manual' : undefined"
-      :style="nativePopover ? undefined : { display: 'none', zIndex: 5000 }"
       role="tooltip"
       @mouseenter="emit('enter')"
       @mouseleave="emit('leave', $event)"
@@ -25,7 +24,7 @@
 
 <script setup lang="ts">
 /** 整页唯一的气泡：内容、定位和进出场动画。何时显示由 TipArea 决定 */
-import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { VNodeChild } from 'vue'
 import { placeTip } from './placeTip'
 import type { TipState } from './tipState'
@@ -130,6 +129,13 @@ watch(
   },
   { flush: 'post' }
 )
+
+// 退路：不支持 popover 时靠 display 开关。不能写在模板 :style 里，重渲染会把它写回 none
+onMounted(() => {
+  if (nativePopover || !bubble.value) return
+  bubble.value.style.zIndex = '5000'
+  bubble.value.style.display = open ? '' : 'none'
+})
 
 onBeforeUnmount(close)
 </script>

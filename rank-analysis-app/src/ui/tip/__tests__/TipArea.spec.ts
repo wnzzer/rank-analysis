@@ -116,6 +116,19 @@ describe('共用提示框', () => {
     expect(text()).toBe('新详情-1')
   })
 
+  // jsdom 没有 popover API，走的正是退路分支
+  it('不支持 popover 时靠 display 显隐，内容更新不会把它藏回去', async () => {
+    expect(bubble().style.display).toBe('none')
+    fire('.icon-1', 'mouseover')
+    await wait()
+    detail.value = '新说明'
+    await wait(0)
+    expect(bubble().style.display).toBe('')
+    fire('.icon-1', 'mouseout')
+    await wait()
+    expect(bubble().style.display).toBe('none')
+  })
+
   it('目标元素被移除后收起', async () => {
     fire('.icon-1', 'mouseover')
     await wait()
