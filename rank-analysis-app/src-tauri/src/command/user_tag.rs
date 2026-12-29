@@ -62,7 +62,7 @@ use std::sync::LazyLock;
 /// - `kills`, `deaths`, `assists`: KDA 数据
 /// - `win`: 是否胜利
 /// - `queue_id_cn`: 队列模式中文名
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct OneGamePlayer {
     /// 在战绩列表中的索引
@@ -398,7 +398,13 @@ async fn compute_user_tag(
     };
 
     // 计算朋友组队胜率和冤家组队胜率
-    count_friend_and_dispute(&one_game_player_map, &mut user_tag.recent_data, puuid).await;
+    count_friend_and_dispute(
+        &one_game_player_map,
+        &mut user_tag.recent_data,
+        puuid,
+        Summoner::get_summoner_by_puuid,
+    )
+    .await;
 
     Ok(user_tag)
 }
@@ -482,126 +488,76 @@ fn get_one_game_players(match_history: &MatchHistory) -> HashMap<String, Vec<One
 /// # 判定逻辑
 ///
 /// - 好友：同场次数 >= 3 且所有场次都是同队
-/// - 冤家：同场次数 >= 3 且所有场次都是对战
+/// - 冤家：同场次数 >= 3 且至少一场是对战
 async fn count_friend_and_dispute(
     one_game_players_map: &HashMap<String, Vec<OneGamePlayer>>,
     recent_data: &mut RecentData,
     my_puuid: &str,
+    mut lookup: impl AsyncFnMut(&str) -> Result<Summoner, String>,
 ) {
-    let mut friends_arr = Vec::new();
-    let mut dispute_arr = Vec::new();
-    let friend_or_dispute_limit = 3;
-
+    let mut friends = Vec::new();
+    let mut rivals = Vec::new();
     for (puuid, games) in one_game_players_map {
-        if games.len() < friend_or_dispute_limit || puuid == my_puuid {
+        if games.len() < 3 || puuid == my_puuid {
             continue;
         }
-
-        let is_my_friend = games.iter().all(|game| game.is_my_team);
-
-        if is_my_friend {
-            friends_arr.push(games);
-        } else {
-            dispute_arr.push(games);
+        let teammate = games.iter().all(|g| g.is_my_team);
+        let mut wins = 0;
+        let mut losses = 0;
+        for game in games.iter().filter(|g| g.is_my_team == teammate) {
+            if game.win {
+                wins += 1;
+            } else {
+                losses += 1;
+            }
         }
+        let group = if teammate { &mut friends } else { &mut rivals };
+        group.push((puuid, games, wins, losses));
     }
 
-    // 计算朋友组队胜率
-    let mut friends_summoner = Vec::new();
-    let mut friends_wins = 0;
-    let mut friends_loss = 0;
-
-    for games in friends_arr {
-        if let Ok(summoner) = Summoner::get_summoner_by_puuid(&games[0].puuid).await {
-            let mut wins = 0;
-            let mut losses = 0;
-
-            for game in games {
-                if game.win {
-                    wins += 1;
-                    friends_wins += 1;
-                } else {
-                    losses += 1;
-                    friends_loss += 1;
-                }
-            }
-
-            let win_rate = if wins + losses > 0 {
-                (wins as f64 / (wins + losses) as f64 * 100.0) as i32
-            } else {
-                0
+    let result = &mut recent_data.friend_and_dispute;
+    for (mut group, rate, list) in [
+        (
+            friends,
+            &mut result.friends_rate,
+            &mut result.friends_summoner,
+        ),
+        (
+            rivals,
+            &mut result.dispute_rate,
+            &mut result.dispute_summoner,
+        ),
+    ] {
+        // 汇总覆盖全部候选，资料查询失败或只展示五人都不应改变分母。
+        let total_wins = group.iter().map(|(_, _, wins, _)| wins).sum();
+        let total_games = group.iter().map(|(_, _, wins, losses)| wins + losses).sum();
+        *rate = percentage(total_wins, total_games);
+        group.sort_unstable_by_key(|(id, _, wins, losses)| (std::cmp::Reverse(wins + losses), *id));
+        list.clear();
+        for (id, games, wins, losses) in group {
+            let Ok(summoner) = lookup(id).await else {
+                continue;
             };
-
-            friends_summoner.push(OneGamePlayerSummoner {
-                win_rate,
+            list.push(OneGamePlayerSummoner {
+                win_rate: percentage(wins, wins + losses),
                 wins,
                 losses,
                 summoner,
                 one_game_player: games.clone(),
             });
-        }
-    }
-
-    let friends_rate = if friends_wins + friends_loss > 0 {
-        (friends_wins as f64 / (friends_wins + friends_loss) as f64 * 100.0) as i32
-    } else {
-        0
-    };
-
-    // 计算冤家组队胜率
-    let mut dispute_summoner = Vec::new();
-    let mut dispute_wins = 0;
-    let mut dispute_loss = 0;
-
-    for games in dispute_arr {
-        if let Ok(summoner) = Summoner::get_summoner_by_puuid(&games[0].puuid).await {
-            let mut wins = 0;
-            let mut losses = 0;
-
-            for game in games {
-                if game.is_my_team {
-                    continue; // 跳过是队友的对局
-                }
-
-                if game.win {
-                    wins += 1;
-                    dispute_wins += 1;
-                } else {
-                    losses += 1;
-                    dispute_loss += 1;
-                }
+            if list.len() == 5 {
+                break;
             }
-
-            let win_rate = if wins + losses > 0 {
-                (wins as f64 / (wins + losses) as f64 * 100.0) as i32
-            } else {
-                0
-            };
-
-            dispute_summoner.push(OneGamePlayerSummoner {
-                win_rate,
-                wins,
-                losses,
-                summoner,
-                one_game_player: games.clone(),
-            });
         }
     }
+}
 
-    let dispute_rate = if dispute_wins + dispute_loss > 0 {
-        (dispute_wins as f64 / (dispute_wins + dispute_loss) as f64 * 100.0) as i32
-    } else {
+fn percentage(value: i32, total: i32) -> i32 {
+    if total == 0 {
         0
-    };
-
-    recent_data.friend_and_dispute.friends_rate = friends_rate;
-    recent_data.friend_and_dispute.dispute_rate = dispute_rate;
-
-    // 只取前5个，前端无法展示太多
-    recent_data.friend_and_dispute.friends_summoner =
-        friends_summoner.into_iter().take(5).collect();
-    recent_data.friend_and_dispute.dispute_summoner =
-        dispute_summoner.into_iter().take(5).collect();
+    } else {
+        (i64::from(value) * 100 / i64::from(total)) as i32
+    }
 }
 
 /// 计算经济、参团率和伤害数据。
@@ -618,15 +574,18 @@ fn count_gold_and_group_and_damage_dealt_to_champions(
     match_history: &MatchHistory,
     mode: i32,
 ) -> (i32, i32, i32, i32, i32) {
-    let mut count = 1;
+    let mut count = 0;
     let mut my_gold = 0;
-    let mut all_gold = 1;
+    let mut all_gold = 0;
     let mut my_ka = 0;
-    let mut all_k = 1;
+    let mut all_k = 0;
     let mut my_damage_dealt_to_champions = 0;
-    let mut all_damage_dealt_to_champions = 1;
+    let mut all_damage_dealt_to_champions = 0;
 
     for game in &match_history.games.games {
+        if i64::from(game.game_duration) < crate::ai_review::REMAKE_MAX_SECONDS {
+            continue;
+        }
         // 模式筛选按中文名分组匹配（如「人机(入门)」对应新旧 830/870 两个队列 ID）
         if mode != 0
             && !crate::constant::game::queue_ids_same_group(game.queue_id as u32, mode as u32)
@@ -660,21 +619,15 @@ fn count_gold_and_group_and_damage_dealt_to_champions(
         count += 1;
     }
 
-    let group_rate = ((my_ka as f64 / all_k as f64) * 100.0).trunc() as i32;
-    let average_gold = (my_gold as f64 / count as f64).trunc() as i32;
-    let gold_rate = ((my_gold as f64 / all_gold as f64) * 100.0).trunc() as i32;
-    let average_damage_dealt_to_champions =
-        (my_damage_dealt_to_champions as f64 / count as f64).trunc() as i32;
-    let damage_dealt_to_champions_rate =
-        ((my_damage_dealt_to_champions as f64 / all_damage_dealt_to_champions as f64) * 100.0)
-            .trunc() as i32;
-
+    if count == 0 {
+        return (0, 0, 0, 0, 0);
+    }
     (
-        group_rate,
-        average_gold,
-        gold_rate,
-        average_damage_dealt_to_champions,
-        damage_dealt_to_champions_rate,
+        percentage(my_ka, all_k),
+        my_gold / count,
+        percentage(my_gold, all_gold),
+        my_damage_dealt_to_champions / count,
+        percentage(my_damage_dealt_to_champions, all_damage_dealt_to_champions),
     )
 }
 
@@ -693,6 +646,9 @@ fn count_win_and_loss(match_history: &MatchHistory, mode: i32) -> (i32, i32) {
     let mut select_losses = 0;
 
     for game in &match_history.games.games {
+        if i64::from(game.game_duration) < crate::ai_review::REMAKE_MAX_SECONDS {
+            continue;
+        }
         // 模式筛选按中文名分组匹配（如「人机(入门)」对应新旧 830/870 两个队列 ID）
         if mode == 0
             || crate::constant::game::queue_ids_same_group(game.queue_id as u32, mode as u32)
@@ -719,12 +675,15 @@ fn count_win_and_loss(match_history: &MatchHistory, mode: i32) -> (i32, i32) {
 ///
 /// (平均击杀, 平均死亡, 平均助攻)
 fn count_kda(match_history: &MatchHistory, mode: i32) -> (f64, f64, f64) {
-    let mut count = 1;
+    let mut count = 0;
     let mut kills = 0;
-    let mut deaths = 1;
+    let mut deaths = 0;
     let mut assists = 0;
 
     for game in &match_history.games.games {
+        if i64::from(game.game_duration) < crate::ai_review::REMAKE_MAX_SECONDS {
+            continue;
+        }
         // 模式筛选按中文名分组匹配（如「人机(入门)」对应新旧 830/870 两个队列 ID）
         if mode != 0
             && !crate::constant::game::queue_ids_same_group(game.queue_id as u32, mode as u32)
@@ -738,9 +697,127 @@ fn count_kda(match_history: &MatchHistory, mode: i32) -> (f64, f64, f64) {
         assists += game.participants[0].stats.assists;
     }
 
+    if count == 0 {
+        return (0., 0., 0.);
+    }
     (
         kills as f64 / count as f64,
         deaths as f64 / count as f64,
         assists as f64 / count as f64,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lcu::api::{
+        match_history::Game,
+        model::{Participant, Stats},
+    };
+
+    fn history() -> MatchHistory {
+        let player = Participant {
+            stats: Stats {
+                kills: 4,
+                assists: 2,
+                gold_earned: 100,
+                total_damage_dealt_to_champions: 200,
+                win: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut game = Game {
+            game_duration: 300,
+            queue_id: 420,
+            participants: vec![player.clone()],
+            ..Default::default()
+        };
+        std::sync::Arc::make_mut(&mut game.game_detail).participants = vec![player.clone(), player];
+        let mut history = MatchHistory::default();
+        history.games.games.push(game);
+        history
+    }
+
+    #[test]
+    fn averages_use_actual_games() {
+        let h = history();
+        assert_eq!(count_kda(&h, 0), (4., 0., 2.));
+        assert_eq!(
+            count_gold_and_group_and_damage_dealt_to_champions(&h, 420),
+            (75, 100, 50, 200, 50)
+        );
+    }
+
+    #[test]
+    fn zero_denominators_return_zero() {
+        let mut h = history();
+        assert_eq!(count_kda(&h, 440), (0., 0., 0.));
+        assert_eq!(
+            count_gold_and_group_and_damage_dealt_to_champions(&h, 440),
+            (0, 0, 0, 0, 0)
+        );
+        h.games.games[0].game_detail = Default::default();
+        assert_eq!(
+            count_gold_and_group_and_damage_dealt_to_champions(&h, 0),
+            (0, 100, 0, 200, 0)
+        );
+    }
+
+    #[test]
+    fn recent_stats_skip_remakes() {
+        let mut h = history();
+        h.games.games[0].game_duration = 299;
+        assert_eq!(count_win_and_loss(&h, 420), (0, 0));
+        assert_eq!(count_kda(&h, 0), (0., 0., 0.));
+        assert_eq!(
+            count_gold_and_group_and_damage_dealt_to_champions(&h, 0),
+            (0, 0, 0, 0, 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn encounters_rank_before_lookup_and_backfill() {
+        let mut map = HashMap::new();
+        for (id, count) in [
+            ("a", 4),
+            ("b", 4),
+            ("c", 5),
+            ("d", 6),
+            ("e", 7),
+            ("f", 8),
+            ("g", 3),
+            ("x", 3),
+            ("y", 4),
+        ] {
+            let game = OneGamePlayer {
+                puuid: id.into(),
+                is_my_team: id < "x",
+                win: id == "g" || id == "y",
+                ..Default::default()
+            };
+            map.insert(id.to_owned(), vec![game; count]);
+        }
+        map.get_mut("x").unwrap().extend(vec![
+            OneGamePlayer {
+                is_my_team: true,
+                ..Default::default()
+            };
+            4
+        ]);
+        let mut calls = Vec::new();
+        let mut recent = RecentData::default();
+        count_friend_and_dispute(&map, &mut recent, "self", async |id: &str| {
+            calls.push(id.to_owned());
+            if id == "e" {
+                return Err("missing".into());
+            }
+            Ok(Summoner::default())
+        })
+        .await;
+        assert_eq!(calls, ["f", "e", "d", "c", "a", "b", "y", "x"]);
+        let result = recent.friend_and_dispute;
+        assert_eq!(result.friends_summoner.len(), 5);
+        assert_eq!((result.friends_rate, result.dispute_rate), (8, 57));
+    }
 }
