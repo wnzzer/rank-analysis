@@ -238,7 +238,7 @@ fn diff_word(v: f64) -> String {
 pub fn part_stats(key: SubScoreKey, c: &StatContext<'_>) -> Vec<String> {
     let p = &c.player;
     let m = c.metrics;
-    let per_min = |v: f64| (c.minutes > 0.0).then(|| v / c.minutes);
+    let per_min = |v: f64| (c.minutes > 0.0).then_some(v / c.minutes);
     let mut out: Vec<Option<String>> = Vec::new();
     match key {
         SubScoreKey::Lane => {
