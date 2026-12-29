@@ -19,7 +19,6 @@ import type { UserTag } from '@renderer/types/domain/analysis'
 import type { Rank, RecentWinRate, Summoner } from '@renderer/types/domain/player'
 import type { championOption } from '@renderer/types/domain/champion'
 import {
-  withoutRemakes,
   championPool,
   homeDays,
   homeRow,
@@ -36,7 +35,8 @@ import {
   type LpPoint,
   type Position
 } from '@renderer/utils/homeData'
-import { percentText } from '@renderer/utils/recordStats'
+import { winRate } from '@renderer/utils/rank'
+import { isRemake, percentText } from '@renderer/utils/recordStats'
 import { dependent, project, useHomeBlock } from './useHomeBlock'
 
 /** 读取偏好不阻塞首屏。用户已操作时，迟到的配置不能覆盖当前选择。 */
@@ -58,7 +58,8 @@ function preference(key: string, initial: number) {
       choice.value = n
     }
   })
-  return { value, saved }
+  const ready = computed(() => choice.value != null || saved.value.status !== 'loading')
+  return { value, saved, ready }
 }
 
 // 后端召唤师资料没有 platformIdCn 和 profileIconKey，大区须单独请求。
@@ -74,15 +75,22 @@ export function useHomeData(
   query: Readonly<Ref<HomeQuery>>,
   login: Readonly<Ref<Pick<Summoner, 'gameName' | 'tagLine' | 'puuid'> | null | undefined>>
 ) {
-  const { value: mode, saved: modeSaved } = preference('settings.user.selectMode', 0)
+  const {
+    value: mode,
+    saved: modeSaved,
+    ready: modeReady
+  } = preference('settings.user.selectMode', 0)
   const { value: queue, saved: queueSaved } = preference('settings.user.homeQueue', 0)
   const { value: champion, saved: championSaved } = preference('settings.user.homeChampion', -1)
-  const local = computed(() => (query.value.region ? '' : query.value.name))
+  const playerName = computed(() => query.value.name)
+  const playerRegion = computed(() => query.value.region ?? '')
+  const local = computed(() => (playerRegion.value ? '' : playerName.value))
   const summoner = useHomeBlock(() =>
     local.value ? invoke<Profile>('get_summoner_by_name', { name: local.value }) : null
   )
   const platform = useHomeBlock(async () => {
-    const { name, region } = query.value
+    const name = playerName.value
+    const region = playerRegion.value
     if (!name) return null
     if (!region) return invoke<string>('get_platform_name_by_name', { name })
     const regions = await invoke<{ label: string; value: string }[]>('get_sgp_regions')
@@ -92,12 +100,11 @@ export function useHomeData(
     local.value ? invoke<Rank>('get_rank_by_name', { name: local.value }) : null
   )
   const tag = useHomeBlock(() =>
-    local.value
+    local.value && modeReady.value
       ? invoke<UserTag>('get_user_tag_by_name', { name: local.value, mode: mode.value })
       : null
   )
   const friends = project(tag, t => t.recentData.friendAndDispute.friendsSummoner)
-  const rivals = project(tag, t => t.recentData.friendAndDispute.disputeSummoner)
   const tags = project(tag, t => t.tag)
   const modes = useHomeBlock(getGameModesByIpc)
   const filters = project(modes, options => {
@@ -109,7 +116,8 @@ export function useHomeData(
   })
   const champions = useHomeBlock(() => invoke<championOption[]>('get_champion_options'))
   const history = useHomeBlock(async () => {
-    const { name, region } = query.value
+    const name = playerName.value
+    const region = playerRegion.value
     if (!name) return null
     const matches = region
       ? await invoke<MatchHistory>('get_sgp_match_history_by_name', {
@@ -121,19 +129,32 @@ export function useHomeData(
       : await invoke<MatchHistory>('get_match_history_by_name', { name, begIndex: 0, endIndex: 49 })
     return matches.games.games
   })
-  const average = project(tag, ({ recentData: s }) => {
-    const counts = withoutRemakes(
-      s.selectWins,
-      s.selectLosses,
-      history.value.data?.slice(0, 20) ?? [],
-      mode.value
+  const rivals = project(tag, t => {
+    // 斗魂中双方可能同时落败，优先取本人逐局结果。战绩缺失时沿用对手汇总反算。
+    const games = new Map(history.value.data?.map(g => [g.gameId, g]))
+    return t.recentData.friendAndDispute.disputeSummoner.map(
+      ({ Summoner, OneGamePlayer, wins, losses }) => {
+        const opposed = OneGamePlayer.filter(g => !g.isMyTeam)
+        let myWins = opposed.length ? 0 : losses
+        let myLosses = opposed.length ? 0 : wins
+        for (const encounter of opposed) {
+          const game = games.get(encounter.gameId)
+          if (game && isRemake(game)) continue
+          if (game?.participants[0].stats.win ?? !encounter.win) myWins++
+          else myLosses++
+        }
+        return { Summoner, OneGamePlayer, myWins, myLosses, myWinRate: winRate(myWins, myLosses) }
+      }
     )
-    return counts
+  })
+  const average = project(tag, ({ recentData: s }) => {
+    const { selectWins: wins, selectLosses: losses } = s
+    return wins + losses
       ? {
           stats: s,
-          wins: counts.wins,
-          losses: counts.losses,
-          rate: counts.winRate,
+          wins,
+          losses,
+          rate: winRate(wins, losses),
           kda: kdaText(s.kda),
           participation: percentText(s.groupRate),
           damage: compactAmount(s.averageDamageDealtToChampions),
@@ -160,7 +181,7 @@ export function useHomeData(
   })
   function ranked(queueType: RankedQueueType, id: number) {
     const tier = project(rank, r => rankSummary(r.queueMap[queueType]))
-    const rawRate = useHomeBlock(async () => {
+    const rate = useHomeBlock(async () => {
       if (!local.value) return null
       const data = await invoke<RecentWinRate>('get_win_rate_by_name_mode', {
         name: local.value,
@@ -168,9 +189,6 @@ export function useHomeData(
       })
       return data.wins + data.losses ? data : null
     })
-    const rate = project(rawRate, data =>
-      withoutRemakes(data.wins, data.losses, history.value.data ?? [], id)
-    )
     const mmr = useHomeBlock(() =>
       self.value ? invoke<HiddenMmr>('get_hidden_mmr', { puuid: self.value, queueType }) : null
     )

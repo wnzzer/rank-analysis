@@ -1,4 +1,5 @@
 /** 首页数据投影。战绩按新到旧传入，走势图按旧到新输出。 */
+import { useAssetUrl } from '@renderer/composables/useAssetUrl'
 import { formatDateTime } from '@renderer/composables/useDateFormat'
 import type { RankedQueueType } from '@renderer/services/hiddenMmr'
 import type { AssetDetail } from '@renderer/services/ipc'
@@ -43,7 +44,8 @@ export function lpTrend(records: LpPoint[], games: Game[], queue: number) {
   let index = points.length
   for (const g of ranked) {
     if (recorded.has(g.gameId)) index = points.findIndex(p => p.gameId === g.gameId)
-    else points.splice(index, 0, { gameId: g.gameId, point: null })
+    else if (index > 0 && index < points.length)
+      points.splice(index, 0, { gameId: g.gameId, point: null })
   }
   return points.slice(-50).map(({ gameId, point }) => ({
     gameId,
@@ -82,7 +84,8 @@ export function homeAsset(catalog: Catalog, kind: keyof Catalog, id: number) {
     kind,
     detail,
     empty: kind === 'item' && !id,
-    fallback: !detail?.name,
+    url: kind === 'champion' && id > 0 ? useAssetUrl().getChampionUrl(id) : undefined,
+    fallback: kind === 'champion' ? id <= 0 : !detail?.name,
     name: detail?.name || `${labels[kind]} #${id}`
   }
 }
@@ -276,16 +279,4 @@ export function homeDays(rows: HomeRow[], now: Date) {
       flexLp: lp(440)
     }
   })
-}
-
-/** 老接口把重开也计入胜负。仅在战绩窗口与接口计数吻合时剔除，避免跨刷新误扣。 */
-export function withoutRemakes(wins: number, losses: number, games: Game[], mode: number) {
-  const selected = games.filter(g => matchesFilter(g, mode, -1))
-  const all = totals(selected)
-  if (all.wins === wins && all.losses === losses) {
-    const counted = totals(selected.filter(g => !isRemake(g)))
-    wins = counted.wins
-    losses = counted.losses
-  }
-  return wins + losses ? { wins, losses, winRate: winRate(wins, losses) } : null
 }

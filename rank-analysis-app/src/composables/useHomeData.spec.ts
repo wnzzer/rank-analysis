@@ -178,12 +178,28 @@ describe('首页统计', () => {
       quick: { rating: 8 }
     })
   })
-  it('未知英雄装备技能保留编号并标记备用图，空槽单独标记', () => {
+  it('未知英雄按编号加载头像，装备技能标记备用图，空槽单独标记', () => {
     const row = homeRow(game())
-    expect(row.champion).toMatchObject({ name: '英雄 #91', fallback: true })
+    expect(row.champion).toMatchObject({
+      name: '英雄 #91',
+      fallback: false,
+      url: expect.stringMatching(/\/champion\/91$/)
+    })
     expect(row.items[0]).toMatchObject({ name: '装备 #71', fallback: true, empty: false })
     expect(row.items[1].empty).toBe(true)
     expect(row.spells[0]).toMatchObject({ name: '技能 #41', fallback: true })
+  })
+  it('LP 只标两次结算之间的漏局', () => {
+    const trend = lpTrend(
+      [point(2), point(4)],
+      [5, 4, 3, 2, 1].map(id => game(id)),
+      420
+    )
+    expect(trend.map(p => [p.gameId, p.score])).toEqual([
+      [2, 2814],
+      [3, null],
+      [4, 2814]
+    ])
   })
   it('LP 无记录为空，漏局断线，当日合计不猜', () => {
     const games = [game(3), game(2), game(1)]
@@ -264,6 +280,8 @@ describe('首页接口', () => {
   })
   it('无对局和全重开都不产生假均分或胜负', async () => {
     responses.get_match_history_by_name = { games: { games: [] } }
+    responses.get_user_tag_by_name = defaultUserTag()
+    responses.get_win_rate_by_name_mode = { wins: 0, losses: 0, winRate: 0 }
     responses.get_lp_history = []
     const h = start()
     await flushPromises()
@@ -390,6 +408,65 @@ describe('首页接口', () => {
     expect(h.solo.mmr.value.status).toBe('empty')
     expect(h.history.value.status).toBe('empty')
   })
+  it('配置读失败后按默认模式请求一次标签', async () => {
+    ipc.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_config') throw Error('模拟失败')
+      return responses[cmd]
+    })
+    const h = start()
+    await flushPromises()
+    expect(h.tag.value.status).toBe('success')
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'get_user_tag_by_name')).toEqual([
+      ['get_user_tag_by_name', { name: query.value.name, mode: 0 }]
+    ])
+  })
+  it('战绩窗口不同步时不再扣除后端已排除的重开', async () => {
+    responses.get_match_history_by_name = { games: { games: [game(1, { gameDuration: 100 })] } }
+    const h = start()
+    await flushPromises()
+    expect(h.average.value.data).toMatchObject({ wins: 1, losses: 0, rate: 100 })
+    expect(h.solo.rate.value.data).toEqual(responses.get_win_rate_by_name_mode)
+  })
+  it('同名同区再次导航不重拉大区和战绩', async () => {
+    start()
+    await flushPromises()
+    query.value = { ...query.value }
+    await flushPromises()
+    for (const command of ['get_platform_name_by_name', 'get_match_history_by_name'])
+      expect(ipc.mock.calls.filter(([cmd]) => cmd === command)).toHaveLength(1)
+  })
+  it('对手胜负按我的视角重新计算且保留原始标签', async () => {
+    const rival = { wins: 2, losses: 1, winRate: 66, Summoner: login.value, OneGamePlayer: [] }
+    responses.get_user_tag_by_name = {
+      recentData: { friendAndDispute: { disputeSummoner: [rival] } }
+    }
+    const h = start()
+    await flushPromises()
+    expect(h.rivals.value.data?.[0]).toMatchObject({ myWins: 1, myLosses: 2, myWinRate: 33 })
+    expect(h.tag.value.data?.recentData.friendAndDispute.disputeSummoner[0].wins).toBe(2)
+  })
+  it('对手同场只算对面有效局，斗魂双方都输时取本人结果', async () => {
+    const arena = game(1, { gameMode: 'CHERRY' })
+    arena.participants[0].stats.win = false
+    responses.get_match_history_by_name = {
+      games: { games: [arena, game(2, { gameDuration: 100 }), game(3)] }
+    }
+    const rival = {
+      wins: 0,
+      losses: 2,
+      OneGamePlayer: [
+        { gameId: 1, isMyTeam: false, win: false },
+        { gameId: 2, isMyTeam: false, win: false },
+        { gameId: 3, isMyTeam: true, win: true }
+      ]
+    }
+    responses.get_user_tag_by_name = {
+      recentData: { friendAndDispute: { disputeSummoner: [rival] } }
+    }
+    const h = start()
+    await flushPromises()
+    expect(h.rivals.value.data?.[0]).toMatchObject({ myWins: 0, myLosses: 1, myWinRate: 0 })
+  })
   it('平均模式和列表筛选分别恢复、保存和复位', async () => {
     const saved: Record<string, number> = {
       'settings.user.selectMode': 420,
@@ -403,6 +480,9 @@ describe('首页接口', () => {
     })
     const h = start()
     await flushPromises()
+    expect(ipc.mock.calls.filter(([cmd]) => cmd === 'get_user_tag_by_name')).toEqual([
+      ['get_user_tag_by_name', { name: query.value.name, mode: 420 }]
+    ])
     expect([h.mode.value, h.queue.value, h.champion.value]).toEqual([420, 440, 91])
     expect(h.days.value.status).toBe('empty')
     expect(h.summary.value.status).toBe('success')
