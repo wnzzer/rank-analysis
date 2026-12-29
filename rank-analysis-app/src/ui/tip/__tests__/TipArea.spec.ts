@@ -162,6 +162,29 @@ describe('共用提示框', () => {
     expect(text()).toBe('')
   })
 
+  it('卸载后旧节点还在文档里时，移入不会报错', async () => {
+    // 模拟切页退场动画：组件已卸载，旧节点还没摘掉
+    const icon = document.querySelector('.icon-1')!
+    const oldRoot = icon.parentElement!
+    const errors = vi.fn()
+    wrapper.unmount()
+    document.body.appendChild(oldRoot)
+    const observe = vi.spyOn(MutationObserver.prototype, 'observe').mockImplementation(errors)
+    icon.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+    await wait()
+    expect(errors).not.toHaveBeenCalled()
+    expect(icon.hasAttribute('data-ui-tip')).toBe(true)
+    observe.mockRestore()
+    wrapper = mount(Host, { attachTo: document.body })
+  })
+
+  it('延迟期间目标移出区域则不显示', async () => {
+    fire('.icon-1', 'mouseover')
+    document.body.appendChild(document.querySelector('.icon-1')!)
+    await wait()
+    expect(text()).toBe('')
+  })
+
   it('键盘聚焦出提示，失焦收起', async () => {
     const button = document.querySelector('button')!
     // jsdom 不区分聚焦来源

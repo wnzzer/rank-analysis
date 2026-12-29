@@ -11,7 +11,7 @@
     tabindex="0"
     :aria-busy="opening"
     @click="openDetail"
-    @keyup.enter="openDetail"
+    @keyup.enter.self="openDetail"
   >
     <n-spin v-if="opening" :size="14" class="record-card-opening-spin" />
     <!-- 固定列网格：所有卡片共用同一套列轨道，行与行严格对齐

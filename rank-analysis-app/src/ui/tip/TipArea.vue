@@ -85,7 +85,8 @@ function request(el: TipElement) {
   pending = el
   showTimer = setTimeout(() => {
     pending = null
-    if (!el.isConnected) return
+    // 切页退场动画期间旧节点仍在文档里，但本组件可能已卸载、root 已清空
+    if (!el.isConnected || !root.value?.contains(el)) return
     clearHide()
     state.instant = false
     setAnchor(el)
@@ -174,6 +175,7 @@ onDeactivated(() => hide(true))
 
 onBeforeUnmount(() => {
   hide(true)
+  for (const [name, handler] of rootEvents) root.value?.removeEventListener(name, handler)
   document.removeEventListener('scroll', onScroll, true)
   document.removeEventListener('keydown', onKeydown)
   window.removeEventListener('resize', onResize)
