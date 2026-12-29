@@ -201,6 +201,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             command::rank::get_win_rate_by_name_mode,
             command::rank::get_win_rate_by_puuid_mode,
             command::hidden_mmr::get_hidden_mmr,
+            command::hidden_mmr::get_lp_history,
             command::match_label::save_match_label,
             command::match_label::get_match_label,
             command::match_label::retry_match_label_uploads,

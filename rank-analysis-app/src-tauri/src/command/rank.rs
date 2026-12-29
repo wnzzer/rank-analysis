@@ -146,11 +146,17 @@ pub async fn get_win_rate_by_name_mode(name: String, mode: i32) -> Result<WinRat
 #[tauri::command]
 pub async fn get_win_rate_by_puuid_mode(puuid: String, mode: i32) -> Result<WinRate, String> {
     let match_history = MatchHistory::get_match_history_by_puuid(&puuid, 0, 49).await?;
+    Ok(recent_win_rate(match_history, mode))
+}
+
+fn recent_win_rate(match_history: MatchHistory, mode: i32) -> WinRate {
     let mut total_games = 0;
     let mut win_games = 0;
     let mut loss_games = 0;
     for game in match_history.games.games {
-        if game.queue_id == mode {
+        if game.queue_id == mode
+            && i64::from(game.game_duration) >= crate::ai_review::REMAKE_MAX_SECONDS
+        {
             total_games += 1;
             if !game.participants.is_empty() && game.participants[0].stats.win {
                 win_games += 1;
@@ -159,7 +165,7 @@ pub async fn get_win_rate_by_puuid_mode(puuid: String, mode: i32) -> Result<WinR
             }
         }
     }
-    Ok(WinRate {
+    WinRate {
         wins: win_games,
         losses: loss_games,
         win_rate: if total_games > 0 {
@@ -167,7 +173,7 @@ pub async fn get_win_rate_by_puuid_mode(puuid: String, mode: i32) -> Result<WinR
         } else {
             0
         },
-    })
+    }
 }
 
 /// 计算胜率百分比
@@ -190,6 +196,24 @@ pub fn calculate_win_rate(wins: i32, losses: i32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranked_skips_remakes() {
+        use crate::lcu::api::{match_history::Game, model::Participant};
+        let mut history = MatchHistory::default();
+        for seconds in [299, 300] {
+            let mut player = Participant::default();
+            player.stats.win = seconds == 300;
+            history.games.games.push(Game {
+                queue_id: 420,
+                game_duration: seconds,
+                participants: vec![player],
+                ..Default::default()
+            });
+        }
+        let rate = recent_win_rate(history, 420);
+        assert_eq!((rate.wins, rate.losses, rate.win_rate), (1, 0, 100));
+    }
 
     #[test]
     fn should_calculate_win_rate_correctly() {

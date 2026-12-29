@@ -447,7 +447,7 @@ pub fn timeline_metrics(
                         / n_fights
                 }),
                 objective_participation: (!own_elites.is_empty())
-                    .then(|| at_objective as f64 / own_elites.len() as f64),
+                    .then_some(at_objective as f64 / own_elites.len() as f64),
                 control_wards_per_min: per_min(control_wards as f64),
                 gank_kills,
                 roam_kills,

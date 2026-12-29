@@ -25,20 +25,22 @@ function gameOf(opts: {
 }): Game {
   const me = opts.players[0]
   const stats = (win: boolean) => ({ win }) as Game['participants'][0]['stats']
-  return {
-    mvp: '',
-    gameId: opts.gameId ?? Math.floor(Math.random() * 1e9),
+  const metadata = {
     gameCreationDate: opts.date ?? '2026-08-15T12:00:00.000Z',
     gameDuration: 1800,
     gameMode: 'CLASSIC',
     gameType: 'MATCHED_GAME',
     mapId: 11,
     queueId: opts.queueId ?? 420,
+    platformId: 'HN1'
+  }
+  return {
     queueName: '',
-    platformId: 'HN1',
+    mvp: '',
+    gameId: opts.gameId ?? Math.floor(Math.random() * 1e9),
+    ...metadata,
     participants: [
       {
-        win: opts.win ?? true,
         participantId: 1,
         teamId: me.teamId,
         championId: me.championId,
@@ -49,9 +51,10 @@ function gameOf(opts: {
     ],
     participantIdentities: [],
     gameDetail: {
+      ...metadata,
+      gameVersion: '',
       endOfGameResult: 'GameComplete',
       participants: opts.players.map((p, i) => ({
-        win: p.teamId === me.teamId ? (opts.win ?? true) : !(opts.win ?? true),
         participantId: i + 1,
         teamId: p.teamId,
         championId: p.championId,

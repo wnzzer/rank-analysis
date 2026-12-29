@@ -76,7 +76,7 @@ pub fn default_dir() -> PathBuf {
 }
 
 /// 某召唤师的记录文件路径；puuid 只保留字母数字和 `-`，防止拼出目录穿越。
-fn file_path(dir: &Path, puuid: &str) -> PathBuf {
+pub(super) fn file_path(dir: &Path, puuid: &str) -> PathBuf {
     let safe: String = puuid
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')

@@ -119,6 +119,7 @@ pub fn meet(is_my_team: bool, win: bool) -> OneGamePlayer {
         assists: 0,
         win,
         queue_id_cn: String::new(),
+        is_remake: false,
     }
 }
 

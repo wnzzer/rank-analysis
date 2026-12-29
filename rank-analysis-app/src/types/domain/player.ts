@@ -7,9 +7,7 @@ export interface Summoner {
   tagLine: string
   summonerLevel: number
   profileIconId: number
-  profileIconKey: string
   puuid: string
-  platformIdCn: string
 }
 
 export function defaultSummoner(): Summoner {
@@ -18,9 +16,7 @@ export function defaultSummoner(): Summoner {
     tagLine: '',
     summonerLevel: 0,
     profileIconId: 0,
-    profileIconKey: '',
-    puuid: '',
-    platformIdCn: ''
+    puuid: ''
   }
 }
 

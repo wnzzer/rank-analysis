@@ -60,7 +60,9 @@ function makeAi() {
 // 回归 fixture 已匿名去掉开局时间：补一个，头部日期格式化需要
 const GAME = gameB({
   gameCreationDate: '2026-10-01T12:00:00.000Z',
-  quickScores: { 2: { rating: 8.72, label: '碾压', award: 'MVP', participation: 76.4, vision: 31 } }
+  quickScores: {
+    2: { rating: 8.72, label: '碾压', award: 'MVP', summary: '', participation: 76.4, vision: 31 }
+  }
 })
 
 async function mountModal() {

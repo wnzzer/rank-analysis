@@ -76,9 +76,9 @@ const ready: HiddenMmr = {
   avgWin: 28,
   avgLoss: 14,
   recent: [
-    { gameId: 1, delta: 28, source: 'notification' },
-    { gameId: 2, delta: -14, source: 'notification' },
-    { gameId: 3, delta: 28, source: 'snapshot' }
+    { gameId: 1, delta: 28, source: 'notification', doubled: false },
+    { gameId: 2, delta: -14, source: 'notification', doubled: false },
+    { gameId: 3, delta: 28, source: 'snapshot', doubled: false }
   ]
 }
 

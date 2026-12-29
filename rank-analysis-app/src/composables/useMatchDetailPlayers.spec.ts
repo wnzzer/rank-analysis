@@ -37,6 +37,12 @@ function makeStats(overrides: Partial<ParticipantStats> = {}): ParticipantStats 
     kills: 0,
     deaths: 0,
     assists: 0,
+    doubleKills: 0,
+    tripleKills: 0,
+    quadraKills: 0,
+    pentaKills: 0,
+    damageDealtToObjectives: null,
+    timeCCingOthers: null,
     goldEarned: 0,
     goldSpent: 0,
     totalDamageDealtToChampions: 0,
@@ -57,9 +63,24 @@ function makeStats(overrides: Partial<ParticipantStats> = {}): ParticipantStats 
   }
 }
 
+function emptyDetail(endOfGameResult = ''): Game['gameDetail'] {
+  return {
+    endOfGameResult,
+    participantIdentities: [],
+    participants: [],
+    gameCreationDate: '',
+    gameDuration: 0,
+    gameMode: '',
+    gameType: '',
+    mapId: 0,
+    queueId: 0,
+    platformId: '',
+    gameVersion: ''
+  }
+}
+
 function makeP(id: number, teamId: number, stats: ParticipantStats): Participant {
   return {
-    win: stats.win,
     participantId: id,
     teamId,
     championId: 1,
@@ -73,7 +94,7 @@ describe('useMatchDetailPlayers - CHERRY mode grouping', () => {
   it('should group by playerSubteamId in CHERRY game', () => {
     const game: Game = {
       mvp: '',
-      gameDetail: { endOfGameResult: 'GameComplete', participantIdentities: [], participants: [] },
+      gameDetail: emptyDetail('GameComplete'),
       gameId: 1,
       gameCreationDate: '2026-05-10T00:00:00Z',
       gameDuration: 1200,
@@ -90,6 +111,7 @@ describe('useMatchDetailPlayers - CHERRY mode grouping', () => {
           gameName: `P${i + 1}`,
           tagLine: '0001',
           summonerName: '',
+          puuid: '',
           summonerId: 0
         }
       })),
@@ -121,7 +143,7 @@ describe('useMatchDetailPlayers - CHERRY mode grouping', () => {
   it('should still group by teamId in non-CHERRY game', () => {
     const game: Game = {
       mvp: '',
-      gameDetail: { endOfGameResult: '', participantIdentities: [], participants: [] },
+      gameDetail: emptyDetail(),
       gameId: 2,
       gameCreationDate: '2026-05-10T00:00:00Z',
       gameDuration: 1500,
@@ -138,6 +160,7 @@ describe('useMatchDetailPlayers - CHERRY mode grouping', () => {
           gameName: `P${i + 1}`,
           tagLine: '0001',
           summonerName: '',
+          puuid: '',
           summonerId: 0
         }
       })),
@@ -160,7 +183,7 @@ describe('useMatchDetailPlayers - 伤害徽章与简评', () => {
   function makeGame(): Game {
     return {
       mvp: '',
-      gameDetail: { endOfGameResult: '', participantIdentities: [], participants: [] },
+      gameDetail: emptyDetail(),
       gameId: 3,
       gameCreationDate: '2026-07-05T00:00:00Z',
       gameDuration: 1800,
@@ -177,6 +200,7 @@ describe('useMatchDetailPlayers - 伤害徽章与简评', () => {
           gameName: `P${i + 1}`,
           tagLine: '0001',
           summonerName: '',
+          puuid: '',
           summonerId: 0
         }
       })),
@@ -256,9 +280,9 @@ describe('useMatchDetailPlayers - 伤害徽章与简评', () => {
   it('按参与者 ID 匹配简评和奖项，缺失时不伪造零分', () => {
     const game = makeGame()
     game.quickScores = {
-      2: { rating: 8.7, label: '碾压', award: 'MVP', participation: 76.4, vision: 31 },
-      3: { rating: 7.8, label: '尽力', award: 'SVP' },
-      1: { rating: 4.3, label: '', award: '' }
+      2: { rating: 8.7, label: '碾压', award: 'MVP', summary: '', participation: 76.4, vision: 31 },
+      3: { rating: 7.8, label: '尽力', award: 'SVP', summary: '' },
+      1: { rating: 4.3, label: '', award: '', summary: '' }
     }
     const { detailPlayers } = useMatchDetailPlayers(ref(game), ref(''))
     const byId = (id: number) => detailPlayers.value.find(p => p.participantId === id)!
@@ -280,7 +304,7 @@ describe('useMatchDetailPlayers - 多杀徽章', () => {
   function makeGame(statsOverrides: Partial<ParticipantStats>): Game {
     return {
       mvp: '',
-      gameDetail: { endOfGameResult: '', participantIdentities: [], participants: [] },
+      gameDetail: emptyDetail(),
       gameId: 9,
       gameCreationDate: '2026-07-18T00:00:00Z',
       gameDuration: 2400,
@@ -297,6 +321,7 @@ describe('useMatchDetailPlayers - 多杀徽章', () => {
           gameName: `P${i + 1}`,
           tagLine: '0001',
           summonerName: '',
+          puuid: '',
           summonerId: 0
         }
       })),
