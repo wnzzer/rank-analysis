@@ -38,12 +38,17 @@ export function defaultOneGamePlayer(): OneGamePlayer {
   }
 }
 
+/** Rust 返回英雄资源键，已有的本地备注遇见记录只保留 championId。 */
+export interface UserTagPlayer extends OneGamePlayer {
+  championKey: string
+}
+
 export interface OneGamePlayerSummoner {
   winRate: number
   wins: number
   losses: number
   Summoner: Summoner
-  OneGamePlayer: OneGamePlayer[]
+  OneGamePlayer: UserTagPlayer[]
 }
 
 export interface FriendAndDispute {
@@ -93,14 +98,10 @@ export interface RecentData {
   kills: number
   deaths: number
   assists: number
-  wins: number
-  losses: number
   selectMode: number
   selectModeCn: string
   selectWins: number
   selectLosses: number
-  flexWins: number
-  flexLosses: number
   groupRate: number
   averageGold: number
   goldRate: number
@@ -111,7 +112,7 @@ export interface RecentData {
    * puuid 对应的具体对局列表。用于「查看自己战绩时自动追踪备注遇见记录」
    * （见 utils/autoTrackEncounters.ts）。后端 `Option<HashMap<..>>`，无数据时是 null。
    */
-  oneGamePlayersMap: Record<string, OneGamePlayer[]> | null
+  oneGamePlayersMap: Record<string, UserTagPlayer[]> | null
   friendAndDispute: FriendAndDispute
 }
 
@@ -121,14 +122,10 @@ export function defaultRecentData(): RecentData {
     kills: 0,
     deaths: 0,
     assists: 0,
-    wins: 0,
-    losses: 0,
     selectMode: 0,
     selectModeCn: '',
     selectWins: 0,
     selectLosses: 0,
-    flexWins: 0,
-    flexLosses: 0,
     groupRate: 0,
     averageGold: 0,
     goldRate: 0,

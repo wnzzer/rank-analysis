@@ -2,6 +2,7 @@ import { ref, readonly, onMounted, onUnmounted } from 'vue'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import router from '../router'
+import type { Summoner } from '@renderer/types/domain/player'
 
 export interface GameStateEvent {
   connected: boolean
@@ -10,31 +11,7 @@ export interface GameStateEvent {
   reasonCode: string | null
   /** 未连接时面向用户的失败说明 */
   reasonMessage: string | null
-  summoner: {
-    gameName: string
-    tagLine: string
-    platformIdCn: string
-    puuid: string
-    summonerId: number
-    accountId: number
-    displayName: string
-    internalName: string
-    nameChangeFlag: boolean
-    percentCompleteForNextLevel: number
-    privacy: string
-    profileIconId: number
-    rerollPoints: {
-      currentPoints: number
-      maxRolls: number
-      numberOfRolls: number
-      pointsCostToRoll: number
-      pointsToReroll: number
-    }
-    summonerLevel: number
-    unnamed: boolean
-    xpSinceLastLevel: number
-    xpUntilNextLevel: number
-  } | null
+  summoner: Summoner | null
 }
 
 interface SessionData {
@@ -58,7 +35,7 @@ const isConnected = ref(false)
 export const lcuConnected = readonly(isConnected)
 
 const currentPhase = ref<string | null>(null)
-const summoner = ref<GameStateEvent['summoner'] | null>(null)
+const summoner = ref<GameStateEvent['summoner']>(null)
 const reasonCode = ref<string | null>(null)
 const reasonMessage = ref<string | null>(null)
 

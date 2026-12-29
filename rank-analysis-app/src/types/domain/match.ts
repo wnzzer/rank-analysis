@@ -4,13 +4,13 @@
 
 export interface MatchPlayerIdentity {
   player: {
-    accountId: number | string
+    accountId: number
     platformId: string
     gameName: string
     tagLine: string
     summonerName: string
-    summonerId: number | string
-    puuid?: string
+    summonerId: number
+    puuid: string
   }
 }
 
@@ -36,11 +36,11 @@ export interface ParticipantStats {
   kills: number
   deaths: number
   assists: number
-  /** 多杀次数（LCU/SGP 同名字段；旧缓存数据可能缺失，消费方需 `?? 0` 兜底） */
-  doubleKills?: number
-  tripleKills?: number
-  quadraKills?: number
-  pentaKills?: number
+  /** 多杀次数（LCU/SGP 同名字段；旧缓存缺失时 Rust 补 0） */
+  doubleKills: number
+  tripleKills: number
+  quadraKills: number
+  pentaKills: number
   goldEarned: number
   goldSpent: number
   totalDamageDealtToChampions: number
@@ -51,10 +51,10 @@ export interface ParticipantStats {
   neutralMinionsKilled: number
   damageDealtToTurrets: number
   /** 对野怪+建筑总伤害（LCU gameDetail 有；旧缓存可能缺） */
-  damageDealtToObjectives?: number
-  visionWardsBoughtInGame?: number | null
+  damageDealtToObjectives: number | null
+  visionWardsBoughtInGame?: number
   /** 控制他人总时长（秒） */
-  timeCCingOthers?: number
+  timeCCingOthers: number | null
   groupRate: number
   goldEarnedRate: number
   damageDealtToChampionsRate: number
@@ -67,7 +67,6 @@ export interface ParticipantStats {
 }
 
 export interface Participant {
-  win: boolean
   participantId: number
   teamId: number
   championId: number
@@ -78,6 +77,14 @@ export interface Participant {
 
 export interface GameDetail {
   endOfGameResult: string
+  gameCreationDate: string
+  gameDuration: number
+  gameMode: string
+  gameType: string
+  mapId: number
+  queueId: number
+  platformId: string
+  gameVersion: string
   participantIdentities: MatchPlayerIdentity[]
   participants: Participant[]
 }
@@ -86,7 +93,7 @@ export interface QuickScore {
   rating: number
   label: string
   award: 'MVP' | 'SVP' | ''
-  summary?: string
+  summary: string
   comparison?: {
     baseline: number
     relative: number

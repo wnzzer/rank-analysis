@@ -31,7 +31,7 @@ function render(score?: QuickScore, duration = 1800, gold = 14420) {
       }
     }
   ]
-  game.quickScores = { 1: { rating: 1, label: '被爆', award: '' } }
+  game.quickScores = { 1: { rating: 1, label: '被爆', award: '', summary: '' } }
   if (score) game.quickScores[7] = score
   return mount(RecordStats, {
     props: { game },
@@ -62,6 +62,7 @@ describe('战绩卡统计区', () => {
       rating: 6,
       label: '正常',
       award: '',
+      summary: '',
       standing: standing({ gold: 5 })
     })
     expect(places(wrapper)).toEqual(['输出第 1', '经济第 5', '参团第 2'])
@@ -73,7 +74,9 @@ describe('战绩卡统计区', () => {
   })
   it('第三格跟随后端挑选的指标', () => {
     const third = (patch: Partial<TeamStanding>) =>
-      places(render({ rating: 6, label: '正常', award: '', standing: standing(patch) }))[2]
+      places(
+        render({ rating: 6, label: '正常', award: '', summary: '', standing: standing(patch) })
+      )[2]
     expect(third({ highlight: 'taken', taken: 1 })).toBe('承伤第 1')
     expect(third({ highlight: 'heal', heal: 1 })).toBe('治疗第 1')
     expect(third({ highlight: 'vision', vision: 1 })).toBe('视野第 1')
@@ -82,12 +85,12 @@ describe('战绩卡统计区', () => {
     expect(third({ highlight: 'cs' as TeamStanding['highlight'] })).toBe('参团第 2')
   })
   it('没有队内名次时退回输出与经济总量', () => {
-    const wrapper = render({ rating: 4.2, label: '正常', award: '' })
+    const wrapper = render({ rating: 4.2, label: '正常', award: '', summary: '' })
     expect(places(wrapper)).toEqual(['输出41.3k', '经济14.4k'])
     expect(wrapper.get('.review-tip').text()).not.toContain('名次为队内排名')
   })
   it('没有英雄基准时不标红或标绿', () => {
-    const wrapper = render({ rating: 4.2, label: '正常', award: '' })
+    const wrapper = render({ rating: 4.2, label: '正常', award: '', summary: '' })
     expect(wrapper.get('.conversion').text()).toContain('286%')
     expect(wrapper.find('.high, .low').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('基准')

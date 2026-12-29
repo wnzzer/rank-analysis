@@ -48,9 +48,9 @@ const stubs = {
 }
 
 const championOptions = [
-  { label: '盖伦', value: 86, realName: 'Garen', nickname: 'garen' },
-  { label: '亚索', value: 157, realName: 'Yasuo', nickname: 'yasuo' },
-  { label: '劫', value: 238, realName: 'Zed', nickname: 'zed' }
+  { label: '盖伦', value: 86, realName: 'Garen', alias: 'Garen', nickname: 'garen' },
+  { label: '亚索', value: 157, realName: 'Yasuo', alias: 'Yasuo', nickname: 'yasuo' },
+  { label: '劫', value: 238, realName: 'Zed', alias: 'Zed', nickname: 'zed' }
 ]
 
 function okResult(overrides: Partial<BpSuggestResult> = {}): BpSuggestResult {

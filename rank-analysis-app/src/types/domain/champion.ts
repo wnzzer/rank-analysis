@@ -7,4 +7,5 @@ export interface championOption {
   realName: string
   value: number
   nickname: string
+  alias: string
 }

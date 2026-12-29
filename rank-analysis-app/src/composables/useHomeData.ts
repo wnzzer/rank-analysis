@@ -62,9 +62,6 @@ function preference(key: string, initial: number) {
   return { value, saved, ready }
 }
 
-// 后端召唤师资料没有 platformIdCn 和 profileIconKey，大区须单独请求。
-type Profile = Pick<Summoner, 'gameName' | 'tagLine' | 'summonerLevel' | 'profileIconId' | 'puuid'>
-
 export interface HomeQuery {
   name: string
   region?: string
@@ -86,7 +83,7 @@ export function useHomeData(
   const playerRegion = computed(() => query.value.region ?? '')
   const local = computed(() => (playerRegion.value ? '' : playerName.value))
   const summoner = useHomeBlock(() =>
-    local.value ? invoke<Profile>('get_summoner_by_name', { name: local.value }) : null
+    local.value ? invoke<Summoner>('get_summoner_by_name', { name: local.value }) : null
   )
   const platform = useHomeBlock(async () => {
     const name = playerName.value

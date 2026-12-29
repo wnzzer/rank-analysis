@@ -66,6 +66,7 @@ function game(id = 1, patch: Partial<Game> = {}): Game {
         rating: 8,
         label: '优秀',
         award: 'MVP',
+        summary: '样本简评',
         participation: 48,
         standing: {
           size: 5,

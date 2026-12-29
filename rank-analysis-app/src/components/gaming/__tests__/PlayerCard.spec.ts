@@ -44,13 +44,11 @@ function summoner(championId: number): SessionSummoner {
     championId,
     championKey: `champion_${championId}`,
     summoner: {
-      gameName: 'Faker',
-      tagLine: 'KR1',
+      gameName: '样本甲',
+      tagLine: 'TEST',
       summonerLevel: 500,
       profileIconId: 1,
-      profileIconKey: '1',
-      puuid: 'puuid-1',
-      platformIdCn: ''
+      puuid: 'puuid-1'
     },
     matchHistory: { platformId: '', begIndex: 0, endIndex: 0, games: { games: [] } },
     userTag: { recentData: {} as SessionSummoner['userTag']['recentData'], tag: [] },

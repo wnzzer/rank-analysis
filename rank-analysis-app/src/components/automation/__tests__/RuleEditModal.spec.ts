@@ -12,8 +12,8 @@ import RuleConditionRow from '../RuleConditionRow.vue'
 import type { PickRule, BanRule } from '@renderer/types/rules'
 
 const opts = [
-  { label: '亚索', value: 157, realName: 'Yasuo', nickname: 'yasuo' },
-  { label: '锤石', value: 412, realName: 'Thresh', nickname: 'thresh' }
+  { label: '亚索', value: 157, realName: 'Yasuo', alias: 'Yasuo', nickname: 'yasuo' },
+  { label: '锤石', value: 412, realName: 'Thresh', alias: 'Thresh', nickname: 'thresh' }
 ]
 
 /**

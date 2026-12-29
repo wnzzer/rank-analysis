@@ -53,8 +53,8 @@ function preset(
 }
 
 const CHAMPIONS = [
-  { label: '疾风剑豪', realName: '亚索', value: 157, nickname: '' },
-  { label: '魂锁典狱长', realName: '锤石', value: 412, nickname: '' }
+  { label: '疾风剑豪', realName: '亚索', alias: 'Yasuo', value: 157, nickname: '' },
+  { label: '魂锁典狱长', realName: '锤石', alias: 'Thresh', value: 412, nickname: '' }
 ]
 
 let store: Record<string, unknown> = {}
