@@ -13,5 +13,6 @@
 pub mod axis;
 pub mod collector;
 pub mod estimate;
+pub mod history;
 pub mod lobby;
 pub mod store;

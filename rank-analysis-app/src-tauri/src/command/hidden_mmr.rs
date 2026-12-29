@@ -4,9 +4,19 @@
 //! 加减分记录不足时，改用上一局全员平均段位作初步估算（见 `hidden_mmr::lobby`）。
 
 use crate::hidden_mmr::estimate::{estimate, with_lobby_fallback, HiddenMmr};
+use crate::hidden_mmr::history::{self, LpPoint};
 use crate::hidden_mmr::store::{self, LpRecord};
 use crate::hidden_mmr::{axis, collector, lobby};
 use crate::lcu::api::rank::Rank;
+
+/// 只读本地结算记录，不依赖 LCU 在线或隐藏分估算就绪。
+#[tauri::command]
+pub async fn get_lp_history(puuid: String, queue_type: String) -> Result<Vec<LpPoint>, String> {
+    if !collector::is_ranked_queue(&queue_type) {
+        return Err(format!("不支持的队列: {queue_type}"));
+    }
+    history::read(&store::default_dir(), &puuid, &queue_type)
+}
 
 /// 获取某召唤师某排位队列的隐藏分估算。
 ///
