@@ -310,6 +310,9 @@ async fn process_session_data(app_handle: AppHandle, seq: u64) -> Result<(), Str
     }
 
     let mut session = Session::get_session().await?;
+    if session.phase == "InProgress" && is_latest_task(&SESSION_TASK_SEQ, seq) {
+        crate::lcu::autofill::tracker().verify_gameflow(&session);
+    }
 
     // 选人阶段的结构化视图（会话级阶段 + 双方已 ban 列表），随后写入 session_data.champ_select；
     // 非选人阶段 / 拉取失败时保持 None。
@@ -367,6 +370,7 @@ async fn process_session_data(app_handle: AppHandle, seq: u64) -> Result<(), Str
     }
 
     let mode = session.game_data.queue.id;
+    let autofill_game = autofill_game_id(&session, session_data.champ_select.is_some());
 
     push_basic_info(&mut session_data, &app_handle, seq).await?;
 
@@ -396,6 +400,7 @@ async fn process_session_data(app_handle: AppHandle, seq: u64) -> Result<(), Str
             &players_meta,
             &mut filled,
             mode,
+            autofill_game,
             &app_handle,
             subteam_id,
             seq,
@@ -733,10 +738,23 @@ async fn push_basic_info(
     Ok(())
 }
 
+fn autofill_game_id(session: &Session, has_draft: bool) -> Option<i64> {
+    let data = &session.game_data;
+    if data.is_custom_game || data.queue.game_mode != "CLASSIC" || data.game_id <= 0 {
+        return None;
+    }
+    match session.phase.as_str() {
+        "ChampSelect" if has_draft => Some(data.game_id),
+        "InProgress" if !has_draft => Some(data.game_id),
+        _ => None,
+    }
+}
+
 async fn process_subteam_parallel(
     players: &[crate::lcu::api::session::OnePlayer],
     result: &mut Vec<SessionSummoner>,
     mode: i32,
+    autofill_game: Option<i64>,
     app_handle: &AppHandle,
     subteam_id: i32,
     seq: u64,
@@ -862,29 +880,22 @@ async fn process_subteam_parallel(
                 };
             }
 
-            let user_tag =
-                crate::command::user_tag::get_user_tag_by_puuid(&puuid, mode, champion_id)
-                    .await
-                    .unwrap_or_else(|_| UserTag {
-                        recent_data: crate::command::user_tag::RecentData {
-                            kda: 0.0,
-                            kills: 0.0,
-                            deaths: 0.0,
-                            assists: 0.0,
-                            select_mode: mode,
-                            select_mode_cn: crate::lcu::api::game_queue::mode_display_name(mode),
-                            select_wins: 0,
-                            select_losses: 0,
-                            group_rate: 0,
-                            average_gold: 0,
-                            gold_rate: 0,
-                            average_damage_dealt_to_champions: 0,
-                            damage_dealt_to_champions_rate: 0,
-                            friend_and_dispute: Default::default(),
-                            one_game_players_map: None,
-                        },
-                        tag: Vec::new(),
-                    });
+            let autofilled = summoner.puuid == puuid
+                && autofill_game.is_some_and(|game_id| {
+                    crate::lcu::autofill::tracker().is_filled(
+                        game_id,
+                        mode,
+                        &puuid,
+                        &player.assigned_position,
+                    )
+                });
+            let user_tag = crate::command::user_tag::get_session_user_tag(
+                &puuid,
+                mode,
+                champion_id,
+                autofilled,
+            )
+            .await;
 
             SessionSummoner {
                 champion_id: player.champion_id,
@@ -1231,6 +1242,24 @@ mod tests {
                     .collect(),
             },
         }
+    }
+
+    #[test]
+    fn autofill_requires_live_classic_and_matching_position_source() {
+        let mut session = make_session_classic();
+        assert_eq!(autofill_game_id(&session, false), Some(1));
+        assert_eq!(autofill_game_id(&session, true), None);
+        session.phase = "ChampSelect".into();
+        assert_eq!(autofill_game_id(&session, true), Some(1));
+        assert_eq!(autofill_game_id(&session, false), None);
+        session.game_data.is_custom_game = true;
+        assert_eq!(autofill_game_id(&session, true), None);
+        session.game_data.is_custom_game = false;
+        session.game_data.queue.game_mode = "ARAM".into();
+        assert_eq!(autofill_game_id(&session, true), None);
+        session.game_data.queue.game_mode = "CLASSIC".into();
+        session.phase = "EndOfGame".into();
+        assert_eq!(autofill_game_id(&session, false), None);
     }
 
     #[test]

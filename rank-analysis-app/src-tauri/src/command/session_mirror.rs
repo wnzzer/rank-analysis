@@ -88,6 +88,12 @@ pub fn player_signature(p: &SessionSummoner) -> String {
         if p.is_loading { "1" } else { "0" }.to_string(),
         p.match_history.games.games.len().to_string(),
         p.user_tag.tag.len().to_string(),
+        p.user_tag
+            .tag
+            .iter()
+            .map(|tag| tag.tag_name.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
         p.meet_games.len().to_string(),
         solo.tier.clone(),
         solo.league_points.to_string(),
@@ -364,6 +370,23 @@ mod tests {
         assert_eq!(
             ps[1].summoner.puuid, "p2",
             "换 puuid 但新包是占位：保留旧内容"
+        );
+    }
+
+    #[test]
+    fn autofill_is_removed_even_when_tag_count_stays_the_same() {
+        let mut player = loaded("甲", "p1", 103);
+        player.user_tag.tag = vec![crate::command::user_tag::RankTag {
+            tag_name: "补位".into(),
+            tag_desc: String::new(),
+            good: false,
+        }];
+        let mut slot = Some(one_team("ChampSelect", vec![player.clone()]));
+        player.user_tag.tag[0].tag_name = "三连败".into();
+        merge_player_update(&mut slot, 1, 0, &player);
+        assert_eq!(
+            slot.unwrap().subteams[0].players[0].user_tag.tag[0].tag_name,
+            "三连败"
         );
     }
 

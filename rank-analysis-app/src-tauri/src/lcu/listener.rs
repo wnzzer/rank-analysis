@@ -108,6 +108,7 @@ impl LcuListener {
         &self,
         cx: &tokio_native_tls::TlsConnector,
     ) -> Result<(), String> {
+        crate::lcu::autofill::tracker().reconnect();
         let (token, port) = get_auth_pair().map_err(|e| format!("获取 LCU 认证失败: {}", e))?;
         log::info!("正在连接 LCU WebSocket: wss://127.0.0.1:{}", port);
 
@@ -198,6 +199,7 @@ impl LcuListener {
                 || uri == "/lol-lobby/v2/lobby"
                 || uri == "/lol-gameflow/v1/session"
             {
+                crate::lcu::autofill::tracker().observe(uri, event);
                 log::info!("收到 LCU 事件: {}", uri);
 
                 // 选人期 champ-select 事件一秒数次，逐个触发会 10 人全量重建好几轮；

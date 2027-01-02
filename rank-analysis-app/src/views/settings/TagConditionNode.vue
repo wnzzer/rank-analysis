@@ -261,6 +261,10 @@
       </div>
     </div>
 
+    <div v-else-if="condition.type === 'autofill'" class="leaf-node">
+      单双排或灵活组排：初始分路与首选、次选均不同，且当前分路与初始分路一致。主动全能或信息不全时不显示。
+    </div>
+
     <!-- Leaf Node: Current Context (Simple) -->
     <div
       v-else-if="condition.type === 'currentQueue' || condition.type === 'currentChampion'"
