@@ -5,5 +5,6 @@
 //! - [`util`]：认证（token/端口）、HTTP 客户端封装
 
 pub mod api;
+pub(crate) mod autofill;
 pub mod listener;
 pub mod util;

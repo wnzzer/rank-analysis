@@ -345,6 +345,7 @@ pub enum TagCondition {
         /// 允许的英雄 ID 列表
         ids: Vec<i32>,
     },
+    Autofill,
 }
 
 /// 标签配置。
@@ -408,6 +409,16 @@ impl TagConfig {
         current_mode: i32,
         current_champion: Option<i32>,
     ) -> Option<RankTag> {
+        self.evaluate_for_session(match_history, current_mode, current_champion, false)
+    }
+
+    pub(crate) fn evaluate_for_session(
+        &self,
+        match_history: &MatchHistory,
+        current_mode: i32,
+        current_champion: Option<i32>,
+        autofilled: bool,
+    ) -> Option<RankTag> {
         if !self.enabled {
             return None;
         }
@@ -416,6 +427,7 @@ impl TagConfig {
             history: match_history,
             current_mode,
             current_champion,
+            autofilled,
         };
 
         if context.evaluate_node(&self.condition) {
@@ -467,6 +479,7 @@ struct EvalContext<'a> {
     current_mode: i32,
     /// 当前英雄 ID（选人阶段已知时注入，未知为 `None`）
     current_champion: Option<i32>,
+    autofilled: bool,
 }
 
 impl EvalContext<'_> {
@@ -484,6 +497,9 @@ impl EvalContext<'_> {
             TagCondition::And { conditions } => conditions.iter().all(|c| self.evaluate_node(c)),
             TagCondition::Or { conditions } => conditions.iter().any(|c| self.evaluate_node(c)),
             TagCondition::Not { condition } => !self.evaluate_node(condition),
+            TagCondition::Autofill => {
+                self.autofilled && matches!(self.current_mode, QUEUE_SOLO_5X5 | QUEUE_FLEX)
+            }
 
             // 按分组匹配而非精确 contains：配置里存的可能是别名队列 ID
             // （新旧人机、430/490 匹配），LCU 报的当前队列则恒为现行 ID
@@ -874,6 +890,15 @@ pub fn get_default_tags() -> Vec<TagConfig> {
                     kind: StreakType::Loss,
                 },
             },
+        },
+        TagConfig {
+            id: "default_autofill".to_string(),
+            name: "补位".to_string(),
+            desc: "本局排位的系统分路不在首选和次选之中，当前分路与初始分配一致。".to_string(),
+            good: false,
+            enabled: true,
+            is_default: true,
+            condition: TagCondition::Autofill,
         },
         TagConfig {
             id: "default_casual".to_string(),
@@ -1333,6 +1358,35 @@ mod tests {
     }
 
     #[test]
+    fn autofill_is_negative_session_only_and_can_be_disabled() {
+        let mut config = default_tag("default_autofill");
+        let history = MatchHistory::default();
+        assert!(config.evaluate(&history, 420, None).is_none());
+        assert!(config
+            .evaluate_for_session(&history, 450, None, true)
+            .is_none());
+        for queue in [QUEUE_SOLO_5X5, QUEUE_FLEX] {
+            let tag = config
+                .evaluate_for_session(&history, queue, None, true)
+                .unwrap();
+            assert_eq!(tag.tag_name, "补位");
+            assert!(!tag.good);
+            assert!(tag.tag_desc.contains("首选和次选"));
+        }
+        config.enabled = false;
+        let saved = tags_to_value(&vec![config]);
+        let restored = merge_missing_defaults(config_value_to_tags(saved));
+        let tags: Vec<_> = restored
+            .iter()
+            .filter(|tag| tag.id == "default_autofill")
+            .collect();
+        assert_eq!(tags.len(), 1);
+        assert!(tags[0]
+            .evaluate_for_session(&history, 420, None, true)
+            .is_none());
+    }
+
+    #[test]
     fn current_champion_hits_when_injected() {
         let cfg = TagConfig {
             id: "t".into(),
@@ -1368,6 +1422,7 @@ mod tests {
             history: &history,
             current_mode: 420,
             current_champion: None,
+            autofilled: false,
         };
 
         // 近 3 场平均胜率 1.0；全 6 场是 0.5
@@ -1408,6 +1463,7 @@ mod tests {
             history: &history,
             current_mode: 890,
             current_champion: None,
+            autofilled: false,
         };
         assert!(ctx.evaluate_node(&TagCondition::CurrentQueue { ids: vec![850] }));
         // 反向：配置存现行匹配 490，当前队列为 430
@@ -1415,6 +1471,7 @@ mod tests {
             history: &history,
             current_mode: 430,
             current_champion: None,
+            autofilled: false,
         };
         assert!(ctx2.evaluate_node(&TagCondition::CurrentQueue { ids: vec![490] }));
         // 不同玩法（大乱斗 450）不得命中
@@ -1437,6 +1494,7 @@ mod tests {
             history: &history,
             current_mode: 420,
             current_champion: None,
+            autofilled: false,
         };
         let filters = [
             MatchFilter::Recent { count: 3 },
@@ -1464,6 +1522,7 @@ mod tests {
             history: &history,
             current_mode: 420,
             current_champion: None,
+            autofilled: false,
         };
         assert!(ctx.evaluate_history(
             &[],
@@ -1488,6 +1547,7 @@ mod tests {
             history: &history,
             current_mode: 420,
             current_champion: None,
+            autofilled: false,
         };
         assert!(ctx.evaluate_history(
             &[],
@@ -1505,6 +1565,7 @@ mod tests {
             history: &empty,
             current_mode: 420,
             current_champion: None,
+            autofilled: false,
         };
         assert!(!ctx2.evaluate_history(
             &[],
@@ -1588,6 +1649,7 @@ mod tests {
             history: &history,
             current_mode: 420,
             current_champion: None,
+            autofilled: false,
         };
         assert!(ctx.evaluate_history(
             &[],
@@ -1633,6 +1695,7 @@ mod tests {
             history: &empty,
             current_mode: 420,
             current_champion: None,
+            autofilled: false,
         };
         assert!(!ctx.evaluate_history(
             &[],
@@ -1750,6 +1813,7 @@ mod tests {
         let merged = merge_missing_defaults(mine);
         // 新默认标签补齐
         assert!(merged.iter().any(|t| t.id == "default_smurf"));
+        assert!(merged.iter().any(|t| t.id == "default_autofill"));
         // 用户的修改原样保留
         let first = merged
             .iter()

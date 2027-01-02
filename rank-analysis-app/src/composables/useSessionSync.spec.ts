@@ -49,6 +49,24 @@ describe('选人期 pickState 合并', () => {
 })
 
 describe('full 合并防闪烁与数据完整性', () => {
+  it('同数量标签替换、换路和切换玩家时不残留补位', () => {
+    const filled = player('p1', 3)
+    filled.userTag.recentData.selectModeCn = '单双排'
+    filled.userTag.tag = [{ tagName: '补位', tagDesc: '非首选或次选', good: false }]
+    const current = [filled]
+    const swapped = player('p1', 3)
+    swapped.userTag.recentData.selectModeCn = '单双排'
+    swapped.userTag.tag = [{ tagName: '三连败', tagDesc: '', good: false }]
+    syncPlayers(current, [swapped], 'full')
+    expect(current[0].userTag.tag[0].tagName).toBe('三连败')
+
+    const other = player('p2', 3)
+    current[0].userTag.tag = [{ tagName: '补位', tagDesc: '', good: false }]
+    syncPlayers(current, [other], 'basic')
+    expect(current[0].summoner.puuid).toBe('p2')
+    expect(current[0].userTag.tag).toEqual([])
+  })
+
   it('未计算的 userTag 中间包不得回退已计算的标签与近期数据（回归：选人期标签频闪）', () => {
     // 后端每轮 session 重建都会先推一个 userTag 为 default 的中间包
     // （is_loading=false、selectModeCn 为空串），选人期 LCU 每 1-2s 一轮,

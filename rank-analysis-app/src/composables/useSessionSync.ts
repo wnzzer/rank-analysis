@@ -62,6 +62,7 @@ export function playerSignature(p: SessionSummoner): string {
     p.isLoading ? 1 : 0,
     p.matchHistory?.games?.games?.length ?? -1,
     p.userTag?.tag?.length ?? -1,
+    p.userTag?.tag?.map(tag => tag.tagName).join(',') ?? '',
     p.meetGames?.length ?? -1,
     solo?.tier ?? '',
     solo?.leaguePoints ?? -1,

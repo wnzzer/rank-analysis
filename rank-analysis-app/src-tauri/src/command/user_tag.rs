@@ -270,18 +270,57 @@ pub async fn get_user_tag_by_puuid(
     mode: i32,
     champion_id: Option<i32>,
 ) -> Result<UserTag, String> {
-    let key = user_tag_cache_key(puuid, mode, champion_id);
+    cached_user_tag(puuid, mode, champion_id, false).await
+}
+
+async fn cached_user_tag(
+    puuid: &str,
+    mode: i32,
+    champion_id: Option<i32>,
+    autofilled: bool,
+) -> Result<UserTag, String> {
+    let key = user_tag_cache_key(puuid, mode, champion_id, autofilled);
     USER_TAG_CACHE
-        .try_get_with(key, compute_user_tag(puuid, mode, champion_id))
+        .try_get_with(key, compute_user_tag(puuid, mode, champion_id, autofilled))
         .await
         .map_err(|e| e.to_string())
 }
 
+pub(crate) async fn get_session_user_tag(
+    puuid: &str,
+    mode: i32,
+    champion_id: Option<i32>,
+    autofilled: bool,
+) -> UserTag {
+    if let Ok(tag) = cached_user_tag(puuid, mode, champion_id, autofilled).await {
+        return tag;
+    }
+    let mut fallback = UserTag {
+        recent_data: RecentData {
+            select_mode: mode,
+            select_mode_cn: crate::lcu::api::game_queue::mode_display_name(mode),
+            ..Default::default()
+        },
+        tag: Vec::new(),
+    };
+    if autofilled {
+        fallback.tag = user_tag_config::load_config()
+            .await
+            .into_iter()
+            .filter(|config| matches!(config.condition, user_tag_config::TagCondition::Autofill))
+            .filter_map(|config| {
+                config.evaluate_for_session(&MatchHistory::default(), mode, champion_id, true)
+            })
+            .collect();
+    }
+    fallback
+}
+
 /// 用户标签缓存，key 见 [`user_tag_cache_key`]。
 ///
-/// 标签只由近 20 场战绩与标签配置决定：战绩与本缓存在换局时一起清空
+/// 标签由近 20 场战绩、标签配置和本局上下文决定：战绩与本缓存在换局时一起清空
 /// （[`crate::game_cache`]），标签配置保存时单独清空（[`save_tag_configs`]）。
-/// 选人期 session 每轮重建都要为 10 人算标签，缓存后只有换了英雄的人需要重算。
+/// 选人期 session 每轮重建都要为 10 人算标签，缓存后仅英雄或补位状态改变时重算。
 ///
 /// [`save_tag_configs`]: crate::command::user_tag_config::save_tag_configs
 static USER_TAG_CACHE: LazyLock<Cache<String, UserTag>> = LazyLock::new(|| {
@@ -291,11 +330,16 @@ static USER_TAG_CACHE: LazyLock<Cache<String, UserTag>> = LazyLock::new(|| {
         .build()
 });
 
-/// 标签缓存 key：puuid + 模式 + 当前英雄。
+/// 标签缓存 key：puuid + 模式 + 当前英雄 + 本局补位状态。
 ///
 /// 模式决定近期数据的统计口径；英雄参与 `CurrentChampion` 条件，换英雄必须重算。
-fn user_tag_cache_key(puuid: &str, mode: i32, champion_id: Option<i32>) -> String {
-    format!("{}|{}|{}", puuid, mode, champion_id.unwrap_or(0))
+fn user_tag_cache_key(
+    puuid: &str,
+    mode: i32,
+    champion_id: Option<i32>,
+    autofilled: bool,
+) -> String {
+    format!("{puuid}|{mode}|{}|{autofilled}", champion_id.unwrap_or(0))
 }
 
 /// 清空用户标签缓存（换局、标签配置变更时调用）。
@@ -303,11 +347,20 @@ pub fn invalidate_cache() {
     USER_TAG_CACHE.invalidate_all();
 }
 
+#[test]
+fn autofill_cache_is_separate_from_profile_and_swapped_lane() {
+    assert_ne!(
+        user_tag_cache_key("player", 420, Some(1), true),
+        user_tag_cache_key("player", 420, Some(1), false)
+    );
+}
+
 /// 计算用户标签（不走缓存），流程见 [`get_user_tag_by_puuid`]。
 async fn compute_user_tag(
     puuid: &str,
     mode: i32,
     champion_id: Option<i32>,
+    autofilled: bool,
 ) -> Result<UserTag, String> {
     log::info!("get_user_tag_by_puuid: {}, mode: {}", puuid, mode);
     let mut match_history = MatchHistory::get_match_history_by_puuid(puuid, 0, 19).await?;
@@ -319,7 +372,9 @@ async fn compute_user_tag(
     // Update: Use dynamic tag configuration
     let configs = user_tag_config::load_config().await;
     for config in configs {
-        if let Some(tag) = config.evaluate(&match_history, mode, champion_id) {
+        if let Some(tag) =
+            config.evaluate_for_session(&match_history, mode, champion_id, autofilled)
+        {
             tags.push(tag);
         }
     }
