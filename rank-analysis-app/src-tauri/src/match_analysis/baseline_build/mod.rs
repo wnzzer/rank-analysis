@@ -109,7 +109,11 @@ pub fn peak_memory_mb() -> Option<f64> {
     let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
     // SAFETY: 同上
     let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c, size) };
-    (ok != 0).then(|| c.PeakWorkingSetSize as f64 / 1_048_576.0)
+    if ok != 0 {
+        Some(c.PeakWorkingSetSize as f64 / 1_048_576.0)
+    } else {
+        None
+    }
 }
 
 /// 本进程峰值工作集（MB）；非 Windows 平台不统计
